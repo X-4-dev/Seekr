@@ -386,14 +386,22 @@ def release_if_held(album_ids):
             f"the local hold is dropped and Seekr will reap the lease.")
 
 
-def release_all():
-    """Release every held claim. For a clean shutdown, so the fleet does not
-    wait out the lease before this stack's work can move -- at two stacks that
-    is ten minutes of halved capacity for a stop that was orderly."""
-    current = held()
-    if not current:
-        return
-    soularr.release_claims_remote(current)
+def release_all(keep=()):
+    """Release every held claim except `keep`. For a clean shutdown, so the
+    fleet does not wait out the lease before this stack's work can move -- at
+    two stacks that is ten minutes of halved capacity for a stop that was
+    orderly.
+
+    `keep` is what the next start will RESUME (the persisted grab_list: transfers
+    left in slskd, journaled imports). Releasing those handed them to another
+    stack within seconds, which downloaded them again, and the restarted stack
+    then refused to import its own finished copy (config drive 2026-09-28,
+    F-12). Kept leases simply expire at the lease TTL if this stack does not
+    come back, and the fleet takes over as before.
+    """
+    current = held() - set(keep)
+    if current:
+        soularr.release_claims_remote(current)
     with _lock:
         _held.clear()
         # The track stamps go with the holds. Left behind they would be stale

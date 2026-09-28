@@ -502,3 +502,47 @@ class TestAdmissionFence:
         monkeypatch.setattr(s, "enqueue_plan", MagicMock(return_value=True))
         outcome, _ = search._admit_one(album, {}, [], {})
         assert outcome == "queued"
+
+
+class TestCleanStopKeepsResumableClaims:
+    """F-12 (config drive 2026-09-28): a clean restart released the claims of the
+    albums whose transfers it left in slskd to resume. Another stack claimed
+    them within seconds and downloaded them again, and the restarted stack
+    refused to import its own finished copy."""
+
+    def test_kept_ids_are_not_released(self, s, monkeypatch):
+        from soularr import claims
+        claims.reset()
+        claims.track([1, 2, 3])
+        release = MagicMock(return_value=True)
+        monkeypatch.setattr(s, "release_claims_remote", release)
+        claims.release_all(keep={2, 3})
+        assert sorted(release.call_args.args[0]) == [1]
+        assert claims.held() == set()
+
+    def test_all_kept_makes_no_request(self, s, monkeypatch):
+        from soularr import claims
+        claims.reset()
+        claims.track([2])
+        release = MagicMock()
+        monkeypatch.setattr(s, "release_claims_remote", release)
+        claims.release_all(keep={2})
+        release.assert_not_called()
+
+    def test_resumable_ids_are_the_persisted_grab_list(self, s, monkeypatch, tmp_path):
+        from soularr import cli
+        path = tmp_path / "grab_list.json"
+        path.write_text('{"7": {"album_id": 7}, "9": {"album_id": 9}}', encoding="utf-8")
+        monkeypatch.setattr(s, "grab_list_file_path", str(path))
+        monkeypatch.setattr(s, "remember_grab_list", lambda loaded: None)
+        assert cli._resumable_album_ids() == {7, 9}
+
+    def test_an_unreadable_grab_list_keeps_every_claim(self, s, monkeypatch, tmp_path):
+        from soularr import claims, cli
+        claims.reset()
+        claims.track([4, 5])
+        path = tmp_path / "grab_list.json"
+        path.write_text("{not json", encoding="utf-8")
+        monkeypatch.setattr(s, "grab_list_file_path", str(path))
+        assert cli._resumable_album_ids() == {4, 5}
+        claims.reset()

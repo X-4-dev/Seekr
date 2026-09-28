@@ -140,6 +140,23 @@ def _claim_limit() -> int:
     return free
 
 
+def _resumable_album_ids():
+    """The albums the next start will resume: the persisted grab_list's keys.
+
+    Their claims must survive a clean stop (F-12). If the journal cannot be read
+    we cannot tell which albums those are, so every claim is kept: a lease that
+    expires after the TTL costs the fleet minutes, a released in-flight album
+    costs a second download.
+    """
+    try:
+        return set(soularr.load_grab_list(soularr.grab_list_file_path))
+    except Exception:                                     # noqa: BLE001
+        logger.warning("Could not read the grab list at shutdown; keeping every "
+                       "claim for the next start (they expire at the lease TTL).",
+                       exc_info=True)
+        return claims.held()
+
+
 def grab_most_wanted(albums, in_flight=None, continuous=False):
     """
     This is the "main loop" that calls all the functions to do all the work.
@@ -624,7 +641,7 @@ def main():
         # albums can move -- at two stacks that is ten minutes of halved
         # capacity for a shutdown that was orderly.
         claims.stop()
-        claims.release_all()
+        claims.release_all(keep=_resumable_album_ids())
         # Stop RE-ASSERTING before the check-out, or the thread could re-register
         # this stack a moment after it announced it was leaving -- departed_at
         # cleared, and PN told the host is present again while it shuts down.
