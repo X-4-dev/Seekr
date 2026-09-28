@@ -80,7 +80,8 @@ esac
 echo "    slskd: $SLSKD_IMAGE ($version)"
 if [ "$BUILD" = 1 ] || ! docker image inspect seekr-soularr:latest >/dev/null 2>&1 \
    || ! docker image inspect seekr-seekr:latest >/dev/null 2>&1; then
-  docker compose build seekr soularr
+  # The version /api/status reports (F-03 of the 2026-09-28 config drive).
+  SOULARR_VERSION="$(git describe --always --dirty 2>/dev/null || echo unknown)"     docker compose build seekr soularr
 fi
 
 # --- 2. stop and reset the download stacks -----------------------------------

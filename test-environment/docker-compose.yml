@@ -94,6 +94,9 @@ services:
     build:
       context: ../soularr
       dockerfile: Dockerfile
+      args:
+        # Stamped by start-test-env.sh; shows on /api/status (else "unknown").
+        SOULARR_VERSION: ${SOULARR_VERSION:-}
     image: seekr-soularr:latest
     container_name: soularr
     hostname: soularr
@@ -208,6 +211,9 @@ services:
     build:
       context: ../soularr
       dockerfile: Dockerfile
+      args:
+        # Stamped by start-test-env.sh; shows on /api/status (else "unknown").
+        SOULARR_VERSION: ${SOULARR_VERSION:-}
     image: seekr-soularr:latest
     container_name: soularr2
     hostname: soularr2
