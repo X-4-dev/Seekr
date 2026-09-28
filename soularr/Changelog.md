@@ -944,3 +944,11 @@ Leftovers go per new `[Download Settings] residue_action`: **`quarantine`** (def
 
 - **Verified live:** three untracked transfers that completed were deleted within 30-150s; three queued ones were cancelled 201s after they queued; after an slskd restart its two re-requested copies were cancelled while a tracked album's re-requested copies were adopted and left alone; 0 unclaimed folders after the drive. 37 new tests, every rule mutation-checked.
 - **Docker:** rebuild the soularr image. On by default; `untracked_sweep_interval = 0` turns the sweep off.
+
+---
+
+### Fix: Findings from the test-environment config drive (2026-09-28)
+
+Every Soularr config key was driven live on the test environment; the findings are in `docs/superpowers/reports/2026-09-28-test-env-config-drive.md` (F-numbers below). Fixed on `fix/test-env-config-drive`, one commit each.
+
+- **F-10: a 0-result search spent the whole retry budget in minutes.** In the continuous stream a `failed_search` outcome released the claim but did not enter the claim loop's exclusion, so the same stack was handed the album straight back (Seekr orders its queue deterministically): three strikes in ~3 minutes, and `remove_wanted_on_failure` un-wanted it. `_record_admit_outcome` now puts `failed_search` ids, and `unreadable` ones (still not a strike), in `no_match_ids`, so they wait for the next wanted-list refresh exactly as a no-match does. `max_search_failures` strikes now span at least one `wanted_refresh_interval`, and an album whose peers cannot be browsed is no longer searched every 1-2 minutes.

@@ -1496,7 +1496,9 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
     inline and pooled paths so accounting parity (Invariant C) is preserved
     regardless of admit concurrency.
 
-      - failed_search: like the batch path, recorded in failed_search.
+      - failed_search: like the batch path, recorded in failed_search, AND in
+        no_match_ids so the claim loop does not ask for it straight back (see
+        below).
       - no_match: _match_album already accounted it (denylist/Seekr); record it like
         the batch path (failed_grab) and as a no_match so it isn't treated as a
         per-peer download failure.
@@ -1507,8 +1509,10 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
       - stopped: the operator stopped the stack mid-admission. Also NOTHING,
         for the same reason; the release below hands the album straight back.
       - unreadable: no candidate matched, but most candidate folders could not
-        be fetched (search._folders_unreadable). NOTHING: a miss nobody could
-        check is not evidence the album is absent.
+        be fetched (search._folders_unreadable). Not accounted: a miss nobody
+        could check is not evidence the album is absent. But it is put in
+        no_match_ids, which only keeps THIS stack from re-claiming it until the
+        next wanted-list refresh (see below).
       - failed_grab (worker crash): record + account as a miss.
     """
     if outcome == "queued":
@@ -1529,7 +1533,19 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
     # "abandoned" is harmless to include: _abandon has already dropped the local
     # hold, so release_if_held finds nothing and makes no call.
     soularr.claims.release_if_held([album["id"]])
-    if outcome in ("abandoned", "stopped", "unreadable"):
+    # no_match_ids is the claim loop's exclusion (claim_on_demand's `accounted`)
+    # until the refresher's _resolve_stale_failures clears it, once per
+    # wanted_refresh_interval. That clearing is what spaces retries in time.
+    # MEASURED 2026-09-28: failed_search and unreadable used to skip it, so the
+    # same stack re-claimed the album within a minute (Seekr's queue order is
+    # deterministic) -- a 0-result album spent all max_search_failures strikes
+    # in ~3 minutes and was un-wanted, and an unreadable one was searched every
+    # 1-2 minutes for ever. Both must wait for a refresh like a no_match does.
+    if outcome == "unreadable":
+        # Excluded here only; still accounted as nothing (see the next branch).
+        no_match_ids.add(album["id"])
+        return 0
+    if outcome in ("abandoned", "stopped"):
         # Deliberately accounted as nothing at all: no failed_grab, no
         # no_match_ids, no account_failed_album. Nothing was learned about
         # whether the album is obtainable, only that this stack lost contact
@@ -1542,6 +1558,7 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
         return 0
     if outcome == "failed_search":
         failed_search.append(album)
+        no_match_ids.add(album["id"])
     elif outcome == "no_match":
         failed_grab.append(album)
         no_match_ids.add(album["id"])

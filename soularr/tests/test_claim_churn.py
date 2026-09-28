@@ -112,3 +112,39 @@ class TestClaimRecordsSendsExclude:
         sent = self._post(s, monkeypatch)
         s.claim_records(3, exclude=set(range(6000)))
         assert len(sent[0]["exclude"]) == 5000
+
+
+class TestFailedSearchIsNotReclaimedAtOnce:
+    """F-10 (config drive 2026-09-28): a 0-result search was re-claimed at once.
+
+    _record_admit_outcome recorded failed_search only in failed_search, which
+    claim_on_demand's exclusion never read, so the same stack was handed the
+    album straight back (Seekr orders the queue deterministically) and spent the
+    whole max_search_failures budget in ~3 minutes. It must now wait for the
+    refresher's _resolve_stale_failures, like a no_match. The same holds for the
+    "unreadable" outcome, which is still not counted as a strike.
+    """
+
+    @pytest.mark.parametrize("outcome", ["failed_search", "unreadable"])
+    def test_the_album_is_excluded_from_the_next_claim(self, s, monkeypatch, outcome):
+        monkeypatch.setattr(claims, "release_if_held", lambda ids: None)
+        monkeypatch.setattr(s, "account_failed_album", lambda album: None)
+        failed_grab, failed_search, no_match_ids = [], [], set()
+        s._record_admit_outcome(outcome, _album(5), failed_grab, failed_search, no_match_ids)
+
+        sent = []
+        monkeypatch.setattr(s, "claim_records",
+                            lambda limit, exclude=None: sent.append(set(exclude or ())) or [])
+        monkeypatch.setattr(s, "_claim_limit", lambda: 10)
+        s.claim_on_demand(s.Backlog([]), {}, no_match_ids, failed_grab)
+        assert sent == [{5}]
+
+    @pytest.mark.parametrize("outcome", ["failed_search", "unreadable"])
+    def test_the_next_refresh_makes_it_claimable_again(self, s, monkeypatch, outcome):
+        monkeypatch.setattr(claims, "release_if_held", lambda ids: None)
+        monkeypatch.setattr(s, "account_failed_album", lambda album: None)
+        failed_grab, failed_search, no_match_ids = [], [], set()
+        s._record_admit_outcome(outcome, _album(5), failed_grab, failed_search, no_match_ids)
+        # Still wanted at the refresh: cleared for a retry, not given up on.
+        s._resolve_stale_failures([_album(5)], s.Backlog([]), {}, no_match_ids, failed_grab)
+        assert no_match_ids == set()

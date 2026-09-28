@@ -384,6 +384,9 @@ corruption_ban_decay_hours = 720
 # album once it hits max_search_failures until it ages out after
 # denylist_decay_hours (0 = never expire). With the denylist off, failed
 # albums are handled only by remove_wanted_on_failure.
+# In the continuous daemon stream a failed search is retried only after the
+# next wanted-list refresh (wanted_refresh_interval), so the strikes are
+# spread over at least one full interval rather than landing back to back.
 remove_wanted_on_failure = true
 enable_search_denylist = false
 max_search_failures = 3

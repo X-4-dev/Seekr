@@ -609,7 +609,8 @@ class TestRecordAdmitOutcome:
         fg, fs, nm = [], [], set()
         a = {"id": 1}
         assert s._record_admit_outcome("failed_search", a, fg, fs, nm) == 0
-        assert fs == [a] and fg == [] and nm == set()
+        # nm: excluded from re-claim until the next refresh (F-10, 2026-09-28).
+        assert fs == [a] and fg == [] and nm == {1}
 
     def test_no_match_records_failed_grab_and_no_match_id(self, s):
         fg, fs, nm = [], [], set()

@@ -1573,11 +1573,13 @@ class TestRefill:
         monkeypatch.setattr(s, "search_for_album", lambda a: False)
         handled = []
         monkeypatch.setattr(s, "handle_search_failure", lambda a: handled.append(a["id"]))
-        fs, nm = [], set()
-        assert s._refill([self._album(1)], {}, [], fs, nm) == 0
+        fg, fs, nm = [], [], set()
+        assert s._refill([self._album(1)], {}, fg, fs, nm) == 0
         assert handled == [1]
         assert [a["id"] for a in fs] == [1]
-        assert nm == set()  # search failure is not a no-match/download failure
+        assert fg == []  # a search failure is not a download failure
+        # ...but it is excluded from re-claim until the next refresh (F-10).
+        assert nm == {1}
 
     def test_no_match_added_to_no_match_ids(self, s, monkeypatch):
         s.search_workers = 1
