@@ -382,12 +382,19 @@ def _build_search_query(raw_query):
     `EP`, "Depeche Mode Violator" became "Deche Mode Violator" and "Def Leppard"
     "Def Lpard" (config drive 2026-09-28, F-05). A mangled query returns
     nothing, and enough empty searches un-want the album.
+
+    The boundary is required only at an edge that is itself a word character:
+    an entry that starts or ends with punctuation ("(Remastered)", "[FLAC]",
+    "Vol.") already ends a word there, and demanding a non-word neighbour as
+    well would stop "Album(Remastered)" or "Vol.2" matching at all.
     """
     query = raw_query
     original_query = query
     for word in soularr.search_blacklist:
         if word:
-            pattern = re.compile(r"(?<!\w)" + re.escape(word) + r"(?!\w)", re.IGNORECASE)
+            left = r"(?<!\w)" if re.match(r"\w", word[0]) else ""
+            right = r"(?!\w)" if re.match(r"\w", word[-1]) else ""
+            pattern = re.compile(left + re.escape(word) + right, re.IGNORECASE)
             query = pattern.sub("", query)
     # Clean up double spaces
     query = " ".join(query.split())
@@ -451,8 +458,12 @@ def search_for_artist(artist_name):
     the indexed result set (the same shape as a search_cache entry). Returns None
     on timeout/failure/empty. Does NOT touch search_cache — the caller shares the
     returned dict across all of the artist's albums.
+
+    search_blacklist is NOT applied: it strips words from album titles only,
+    never from an artist name (F-05). Applied here, `Live` blanked the artist
+    "Live" to an empty query, so every one of its albums went unsearched.
     """
-    query = soularr._build_search_query(artist_name)
+    query = " ".join(artist_name.split())
     results = soularr._run_search(
         query,
         search_timeout=soularr.artist_search_timeout,

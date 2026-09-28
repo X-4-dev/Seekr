@@ -67,6 +67,10 @@ def test_seekr_and_slskd_keys_with_dollar_load(s, monkeypatch, tmp_path):
         raw.write(f)
     cfg = configparser.ConfigParser(interpolation=config_loader.EnvInterpolation())
     cfg.read(str(path), encoding="utf-8")
-    monkeypatch.setattr(s, "slskd_api_key", None)
+    # load_settings writes these globals, and conftest's defaults do not reset
+    # them: patched first so teardown restores them for the tests after this.
+    for name in ("slskd_api_key", "fanout_api_key", "worker_name",
+                 "advertise_url", "ssh_host_key_fingerprint"):
+        monkeypatch.setattr(s, name, getattr(s, name, None))
     config_loader.load_settings(cfg)
     assert (s.slskd_api_key, s.seekr_api_key, s.fanout_api_key) == ("sl$k", "se$k", "ap$i")

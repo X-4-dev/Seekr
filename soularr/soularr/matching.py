@@ -625,7 +625,14 @@ def is_blacklisted(title: str) -> bool:
 # (once per refresh even after F-11's exclusion), and a line per album per claim
 # buried the log: 49 lines a claim, 1,116 in one minute (config drive
 # 2026-09-28). Repeats go to DEBUG.
+#
+# "Repeat" means filtered CONTINUOUSLY: an album that passes filter_list has its
+# announcements forgotten, so if it is filtered again later (a denylist entry
+# re-earned, a title_blacklist edit) the operator reading INFO sees why an album
+# that was fine yesterday is skipped today. That also bounds the set to albums
+# currently being filtered, rather than every album ever filtered.
 _skip_announced = set()
+_SKIP_REASONS = ("denylisted", "blacklisted")
 
 
 def _log_skip(reason, album, message):
@@ -678,6 +685,8 @@ def filter_list(albums, in_flight_ids=None):
             _log_skip("blacklisted", album,
                       f"Skipping blacklisted album: {album['artistName']} - {album['title']} (ID: {album['id']})")
             continue
+        for reason in _SKIP_REASONS:
+            _skip_announced.discard((reason, album["id"]))
         list_to_download.append(album)
     if len(list_to_download) > 0:
         return list_to_download

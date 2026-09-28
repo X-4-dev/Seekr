@@ -1030,7 +1030,18 @@ def initialize_api_clients():
 # were refused at import, the old name's leases blocked every stack until the
 # TTL, and a ghost worker row stayed registered (config drive 2026-09-28, F-15).
 # So a hot reload keeps the running values; a restart applies the new ones.
-_RESTART_ONLY_IDENTITY = ("worker_name", "advertise_url", "seekr_host_url")
+#
+# fanout_api_key ([API] api_key) belongs here for the same reason F-04 was a
+# bug: the API sidecar resolves the key it ENFORCES once, at its own start
+# (api/__main__ -> resolve_control_config), while registration re-declares
+# soularr.fanout_api_key to Seekr every REASSERT_INTERVAL_SECONDS. Reloaded hot,
+# the next check-in handed Seekr a key the sidecar did not accept, and every
+# fan-out command, queue and stats call 401ed until a restart.
+_RESTART_ONLY_IDENTITY = ("worker_name", "advertise_url", "seekr_host_url",
+                          "fanout_api_key")
+
+# Secrets among them: the warning names the key and never prints its value.
+_REDACTED_IDENTITY = {"fanout_api_key": "[API] api_key"}
 
 
 def _keep_fleet_identity(before):
@@ -1038,9 +1049,15 @@ def _keep_fleet_identity(before):
     for name, old in before.items():
         new = getattr(soularr, name, None)
         if old is not None and new != old:
-            logger.warning(
-                "config.ini changes %s from %r to %r, which needs a restart; "
-                "keeping %r until then.", name, old, new, old)
+            if name in _REDACTED_IDENTITY:
+                logger.warning(
+                    "config.ini changes %s, which needs a restart (the API "
+                    "server enforces the key it started with); keeping the "
+                    "running key until then.", _REDACTED_IDENTITY[name])
+            else:
+                logger.warning(
+                    "config.ini changes %s from %r to %r, which needs a restart; "
+                    "keeping %r until then.", name, old, new, old)
             setattr(soularr, name, old)
 
 
@@ -1060,7 +1077,8 @@ def maybe_reload_config():
     initialize_api_clients), the directory_fetch_semaphore (max_concurrent_fetches),
     and logging (setup_logging). The window sizes ARE live because the monitor
     re-resolves them each poll. The fleet identity ([Seekr] worker_name,
-    advertise_url, host_url) is deliberately kept: see _RESTART_ONLY_IDENTITY.
+    advertise_url, host_url) and the declared control key ([API] api_key) are
+    deliberately kept: see _RESTART_ONLY_IDENTITY.
     """
     try:
         mtime = os.path.getmtime(soularr.config_file_path)

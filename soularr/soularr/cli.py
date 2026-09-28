@@ -599,6 +599,9 @@ def main():
                 in_flight = soularr.reconcile_in_flight(
                     soularr.load_grab_list(soularr.grab_list_file_path)
                 )
+                # Take the resumed albums' leases back so the heartbeat renews them
+                # (F-12); see claims.adopt_resumed.
+                claims.adopt_resumed(in_flight.keys())
                 # Re-drive any import interrupted by a prior crash/shutdown (Phase
                 # 4.8). Idempotent; on success the album leaves in_flight so it isn't
                 # also resumed as an in-flight download. Recovery records terminal
@@ -641,7 +644,11 @@ def main():
         # albums can move -- at two stacks that is ten minutes of halved
         # capacity for a shutdown that was orderly.
         claims.stop()
-        claims.release_all(keep=_resumable_album_ids())
+        # The journal is read only when there is a claim to keep: most exits
+        # (every run-once cycle, a stack that never joined) hold none, and an
+        # unreadable journal would otherwise warn about keeping claims that do
+        # not exist.
+        claims.release_all(keep=_resumable_album_ids() if claims.held() else ())
         # Stop RE-ASSERTING before the check-out, or the thread could re-register
         # this stack a moment after it announced it was leaving -- departed_at
         # cleared, and PN told the host is present again while it shuts down.

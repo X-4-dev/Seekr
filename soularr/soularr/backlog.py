@@ -484,19 +484,31 @@ def _resolve_stale_failures(wanted, backlog, grab_list, no_match_ids, failed_gra
         in_flight_ids = set(grab_list)
     skip = in_flight_ids | backlog.snapshot_ids()
     no_match_snapshot = _safe_set(lambda: set(no_match_ids))
-    stale_transfer, stale_no_match, seen = [], [], set()
+    stale_transfer, stale_no_match, seen, recorded = [], [], set(), set()
     for album in list(failed_grab):
         aid = album["id"]
+        recorded.add(aid)
         if aid not in wanted_by_id or aid in skip or aid in seen:
             continue
         seen.add(aid)
         (stale_no_match if aid in no_match_snapshot else stale_transfer).append(album)
-    # Defensive: a no_match id with no failed_grab record (shouldn't happen —
-    # every no-match path appends one) still resolves via the wanted record.
+    # A no_match id with no failed_grab record. The admit outcomes that only
+    # EXCLUDE put it there on purpose (failed_search and unreadable -- see
+    # search._record_admit_outcome, F-10). Still wanted, it resolves via the
+    # wanted record like any other no-match. No longer wanted (a failed search
+    # that spent its max_search_failures strikes is un-wanted), it is dropped:
+    # Seekr will not offer it again, and left behind it would ride in every
+    # claim's `exclude` for the daemon's life, eventually pushing live ids past
+    # CLAIM_EXCLUDE_MAX. Ids WITH a failed_grab record are left alone: the
+    # stream's tail reads failed_grab - no_match_ids as "transfer failures".
     for aid in no_match_snapshot:
-        if aid in wanted_by_id and aid not in skip and aid not in seen:
+        if aid in skip or aid in seen:
+            continue
+        if aid in wanted_by_id:
             seen.add(aid)
             stale_no_match.append(wanted_by_id[aid])
+        elif aid not in recorded:
+            no_match_ids.discard(aid)
     if not (stale_transfer or stale_no_match):
         return
     # Mirror grab_most_wanted's tail for the transfer failures: with the
@@ -638,7 +650,13 @@ def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
     # thread. The cycle path keeps the delete-retry; the refresher must not race
     # it. A claim that raises lands in _backlog_refresher's catch, exactly as a
     # failed fetch does, and leaves the backlog untouched.
-    claimed = _claim_tracked(soularr._claim_limit())
+    #
+    # Excluding what filter_list dropped since the last forget (F-11), exactly
+    # as claim_on_demand does. Without it this claim is filled by the same
+    # blacklisted albums at the front of Seekr's queue, adds nothing, and the
+    # forget_filtered that follows this pass throws away what it learned, so the
+    # claim loop pays the claim-filter-release round trip again.
+    claimed = _claim_tracked(soularr._claim_limit(), exclude=_filtered_snapshot())
 
     # raise_on_error: get_records' default failure mode (return []) is
     # indistinguishable from a genuinely empty wanted list, and an "empty" list

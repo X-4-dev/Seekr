@@ -1647,10 +1647,27 @@ class TestSearchBlacklistWholeWords:
         ("Oliver Tree Ugly Is Beautiful (Live)", ["Live"], "Oliver Tree Ugly Is Beautiful ()"),
         ("Album Deluxe Edition", ["deluxe", "EDITION"], "Album"),
         ("Vol. 2", ["Vol"], ". 2"),
+        # An entry whose EDGE is punctuation already ends a word there: it still
+        # matches against a letter, as the old substring match did.
+        ("Abbey Road(Remastered)", ["(Remastered)"], "Abbey Road"),
+        ("Greatest Hits Vol.2", ["Vol."], "Greatest Hits 2"),
+        ("Album [FLAC]", ["[flac]"], "Album"),
+        # ...and its word-character edge is still a whole-word edge.
+        ("Album (Remastered)", ["(Remaster"], "Album (Remastered)"),
     ])
     def test_whole_words_only(self, s, raw, words, expected):
         s.search_blacklist = words
         assert s._build_search_query(raw) == expected
+
+    def test_the_per_artist_query_is_never_stripped(self, s, monkeypatch):
+        """The per-artist search is the artist name alone: stripping `Live`
+        from the artist "Live" left an empty query and no search at all."""
+        s.search_blacklist = ["Live"]
+        queries = []
+        monkeypatch.setattr(s, "_run_search",
+                            lambda query, **kw: queries.append(query) or None)
+        s.search_for_artist("  Live ")
+        assert queries == ["Live"]
 
     def test_the_prepended_artist_is_never_stripped(self, s, mock_slskd):
         s.config = _make_config(album_prepend_artist="True")

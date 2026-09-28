@@ -233,6 +233,9 @@ def _run_continuous():
         in_flight = soularr.reconcile_in_flight(
             soularr.load_grab_list(soularr.grab_list_file_path)
         )
+        # Take the resumed albums' leases back so the heartbeat renews them
+        # (F-12); see claims.adopt_resumed.
+        soularr.claims.adopt_resumed(in_flight.keys())
         # The continuous stream is one long stats run; open it before recovery so
         # the recovered outcomes recorded via stats_record_grab aren't dropped.
         soularr.stats_start_run()
@@ -466,6 +469,9 @@ def run_daemon():
             in_flight = soularr.reconcile_in_flight(
                 soularr.load_grab_list(soularr.grab_list_file_path)
             )
+            # Take the resumed albums' leases back so the heartbeat renews them
+            # (F-12); see claims.adopt_resumed.
+            soularr.claims.adopt_resumed(in_flight.keys())
             # Phase 4.8: re-drive any import interrupted by a prior crash/shutdown.
             # Recovery records terminal outcomes via stats_record_grab, which drops
             # records while no run is open — open the run first (start_run is

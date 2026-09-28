@@ -148,3 +148,20 @@ class TestFailedSearchIsNotReclaimedAtOnce:
         # Still wanted at the refresh: cleared for a retry, not given up on.
         s._resolve_stale_failures([_album(5)], s.Backlog([]), {}, no_match_ids, failed_grab)
         assert no_match_ids == set()
+
+    def test_an_exclusion_for_an_album_no_longer_wanted_is_dropped(self, s):
+        """A failed search that spent its strikes is un-wanted. Kept in
+        no_match_ids it rode in every claim's `exclude` for the daemon's life,
+        crowding live ids past CLAIM_EXCLUDE_MAX."""
+        no_match_ids = {5, 6}
+        # 6 is a no_match WITH a failed_grab record: the stream's tail reads
+        # failed_grab - no_match_ids, so that pair is left exactly as it was.
+        failed_grab = [_album(6)]
+        s._resolve_stale_failures([_album(7)], s.Backlog([]), {}, no_match_ids, failed_grab)
+        assert no_match_ids == {6}
+        assert [a["id"] for a in failed_grab] == [6]
+
+    def test_an_exclusion_for_an_album_in_flight_is_kept(self, s):
+        no_match_ids = {5}
+        s._resolve_stale_failures([], s.Backlog([]), {5: {}}, no_match_ids, [])
+        assert no_match_ids == {5}

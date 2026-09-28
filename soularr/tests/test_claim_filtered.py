@@ -11,7 +11,7 @@ about an hour.
 
 Fix: remember what filter_list dropped and send it as `exclude`; back off when a
 claim added nothing and taught nothing; forget once per refresh (after the
-config reload); announce each skip once per album per process.
+config reload); announce each skip once per album while it stays filtered.
 """
 import logging
 
@@ -86,6 +86,19 @@ class TestFilteredAlbumsAreExcluded:
         assert calls[1] == set()
 
 
+class TestRefresherClaimExcludesFiltered:
+    def test_the_refresh_claim_skips_what_the_claim_loop_filtered(self, s, monkeypatch):
+        """The refresher's own claim used to omit `exclude`, so it was filled by
+        the same blacklisted albums, added nothing, and the forget after it
+        threw away what it had learned."""
+        calls = _seekr(s, monkeypatch)
+        s.claim_on_demand(s.Backlog([]), {}, set(), [])      # learns {1, 2, 3, 4}
+        monkeypatch.setattr(s, "get_records", lambda raise_on_error=False: QUEUE)
+        added, removed = s._refresh_backlog_once(s.Backlog([]), {}, set(), [])
+        assert calls[-1] == {1, 2, 3, 4}
+        assert (added, removed) == (3, 0)
+
+
 class TestRefresherForgetsAfterTheReload:
     def test_order(self, s, monkeypatch):
         order = []
@@ -123,3 +136,20 @@ class TestSkipIsAnnouncedOnce:
         info = [r for r in caplog.records
                 if r.levelno == logging.INFO and "Skipping denylisted" in r.getMessage()]
         assert len(info) == 1
+
+    def test_filtered_again_after_passing_is_announced_again(self, s, monkeypatch, caplog):
+        """Once per CONTINUOUS filtering, not once per process: an album that was
+        fine and is now skipped again must say so at INFO."""
+        caplog.set_level(logging.INFO, logger="soularr")
+        verdict = {"deny": True}
+        monkeypatch.setattr(s, "enable_search_denylist", True)
+        monkeypatch.setattr(s, "load_search_denylist", lambda *a: {})
+        monkeypatch.setattr(s, "is_search_denylisted", lambda *a: verdict["deny"])
+        s.filter_list([_album(10)])
+        verdict["deny"] = False
+        s.filter_list([_album(10)])
+        verdict["deny"] = True
+        s.filter_list([_album(10)])
+        info = [r for r in caplog.records
+                if r.levelno == logging.INFO and "Skipping denylisted" in r.getMessage()]
+        assert len(info) == 2

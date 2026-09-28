@@ -58,6 +58,11 @@ _tracked_at: dict = {}
 _activity_source = None
 _consecutive_failures = 0
 _resume_blocked_until = 0.0
+# Resumed albums (the grab_list after reconcile) this process has not yet got
+# the lease back for. adopt_resumed fills it; a successful resume or adopt
+# empties it; the heartbeat retries whatever an unreachable Seekr left in it.
+_pending_resume: set = set()
+_adopted = False
 _stop = threading.Event()
 _thread = None
 
@@ -81,11 +86,13 @@ class ClaimUnavailable(Exception):
 def reset():
     """Drop all state. For tests, and for a daemon restarting cleanly."""
     global _consecutive_failures, _thread, _resume_blocked_until
-    global _activity_source
+    global _activity_source, _adopted
     with _lock:
         _held.clear()
         _abandoned.clear()
         _tracked_at.clear()
+        _pending_resume.clear()
+        _adopted = False
         _consecutive_failures = 0
         _resume_blocked_until = 0.0
     _activity_source = None
@@ -172,6 +179,85 @@ def untrack(album_ids):
         for album_id in album_ids:
             _held.discard(album_id)
             _tracked_at.pop(album_id, None)
+            _pending_resume.discard(album_id)
+
+
+def adopt_resumed(album_ids):
+    """Take back the leases of the albums this start is resuming (F-12).
+
+    Called right after reconcile_in_flight, with the albums it kept. A clean stop
+    KEEPS these leases (release_all(keep=...)) so no other stack takes them, but
+    keeping them is only half of it: until this process tracks them, nothing
+    renews them, and they lapse at the TTL -- 10 minutes into a long FLAC
+    download another stack claims the album, downloads it again, and this stack's
+    import is refused. The double download F-12 was, merely delayed.
+
+    The FIRST call in a process adopts (POST /wanted/claim/adopt): it resumes
+    these and releases every other lease this worker still holds from before --
+    albums reconcile dropped, a deleted journal, a crash's leftovers. Nothing
+    would renew those either, and Seekr's ordinary claim skips albums held by
+    anyone, this worker included, so they would be unclaimable fleet-wide until
+    the TTL. That release is safe only now, before this process has claimed
+    anything, which is why it is never retried: a later call (the batch daemon
+    reconciles every cycle) or a heartbeat retry after an outage only RESUMES.
+
+    Refused albums are left to may_import, which asks again at import time and
+    refuses to file a copy another stack now holds.
+    """
+    global _adopted
+    ids = {int(i) for i in album_ids if i is not None}
+    with _lock:
+        first = not _adopted
+        _adopted = True
+        _pending_resume.update(ids - _held - _abandoned)
+        asked = set(_pending_resume)
+    if not first:
+        _resume_pending()
+        return
+    try:
+        granted = soularr.adopt_claims_remote(sorted(asked))
+    except Exception as ex:                          # noqa: BLE001
+        logger.warning(
+            f"Could not take back the leases of {len(asked)} resumed album(s) "
+            f"({ex}); retrying on the claim heartbeat. Leases this stack held "
+            f"before the restart and is not resuming lapse at the TTL.")
+        return
+    _settle_resume(asked, granted)
+
+
+def _resume_pending():
+    """Retry the resume for albums still waiting on their lease. Never raises."""
+    with _lock:
+        _pending_resume.difference_update(_held | _abandoned)
+        asked = set(_pending_resume)
+    if not asked:
+        return
+    try:
+        granted = soularr.resume_claims_remote(sorted(asked))
+    except Exception as ex:                          # noqa: BLE001
+        logger.warning(
+            f"Still could not take back the leases of {len(asked)} resumed "
+            f"album(s) ({ex}); retrying next heartbeat.")
+        return
+    _settle_resume(asked, granted)
+
+
+def _settle_resume(asked, granted):
+    ids = {a.get("id") for a in granted if isinstance(a, dict)}
+    got = asked & ids
+    with _lock:
+        # Only what was asked leaves: an album added by a concurrent call stays.
+        _pending_resume.difference_update(asked)
+    track(got)
+    refused = asked - got
+    if refused:
+        logger.warning(
+            f"Seekr did not grant {len(refused)} resumed album(s) back to this "
+            f"worker (another stack holds them, or they left the wanted list): "
+            f"{sorted(refused)}. They will not be imported unless Seekr grants "
+            f"them at import time.")
+    if got:
+        logger.info(f"Took back the leases of {len(got)} resumed album(s).")
 
 
 def held():
@@ -213,6 +299,9 @@ def heartbeat_once():
     rule is now load-bearing across stacks rather than merely tidy.
     """
     global _consecutive_failures
+    # A resume an outage interrupted at startup. Before the stale check, so an
+    # album granted here gets its track grace like any fresh claim.
+    _resume_pending()
     # Give back anything nothing is working BEFORE renewing, so a stale lease is
     # never renewed even once more. This is the backstop for every release site:
     # a path that forgets one now costs a lease until the next heartbeat rather
@@ -368,6 +457,10 @@ def release_if_held(album_ids):
     album_ids = [i for i in album_ids if i is not None]
     if not album_ids:
         return
+    # An album that finished while its resume was still pending must not be
+    # re-claimed by the next heartbeat's retry.
+    with _lock:
+        _pending_resume.difference_update(album_ids)
     current = held()
     mine = [i for i in album_ids if i in current]
     if not mine:
@@ -404,6 +497,7 @@ def release_all(keep=()):
         soularr.release_claims_remote(current)
     with _lock:
         _held.clear()
+        _pending_resume.clear()
         # The track stamps go with the holds. Left behind they would be stale
         # entries keyed by ids this worker no longer holds -- harmless today
         # (the grace is only read for HELD ids) but a dict that only ever grows

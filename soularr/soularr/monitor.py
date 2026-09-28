@@ -2144,7 +2144,8 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # is the same ceiling — see _import_backlogged). It is the JOURNALED
             # count, not the active one: an album stuck in the tail is exactly what an
             # operator needs to see, so residuals are shown rather than filtered out.
-            total_now, importing_now, active_importing_now, transferring =                 soularr._window_counts(grab_list, run_started_at, state_by_id)
+            total_now, importing_now, active_importing_now, transferring = (
+                soularr._window_counts(grab_list, run_started_at, state_by_id))
             admitted_now = total_now - importing_now
             # Publish the same numbers to _claim_limit, every poll -- including
             # the polls that skipped the top-up. A pause, a shutdown or an slskd
