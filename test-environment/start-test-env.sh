@@ -109,9 +109,14 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$HERE/media:/m1" -v "$HERE/media2:/m2" \
     [ -d "$s/logs" ] && find "$s/logs" -mindepth 1 -delete
   done
   true'
+# Every *.json in a Soularr var dir is run state (journals, tallies, latches such as
+# disk_pause.json, which is restored at startup). A glob rather than a list: the list
+# missed disk_pause, corruptions, chat_captcha and more as features added them, and
+# one drive's state leaked into the next (config drive 2026-09-28, F-19). Kept:
+# config.ini, instance_id (the fleet identity), the beets library, logs, stats.db.
 for d in soularr soularr2; do
-  rm -f "$d"/{grab_list,queue,force_import,parked_imports,rejections,search_denylist,download_blocklist,folder_cache,status,control}.json \
-        "$d"/failure_list.txt "$d"/rejected_users.txt "$d"/.soularr.lock "$d"/*.tmp
+  rm -f "$d"/*.json "$d"/*.tmp "$d"/.soularr.lock \
+        "$d"/failure_list.txt "$d"/rejected_users.txt "$d"/corrupt_users.txt
 done
 echo "    download trees, slskd databases and Soularr journals cleared"
 
