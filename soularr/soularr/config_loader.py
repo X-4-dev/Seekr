@@ -1023,6 +1023,27 @@ def initialize_api_clients():
     )
 
 
+# The stack's fleet identity: every claim, renew and release carries worker_name,
+# and check-in carries advertise_url to seekr_host_url. Changed mid-stream, the
+# next heartbeat renewed every held claim under the new name, Seekr said this
+# worker held none of them, and the stack abandoned them all: finished downloads
+# were refused at import, the old name's leases blocked every stack until the
+# TTL, and a ghost worker row stayed registered (config drive 2026-09-28, F-15).
+# So a hot reload keeps the running values; a restart applies the new ones.
+_RESTART_ONLY_IDENTITY = ("worker_name", "advertise_url", "seekr_host_url")
+
+
+def _keep_fleet_identity(before):
+    """Undo a hot change to the fleet identity, with a warning per key."""
+    for name, old in before.items():
+        new = getattr(soularr, name, None)
+        if old is not None and new != old:
+            logger.warning(
+                "config.ini changes %s from %r to %r, which needs a restart; "
+                "keeping %r until then.", name, old, new, old)
+            setattr(soularr, name, old)
+
+
 def maybe_reload_config():
     """
     Daemon-only: if config.ini's mtime advanced since the last read, re-read it and
@@ -1038,7 +1059,8 @@ def maybe_reload_config():
     still need a restart — the slskd client (host/api_key/url_base, from
     initialize_api_clients), the directory_fetch_semaphore (max_concurrent_fetches),
     and logging (setup_logging). The window sizes ARE live because the monitor
-    re-resolves them each poll.
+    re-resolves them each poll. The fleet identity ([Seekr] worker_name,
+    advertise_url, host_url) is deliberately kept: see _RESTART_ONLY_IDENTITY.
     """
     try:
         mtime = os.path.getmtime(soularr.config_file_path)
@@ -1068,7 +1090,9 @@ def maybe_reload_config():
                     _section, _key,
                 )
                 return False
+        identity = {name: getattr(soularr, name, None) for name in _RESTART_ONLY_IDENTITY}
         load_settings(cfg)  # refreshes soularr.* scalars/lists + soularr.config
+        _keep_fleet_identity(identity)
         # folder-cache sizing lives in initialize_runtime_state, not load_settings;
         # refresh the two cheap ints here so _maintain_folder_cache and cache reads
         # honour live edits too (the cache dict itself is left intact).
