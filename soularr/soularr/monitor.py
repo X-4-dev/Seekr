@@ -1578,6 +1578,31 @@ def _importing_counts(grab_list, since):
     return total, len(stamps), sum(1 for stamp in stamps if stamp >= since)
 
 
+def _window_counts(grab_list, since, state_by_id):
+    """_importing_counts plus `transferring`, all from ONE read of grab_list.
+
+    transferring = albums this poll classified "downloading" that are still in
+    grab_list and not yet importing. Counting them from a separate read let an
+    album finish between the two and be counted as transferring but not admitted,
+    so /api/status showed `transferring > admitted` for a poll (config drive
+    2026-09-28, F-07). One snapshot keeps transferring <= admitted, which the
+    window arithmetic in _resolve_window relies on.
+    """
+    with soularr.grab_list_lock:
+        total = len(grab_list)
+        stamps = [
+            entry.get("import_started_at") or 0
+            for entry in grab_list.values()
+            if entry.get("import_state") == "importing"
+        ]
+        transferring = sum(
+            1 for aid, st in state_by_id.items()
+            if st == "downloading" and aid in grab_list
+            and grab_list[aid].get("import_state") != "importing"
+        )
+    return total, len(stamps), sum(1 for stamp in stamps if stamp >= since), transferring
+
+
 def _import_backlogged(active_importing, ceiling):
     """
     True when the import tail is at its bound and admission must pause.
@@ -2079,10 +2104,9 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # returns, so it lingers in state_by_id; exclude anything no longer in
             # grab_list so a just-completed album doesn't inflate the transferring
             # count and wrongly pause refill.
-            transferring = sum(
-                1 for aid, st in state_by_id.items()
-                if st == "downloading" and aid in grab_list
-            )
+            #
+            # Counted in the same grab_list read as admitted/importing below
+            # (_window_counts), so the two can never disagree (F-07).
             # Phase 4.3: publish the live window counts + heartbeat (a no-op outside
             # daemon mode). Reflects this cycle's admitted/transferring/pending.
             # `admitted` counts only albums still occupying an slskd slot, matching
@@ -2092,8 +2116,7 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # is the same ceiling — see _import_backlogged). It is the JOURNALED
             # count, not the active one: an album stuck in the tail is exactly what an
             # operator needs to see, so residuals are shown rather than filtered out.
-            total_now, importing_now, active_importing_now = soularr._importing_counts(
-                grab_list, run_started_at)
+            total_now, importing_now, active_importing_now, transferring =                 soularr._window_counts(grab_list, run_started_at, state_by_id)
             admitted_now = total_now - importing_now
             # Publish the same numbers to _claim_limit, every poll -- including
             # the polls that skipped the top-up. A pause, a shutdown or an slskd

@@ -982,3 +982,17 @@ class TestWindowedPipelineEndToEnd:
         assert s.search_cache == {}                  # cache cleaned up per album
         # user_load decremented on every completion (no monotonic leak).
         assert all(v == 0 for v in s.user_load.values())
+
+
+class TestWindowCounts:
+    """F-07 (config drive 2026-09-28): /api/status showed transferring >
+    admitted for a poll, because an album that moved to "importing" was still
+    counted as transferring from an earlier read."""
+
+    def test_an_importing_album_is_not_transferring(self, s):
+        grab = {1: {}, 2: {"import_state": "importing", "import_started_at": 10},
+                3: {}}
+        states = {1: "downloading", 2: "downloading", 3: "queued", 4: "downloading"}
+        total, importing, active, transferring = s._window_counts(grab, 5, states)
+        assert (total, importing, active, transferring) == (3, 1, 1, 1)
+        assert transferring <= total - importing
