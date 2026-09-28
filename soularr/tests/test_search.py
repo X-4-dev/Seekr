@@ -1635,3 +1635,29 @@ class TestRefill:
         monkeypatch.setattr(s, "enqueue_plan", enq)
         s._refill([self._album(1)], {}, [], [], set(), {1: 2})
         assert seen["retries"] == 2
+
+
+class TestSearchBlacklistWholeWords:
+    """F-05 (config drive 2026-09-28): search_blacklist stripped substrings
+    inside words, e.g. `EP` turned "Depeche Mode" into "Deche Mode"."""
+
+    @pytest.mark.parametrize("raw, words, expected", [
+        ("Def Leppard Pyromania EP", ["EP"], "Def Leppard Pyromania"),
+        ("Depeche Mode Violator", ["EP"], "Depeche Mode Violator"),
+        ("Oliver Tree Ugly Is Beautiful (Live)", ["Live"], "Oliver Tree Ugly Is Beautiful ()"),
+        ("Album Deluxe Edition", ["deluxe", "EDITION"], "Album"),
+        ("Vol. 2", ["Vol"], ". 2"),
+    ])
+    def test_whole_words_only(self, s, raw, words, expected):
+        s.search_blacklist = words
+        assert s._build_search_query(raw) == expected
+
+    def test_the_prepended_artist_is_never_stripped(self, s, mock_slskd):
+        s.config = _make_config(album_prepend_artist="True")
+        s.search_blacklist = ["Live"]
+        mock_slskd.searches.search_text.return_value = {"id": "sid"}
+        mock_slskd.searches.state.return_value = {"state": "Completed, TimedOut"}
+        mock_slskd.searches.search_responses.return_value = []
+        s.search_for_album({"id": 1, "title": "Throwing Copper Live", "artistName": "Live"})
+        called = mock_slskd.searches.search_text.call_args.kwargs["searchText"]
+        assert called == "Live Throwing Copper"

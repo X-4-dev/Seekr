@@ -375,12 +375,19 @@ def _index_responses(search_results):
 
 
 def _build_search_query(raw_query):
-    """Apply the configured search_blacklist stripping and double-space cleanup."""
+    """Apply the configured search_blacklist stripping and double-space cleanup.
+
+    WHOLE WORDS ONLY. The docs call search_blacklist "words", and a bare
+    substring match stripped them out of the middle of other words: with
+    `EP`, "Depeche Mode Violator" became "Deche Mode Violator" and "Def Leppard"
+    "Def Lpard" (config drive 2026-09-28, F-05). A mangled query returns
+    nothing, and enough empty searches un-want the album.
+    """
     query = raw_query
     original_query = query
     for word in soularr.search_blacklist:
         if word:
-            pattern = re.compile(re.escape(word), re.IGNORECASE)
+            pattern = re.compile(r"(?<!\w)" + re.escape(word) + r"(?!\w)", re.IGNORECASE)
             query = pattern.sub("", query)
     # Clean up double spaces
     query = " ".join(query.split())
@@ -393,11 +400,13 @@ def search_for_album(album):
     album_title = album["title"]
     artist_name = album["artistName"]
     album_id = album["id"]
-    if len(album_title) == 1:
-        raw_query = artist_name + " " + album_title
+    # The blacklist strips words from the TITLE only, never from the artist name
+    # prepended to it: an artist is not release-type noise (F-05).
+    title_query = soularr._build_search_query(album_title)
+    if len(album_title) == 1 or soularr.config.getboolean("Search Settings", "album_prepend_artist", fallback=False):
+        query = " ".join(f"{artist_name} {title_query}".split())
     else:
-        raw_query = artist_name + " " + album_title if soularr.config.getboolean("Search Settings", "album_prepend_artist", fallback=False) else album_title
-    query = soularr._build_search_query(raw_query)
+        query = title_query
     try:
         results = soularr._run_search(query, search_timeout=soularr.config.getint("Search Settings", "search_timeout", fallback=5000))
     except soularr.SearchDisrupted as ex:
