@@ -74,6 +74,19 @@ def reset():
         _last_result = None
 
 
+def _visible(names):
+    """Sorted entry names, minus dotfiles.
+
+    A dot-named entry is never an album and never this pipeline's to delete: the
+    repo's `.gitkeep` placeholders, a `.nomedia`, a Syncthing `.stfolder` marker.
+    The reaper used to remove them once they aged past reap_min_age, and count a
+    0-byte `.gitkeep` as "1 duplicate album" in the pass summary (config drive
+    2026-09-28, F-17). `.staging`, the one dot-dir the pipeline owns, has its own
+    passes (reap_staging_residue, salvage_staged_albums) that list INSIDE it.
+    """
+    return sorted(name for name in names if not name.startswith("."))
+
+
 def _newest_mtime(path):
     """
     Newest mtime anywhere in `path`, or **None when it could not be read**.
@@ -181,7 +194,7 @@ def reap_directory_contents(root, cutoff, purpose):
     if not root:
         return report
     try:
-        names = sorted(os.listdir(root))
+        names = _visible(os.listdir(root))
     except FileNotFoundError:
         return report
     except OSError:
@@ -455,7 +468,7 @@ def discover_residue(cutoff):
         return [], 0
     protected = soularr.protected_dirs()
     try:
-        names = sorted(os.listdir(root))
+        names = _visible(os.listdir(root))
     except FileNotFoundError:
         return [], 0
     except OSError:
@@ -644,7 +657,7 @@ def reap_staging_residue(grab_list, cutoff):
         return report
     root = os.path.join(soularr.slskd_download_dir, soularr.importer.STAGING_SUBDIR)
     try:
-        names = sorted(os.listdir(root))
+        names = _visible(os.listdir(root))
     except FileNotFoundError:
         return report
     except OSError:
@@ -732,7 +745,7 @@ def salvage_staged_orphans(grab_list, cutoff):
         return report
     root = os.path.join(soularr.slskd_download_dir, soularr.importer.STAGING_SUBDIR)
     try:
-        names = sorted(os.listdir(root))
+        names = _visible(os.listdir(root))
     except FileNotFoundError:
         return report
     except OSError:
