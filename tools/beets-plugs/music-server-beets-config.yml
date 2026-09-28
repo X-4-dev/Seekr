@@ -1,13 +1,13 @@
 directory: /mnt/data/music
 library: /home/debian/beets/library.db
+#This sets where I want my music stored (directory), and where the database file is located (library).
 
-plugins: duplicates fetchart embedart musicbrainz deezer discogs missing mbsync lyrics
+pluginpath: [/home/debian/beets/plugins]
+plugins: duplicates fetchart embedart musicbrainz deezer discogs missing mbsync lyrics beettiming indexedpaths discard_weak discogspacer
+#These are the plugins that I use to maintain my metadata. "the" is able to recognize prefixes in artist names, and move them to the end of the string. "fetchart" and "embedart" are relatively self-explanatory. "scrub" clears all metadata before applying the new, clean metadata.
 
-# The plugins in this directory (see README.md) load from a pluginpath directory,
-# which also holds the lyrics fork so a beets reinstall cannot wipe it. Copy the
-# .py files there, then add each name to `plugins:` above:
-#   discard_weak  indexedpaths  beettiming  discogspacer
-# pluginpath: [/home/debian/beets/plugins]
+beettiming:
+  path: /home/debian/beets/beettiming.jsonl
 
 import:
     move: yes
@@ -46,19 +46,23 @@ musicbrainz:
 
 deezer:
     search_query_ascii: no
-    data_source_mismatch_penalty: 0.4
-    search_limit: 4
+    data_source_mismatch_penalty: 0.2
+    search_limit: 2
 
 discogs:
-    user_token: XXXXXXXXXXXXX
+    user_token: YOUR_DISCOGS_TOKEN
     index_tracks: no
     featured_string: Feat.
-    data_source_mismatch_penalty: 0.2
-    search_limit: 4
+    data_source_mismatch_penalty: 0.4
+    search_limit: 2
+
+#When I use the "import" command, I want beets to move the files, not copy them. This is because I run beets in my downloads folder, where I download all of my music to, and want those files to be moved neatly into my music drive.
 
 per_disc_numbering: yes
+#By default, if there are two discs in an album, beets will ignore the fact that there's two discs. If there's 10 songs in disc 1, and 10 in disc 2, the first track of disc 2 is numbered as 11. I want my discs tagged separately, so track 1 of disc 2 starts over as track 1.
 
 threaded: yes
+#Self-explanatory
 
 match:
     strong_rec_thresh: 0.2
@@ -75,35 +79,12 @@ match:
         medium: 0.2
 
 lyrics:
-    auto: yes
+    auto: no
     fallback: ''
     dist_thresh: 0.20
-    sources: [irclib] #, genius]
+    sources: [lrcmux, lrclib, genius]
     synced: no
-    # Options of the lyrics fork (soularr/beets/pluginpath/lyrics.py), at their
-    # defaults. Source names: lrclib lrcmux genius google tekstowo musixmatch.
-    # per_item_timeout: 30             # seconds per track across all sources; 0 = none
-    # lrcmux:
-    #     url: https://api.lrcmux.dev
-    #     sources: []
-    # proxy:                           # HTTP(S) proxy for every lyrics source
-    # genius_api_key:
-    # genius_api_keys_file: ~/beets/genius_keys.txt   # one key per line; wins over the key
-    # genius_proxy:                    # Genius only; else `proxy`
-    # genius_rotations: 8
-    # genius_min_interval: 0.5
-    # google_API_key:
-    # google_engine_ID: 009217259823014548361:lndtuqkycfu
-    # auto_ignore:
-    # force: no
-    # keep_synced: no
-    # local: no
-    # print: no
-    # rest_directory:
-    # translate:
-    #     api_key:
-    #     from_languages: []
-    #     to_language:
+    genius_api_keys_file: ~/beets/genius_keys.txt
 
 
 fetchart:
@@ -113,42 +94,30 @@ fetchart:
       - itunes
       - lastfm
       - spotify
-      - amazon
       - coverart
-    lastfm_key: XXXXXXXXXXXXX
+    lastfm_key: YOUR_LASTFM_API_KEY
+
+#This is the arguments for the fetchart plugin. The minimum width of the downloaded album art is 400 pixels. The maximum deviation from perfectly square the photo can have is 10px, either vertically or horizontally. The sources are a list of where beets will look for album art, starting at the left and going to the right. I put filesystem first so beets checks my files for a cover first, and only goes onto the internet to find one if there isn't one already.
 
 embedart:
     auto: yes
     ifempty: yes
+    #compare_threshold: 0
+#Embed art is great, but it slows down the import process a lot. I run the command when I want to and have a lot of time to spare. I do not want it to automatically run when I import my music
 
-# discard_weak (README.md, "discard_weak on the music server"). Inert unless
-# `enabled`. ALWAYS set dest -- an empty dest deletes outright -- and keep it out
-# of the inbox and out of /mnt/data/music.
-# discard_weak:
-#     enabled: no
-#     sources: [/mnt/data/uploaded_music]
-#     dest: /mnt/data/discarded
-#     log: /home/debian/import_tracks/scripts/discarded.log
-#     max_distance: 0.85
-#     no_candidates: park         # park | discard; keep park (a mirror outage looks like this)
-#     track_count: discard        # park | discard
-#     dry_run: no
-#     path_check: no
-#     path_check_dry_run: yes
-#     path_min_similarity: 0.8
-#     relabel_import_log: yes   # beets' `skip` line in skipped.log -> discarded-<class>
-
-# beettiming (README.md, "beettiming"): import profiler + requests timeout guard.
-# beettiming:
-#     path: /home/debian/beets/beettiming.jsonl   # default <beets config dir>/beettiming.jsonl
-#     max_bytes: 209715200        # rotation ceiling, checked at start-up
-#     http_timeout: [10, 30]      # (connect, read) for requests with none; null = off
-
-# discogspacer: requests per minute kept spare under Discogs' limit.
-# discogspacer:
-#     headroom: 2
-
-# indexedpaths has no options.
+discard_weak:
+    enabled: yes
+    sources: [/mnt/data/uploaded_music]
+    dest: /mnt/data/discarded
+    log: /home/debian/beets/discarded.log
+    track_count: discard    # see above; revisit after the dry run
+    no_candidates: park     # keep: an MB mirror outage would discard a whole run
+    max_distance: 0.71      # never measured; the server's strong_rec_thresh is 0.2
+    dry_run: no
+    path_check: yes         # see "The path check": depends on folder names
+    path_check_dry_run: no  # keep until the would-path_mismatch lines look right
+    path_min_similarity: 0.8
+    relabel_import_log: yes
 
 paths:
     default: $albumartist/$album%if{$original_year, ($original_year),%if{$year, ($year)}}/$disc-$track $title
