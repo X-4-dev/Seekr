@@ -52,7 +52,12 @@ pluginpath: [/app/beets/pluginpath]
 # library (beets/pluginpath/indexedpaths.py). This library is a copy of the music
 # server's, so without it every imported track costs a full scan (~1.8s at 720k
 # tracks) while holding beets' only DB lock.
-plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict lyrics discard_weak indexedpaths
+# filenametracks and fromfilename fill in track numbers and titles from filenames
+# when the tags have none; without them beets matches those tracks by length alone
+# and swaps any within 10s of each other (beets/pluginpath/filenametracks.py).
+# filenametracks must come BEFORE fromfilename: it reads `Artist - Album - 01 -
+# Title` too, and a title it fills is one fromfilename then leaves alone.
+plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict lyrics discard_weak indexedpaths filenametracks fromfilename
 
 import:
   move: yes              # move files into `directory` (don't copy — source is the staging folder)

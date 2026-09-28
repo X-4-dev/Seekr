@@ -35,6 +35,12 @@ copying into the install's `pluginpath` directory and listing them in `plugins:`
   beettiming measured at 30% of an import's wall time. See
   [Deploying `discogspacer`](#deploying-discogspacer) below.
   Tests: `tests/test_beets_discogspacer.py`.
+- `filenametracks.py`: fills in missing track numbers and titles from filenames,
+  so beets stops swapping untagged tracks of similar length. The master copy is
+  **`soularr/beets/pluginpath/filenametracks.py`**, shipped in Soularr's image; the
+  copy here is byte-identical (a test enforces it). See
+  [Deploying `filenametracks`](#deploying-filenametracks) below.
+  Tests: `tests/test_beets_filenametracks.py`.
 - `music-server-beets-config.yml`: copy of the server's config (tokens redacted).
 
 ## Upgrading the server to beets 2.14.1
@@ -482,6 +488,38 @@ per-track scan. Their image ships the plugin and loads it; see Soularr's README.
    ~18s to well under 1s per album. The expected bottleneck after that is the
    metadata lookup (~5.7s per album), then fetchart. That is when Deezer's and
    Discogs' `search_limit` start to matter.
+
+## Deploying `filenametracks`
+
+When a download's tags have no track number and no title, beets tells the tracks
+apart by length alone. `match.track_length_grace` (10s) makes any closer pair an
+exact tie, and beets hands ties out in file order: Maria McKee - High Dive
+(2026-09-28) was identified correctly and imported with 8 of 14 tracks swapped in
+pairs, every pair within 10s.
+
+beets' `fromfilename` reads `01 - Title.flac`, but not
+`Artist - Album - 01 - Title.flac`. It reads that as artist - title - tag, gives
+up because the "tag" differs per file, and sets each title to the whole filename
+with no track number. The tracks land right, but the album scores 51.5% instead of
+82.4% (measured in the tests), low enough to be skipped.
+
+The plugin finds the track number column shared by every filename in the album,
+after identical leading text (nothing, or `Artist - Album - `), and also reads
+`01. Title`, `01_Title`, `(01) Title` and disc-track `1-03 Title`. It fills only a
+track number of 0 and an empty title, or a title that is the whole filename. If any
+filename does not fit, or two files in one folder share a number, it changes
+nothing. It never raises into an import. Tested on beets 2.12.0 (this server) and
+2.14.1 (Soularr's pin), including a real import of the High Dive case.
+
+1. Copy `filenametracks.py` into `/home/debian/beets/plugins`.
+2. Add `filenametracks` to `plugins:` **before `fromfilename`**. Both run as each
+   album starts, in list order. Listed first, `filenametracks` fills the titles and
+   `fromfilename` leaves them alone. Listed after, it still fills the track
+   numbers and replaces whole-filename titles, but keeps any other title
+   `fromfilename` read (for `Artist - 01 Title` that is `01 Title`).
+3. `beet version` should list `filenametracks`. During an import, a verbose run
+   (`beet -v import`) logs `filenametracks: track numbers/titles from filenames
+   for N of M files` for each album it filled.
 
 ## Deploying `discogspacer`
 

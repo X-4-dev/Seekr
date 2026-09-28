@@ -1101,7 +1101,7 @@ afterwards, so a config seeded before this feature will not load the plugin. Add
 both lines to `<beets_config_dir>/config.yaml`:
 
     pluginpath: [/app/beets/pluginpath]
-    plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict lyrics discard_weak indexedpaths
+    plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict lyrics discard_weak indexedpaths filenametracks fromfilename
 
 Soularr checks this at the first beets import of each run and logs a WARNING
 naming these exact lines when the plugin is not loaded.
@@ -1122,6 +1122,28 @@ warning and beets carries on without it.
 **Existing installs need a one-time config edit:** append `indexedpaths` to the
 `plugins:` line of `<beets_config_dir>/config.yaml`. The config drift check names it
 under "plugins the image loads but this config does not" until you do.
+
+#### Track numbers from filenames (`filenametracks`)
+
+When a download's tags carry no track number and no title, beets tells the tracks
+apart by length alone, and any difference within `match.track_length_grace` (10s)
+costs nothing. Tracks within 10s of each other are exact ties, so an album beets
+identified correctly is imported with those tracks swapped (Maria McKee - High
+Dive: 8 of 14 tracks, swapped in pairs). beets' own `fromfilename` reads
+`01 - Title.flac` but not `Artist - Album - 01 - Title.flac`: it assigns those
+tracks correctly but scores the album 51.5% instead of 82.4%, enough to park it.
+
+The `filenametracks` plugin (`beets/pluginpath/filenametracks.py`) finds the track
+number column shared by every filename in the album — after identical leading text,
+such as nothing or `Artist - Album - ` — and fills only a track number of 0 and an
+empty title (or one that is the whole filename). If any filename does not fit, or
+two files in one folder share a number, it changes nothing. Real tags always win.
+
+**Existing installs need a one-time config edit:** append
+`filenametracks fromfilename`, in that order, to the `plugins:` line of
+`<beets_config_dir>/config.yaml`. If `fromfilename` is already there, put
+`filenametracks` before it: both run as each album starts, in list order, and
+`fromfilename` leaves alone a title `filenametracks` has filled.
 
 ---
 
