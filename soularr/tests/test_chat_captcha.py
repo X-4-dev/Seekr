@@ -448,9 +448,27 @@ def test_worker_survives_a_failing_pass(s, monkeypatch):
     assert len(calls) == 2
 
 
-def test_thread_not_started_when_disabled(s, monkeypatch):
+def test_thread_started_even_when_disabled(s, monkeypatch):
+    """F-13 (config drive 2026-09-28): started only when enabled, a False ->
+    True hot reload never started the responder. It now always runs and does
+    nothing while the flag is off, so the flag can be flipped either way."""
     monkeypatch.setattr(s, "enable_chat_captcha", False)
-    assert chat_captcha.start_chat_captcha_thread() is None
+    monkeypatch.setattr(s, "chat_poll_interval", 0)
+    polled = []
+
+    def poll():
+        polled.append(s.enable_chat_captcha)
+        if len(polled) == 1:
+            s.enable_chat_captcha = True       # the hot reload
+        else:
+            s.shutdown_event.set()
+        return 0
+
+    monkeypatch.setattr(chat_captcha, "poll_conversations_once", poll)
+    thread = chat_captcha.start_chat_captcha_thread()
+    assert thread is not None
+    thread.join(timeout=5)
+    assert polled == [False, True]
 
 
 def test_thread_started_when_enabled(s, monkeypatch):
