@@ -38,6 +38,30 @@ class Worker(NamedTuple):
     registered: bool = True
 
 
+def _registered_key_advice(w: Worker, result):
+    """A worker's result with the key advice fixed for a registered stack.
+
+    downloader.py's wording ("set SOULARR_API_KEY") is right for the
+    single-stack stand-in, whose key IS Seekr's setting, and wrong for a
+    registered stack, whose key is the one it declared at check-in (config
+    drive 2026-09-28, F-02). One place for queue, stats and command, so the
+    three cannot drift. Recognises a key failure by its structured fields
+    (auth_error, configured False, upstream_status 401), never by the text.
+    """
+    if not w.registered or not isinstance(result, dict):
+        return result
+    if result.get("auth_error") or result.get("upstream_status") == 401:
+        return {**result, "error": downloader.registered_key_error(
+            w.name, bool(w.api_key))}
+    # A registered worker always has a base_url (resolve_workers drops rows
+    # without one), so `configured: False` can only be the missing key.
+    if result.get("configured") is False and not w.api_key:
+        return {**result, "error": (
+            downloader.registered_key_error(w.name, False)
+            + " (status polling works without it; control needs it)")}
+    return result
+
+
 def resolve_workers(db, settings_catalog, *, rows=None) -> list[Worker]:
     """The stacks Seekr should talk to, in name order.
 
@@ -805,7 +829,8 @@ def queue(db, settings_catalog, *, queue_fn=None) -> dict:
         result.setdefault("albums", [])
         result.update({"workers": {}, "worker_count": 0})
         return result
-    results = fan_out(workers, lambda w: queue_fn(w.base_url, w.api_key))
+    results = fan_out(workers, lambda w: _registered_key_advice(
+        w, queue_fn(w.base_url, w.api_key)))
     albums = []
     for name in sorted(results):
         for album in (results[name].get("albums") or []):
@@ -886,16 +911,7 @@ def command(db, settings_catalog, action, *, worker=None,
 
     def _call(w: Worker) -> dict:
         code, body = command_fn(w.base_url, w.api_key, action)
-        if (w.registered and not w.api_key and isinstance(body, dict)
-                and body.get("configured") is False and w.base_url):
-            # downloader.command says "set SOULARR_API_KEY", which is right for
-            # the single-stack stand-in and wrong here: this key is the one
-            # the STACK declared at check-in, and setting Seekr's variable
-            # changes nothing (config drive 2026-09-28, F-02).
-            body = {**body, "error": (
-                f"stack {w.name} declared no control key: set [API] api_key "
-                f"(or SOULARR_API_KEY) on that stack and restart it "
-                f"(status polling works without it; control needs it)")}
+        body = _registered_key_advice(w, body)
         return {"code": code, "body": body}
 
     results = fan_out(workers, _call)
@@ -1075,7 +1091,8 @@ def stats(db, settings_catalog, *, window=None, limit=None,
         return result
     results = fan_out(
         workers,
-        lambda w: stats_fn(w.base_url, w.api_key, window=window, limit=limit))
+        lambda w: _registered_key_advice(
+            w, stats_fn(w.base_url, w.api_key, window=window, limit=limit)))
     up = sorted(n for n, r in results.items() if r.get("reachable"))
     down = sorted(n for n in results if n not in up)
 

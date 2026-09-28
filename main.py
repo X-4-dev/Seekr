@@ -2241,6 +2241,31 @@ def resume_wanted_claims(req: ResumeClaimRequest):
             "ttl_seconds": CLAIM_TTL_SECONDS}
 
 
+class AdoptClaimRequest(BaseModel):
+    """A restarted worker's resumed set. Empty is allowed: "I resume nothing"."""
+    worker: str = Field(min_length=1, max_length=128)
+    album_ids: list[int] = Field(default_factory=list, max_length=500)
+
+
+@app.post("/wanted/claim/adopt")
+def adopt_wanted_claims(req: AdoptClaimRequest):
+    """A restarted worker's first claim call: resume these, release the rest.
+
+    The resume above, plus dropping every OTHER claim this worker holds. A clean
+    stop keeps the leases of the albums the next start will resume, but some of
+    those never resume (reconcile drops them, or the journal was deleted), and a
+    crash keeps everything. Nothing renews those leases, and the ordinary claim
+    skips albums held by anyone -- the holder included -- so without this they
+    are unclaimable fleet-wide until the TTL. Same response shape as resume.
+    """
+    db.touch_worker(req.worker)
+    albums = db.claim_specific_albums(
+        req.worker, _resolved_claim_ids(req.album_ids),
+        ttl_seconds=CLAIM_TTL_SECONDS, release_others=True)
+    return {"albums": [_clean_album(a) for a in albums],
+            "ttl_seconds": CLAIM_TTL_SECONDS}
+
+
 @app.post("/wanted/claim/renew")
 def renew_wanted_claims(req: ClaimIdsRequest):
     db.touch_worker(req.worker)

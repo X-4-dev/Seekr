@@ -550,6 +550,15 @@ class LogStreamTest(unittest.TestCase):
         chunks = self._drain(downloader.log_stream(_BASE, "k", http=http))
         self.assertIn(b"API key required", chunks)
 
+    def test_401_for_a_registered_stack_names_the_stack(self):
+        """F-02: a registered stack's key is the one it declared, so pointing at
+        Seekr's SOULARR_API_KEY sends the operator to a setting that does nothing."""
+        http = _FakeHttp(_FakeResponse(401))
+        chunks = self._drain(
+            downloader.log_stream(_BASE, "k", http=http, stack="soularr2"))
+        self.assertIn(b"stack soularr2 rejected the key it declared", chunks)
+        self.assertNotIn(b"SOULARR_API_KEY", chunks)
+
     def test_non_200_yields_error_event(self):
         http = _FakeHttp(_FakeResponse(404))
         chunks = self._drain(downloader.log_stream(_BASE, "k", http=http))

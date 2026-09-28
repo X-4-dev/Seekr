@@ -750,6 +750,32 @@ class ClaimApiTest(_QueueFixture):
             json={"worker": "w1", "album_ids": [self.alpha1]})
         self.assertEqual(r.json()["released"], 1)
 
+    def test_adopt_resumes_the_given_ids_and_releases_the_rest(self):
+        """F-12: a restarted stack's leftover leases (albums it will not
+        resume) are released, so the fleet can claim them now, not at the TTL."""
+        self.client.post("/wanted/claim", json={"worker": "w1", "limit": 2})
+        r = self.client.post(
+            "/wanted/claim/adopt",
+            json={"worker": "w1", "album_ids": [self.alpha1]})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([a["id"] for a in r.json()["albums"]], [self.alpha1])
+        self.assertEqual(self.db.claim_counts_by_worker(), {"w1": 1})
+
+    def test_adopt_accepts_an_empty_list(self):
+        """"I resume nothing" -- a crash or deleted journal's leftovers go."""
+        self.client.post("/wanted/claim", json={"worker": "w1", "limit": 2})
+        r = self.client.post("/wanted/claim/adopt",
+                             json={"worker": "w1", "album_ids": []})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["albums"], [])
+        self.assertEqual(self.db.claim_counts_by_worker(), {})
+
+    def test_adopt_never_touches_another_workers_claims(self):
+        self.client.post("/wanted/claim", json={"worker": "w2", "limit": 2})
+        self.client.post("/wanted/claim/adopt",
+                         json={"worker": "w1", "album_ids": []})
+        self.assertEqual(self.db.claim_counts_by_worker(), {"w2": 2})
+
     def test_get_wanted_still_returns_claimed_albums(self):
         """/wanted is the operator's and the UI's view of the queue. Filtering
         claimed albums out of it would be a silent contract break for
