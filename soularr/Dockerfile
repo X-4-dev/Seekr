@@ -56,5 +56,12 @@ ENV MALLOC_ARENA_MAX=2
 # HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 \
 #   CMD python -c "import json,time,sys; d=json.load(open('/data/status.json')); sys.exit(0 if time.time()-d.get('heartbeat',0) < 600 else 1)"
 
+# The version /api/status and Seekr's panel show (status._resolve_version). The
+# image has no .git, so without a stamp every container reported "unknown".
+# build_soularr.sh and the test environment pass `git describe --always --dirty`.
+# Declared last so a new commit only rebuilds this one layer.
+ARG SOULARR_VERSION=
+ENV SOULARR_VERSION=${SOULARR_VERSION}
+
 ENTRYPOINT ["tini", "-g", "--"]
 CMD ["/app/run.sh"]

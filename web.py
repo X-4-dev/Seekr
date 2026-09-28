@@ -6889,7 +6889,9 @@ def downloader_stream(request: Request, worker: Optional[str] = None):
             status_code=status.HTTP_404_NOT_FOUND)
     target = workers[0]
     return StreamingResponse(
-        downloader.log_stream(target.base_url, target.api_key),
+        downloader.log_stream(
+            target.base_url, target.api_key,
+            stack=target.name if target.registered else None),
         media_type="text/event-stream",
         headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
     )

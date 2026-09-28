@@ -1185,3 +1185,64 @@ class TestImportJournaling:
             stop.set()
             for t in import_threads:
                 t.join(5)
+
+
+class TestRequeueBudget:
+    """F-16 (config drive 2026-09-28): due requeues ran back to back on the
+    driver thread, 3-7 s each, so a peer that stalled a whole album froze the
+    driver (no heartbeat, pause/stop unapplied) for 17 x 3 s. Past
+    REQUEUE_BUDGET_SECONDS in one poll, the rest wait for the next poll."""
+
+    def _setup(self, s, mock_slskd, monkeypatch, n_failed=5, cost=6.0):
+        import threading
+        clock = {"mono": 0.0}
+        monkeypatch.setattr(s.time, "monotonic", lambda: clock["mono"])
+        monkeypatch.setattr(s.time, "time", lambda: 10_000.0)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, g, lock=None: None)
+        monkeypatch.setattr(s, "remove_local_file_and_orphans", lambda *a, **k: None)
+        requeued = []
+
+        def enqueue(username, files, file_dir, keep_filenames=None, album_id=None):
+            clock["mono"] += cost          # what one requeue costs the driver
+            requeued.append(files[0]["filename"])
+            return [{"id": "new-" + files[0]["filename"]}]
+
+        monkeypatch.setattr(s, "slskd_do_enqueue", enqueue)
+        states = {"a": ("Completed, Succeeded", 10, 0)}
+        files = [{"username": "u", "id": "a", "filename": "fa", "file_dir": "d", "size": 10,
+                  "status": {"state": "Completed, Succeeded", "bytesTransferred": 10,
+                             "averageSpeed": 0}}]
+        for i in range(n_failed):
+            states[f"b{i}"] = ("Completed, Errored", 5, 0)
+            states[f"new-f{i}"] = ("Queued, Remotely", 0, 0)
+            files.append({"username": "u", "id": f"b{i}", "filename": f"f{i}", "file_dir": "d",
+                          "size": 10, "retry": 1, "retry_after": 1.0,
+                          "status": {"state": "Completed, Errored", "bytesTransferred": 5,
+                                     "averageSpeed": 0}})
+
+        def status(username, file_id):
+            st = states[file_id]
+            return {"state": st[0], "bytesTransferred": st[1], "averageSpeed": st[2]}
+
+        mock_slskd.transfers.get_download.side_effect = status
+        grab_list = {1: {"title": "T", "artist": "A", "files": files}}
+        return grab_list, requeued, threading.Lock()
+
+    def test_a_burst_is_spread_over_polls(self, s, mock_slskd, monkeypatch):
+        grab_list, requeued, lock = self._setup(s, mock_slskd, monkeypatch)
+        s._poll_cycle(grab_list, [], [], lock)
+        # 0 s: first runs (always); 6 s: second runs; 12 s >= 10 s: the rest wait.
+        assert requeued == ["f0", "f1"]
+        s._poll_cycle(grab_list, [], [], lock)
+        assert requeued == ["f0", "f1", "f2", "f3"]
+        s._poll_cycle(grab_list, [], [], lock)
+        assert requeued == ["f0", "f1", "f2", "f3", "f4"]
+
+    def test_one_requeue_always_runs_however_slow(self, s, mock_slskd, monkeypatch):
+        grab_list, requeued, lock = self._setup(s, mock_slskd, monkeypatch, n_failed=2,
+                                                cost=60.0)
+        s._poll_cycle(grab_list, [], [], lock)
+        assert requeued == ["f0"]
+        s._poll_cycle(grab_list, [], [], lock)
+        assert requeued == ["f0", "f1"]

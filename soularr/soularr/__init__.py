@@ -714,6 +714,7 @@ from soularr.monitor import (  # noqa: E402,F401
     _resolve_window,
     _remove_album_downloads,
     _importing_counts,
+    _window_counts,
     _import_backlogged,
 )
 from soularr.daemon import (  # noqa: E402,F401

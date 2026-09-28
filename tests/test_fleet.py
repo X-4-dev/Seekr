@@ -38,7 +38,7 @@ class ResolveWorkersTest(_DBFixture):
         it does today. This is the whole back-compat contract."""
         s = _FakeSettings(SOULARR_URL="http://old:8265", SOULARR_API_KEY="k")
         got = fleet.resolve_workers(self.db, s)
-        self.assertEqual(got, [fleet.Worker("default", "http://old:8265", "k")])
+        self.assertEqual(got, [fleet.Worker("default", "http://old:8265", "k", registered=False)])
 
     def test_no_registry_and_no_setting_is_no_workers(self):
         s = _FakeSettings()
@@ -58,7 +58,7 @@ class ResolveWorkersTest(_DBFixture):
         self.db.touch_worker("surprise")
         s = _FakeSettings(SOULARR_URL="http://old:8265")
         got = fleet.resolve_workers(self.db, s)
-        self.assertEqual(got, [fleet.Worker("default", "http://old:8265", "")])
+        self.assertEqual(got, [fleet.Worker("default", "http://old:8265", "", registered=False)])
 
     def test_a_disabled_worker_is_excluded(self):
         self.db.upsert_worker("s1", base_url="http://a:8265")
@@ -645,6 +645,61 @@ class CommandConfigurationFaultTest(_DBFixture):
             command_fn=lambda b, k, a: (400, {"ok": False,
                                               "error": "set SOULARR_API_KEY"}))
         self.assertEqual(code, 400)
+
+    def test_a_keyless_registered_stack_is_named_in_the_error(self):
+        """F-02 (config drive 2026-09-28): the error said "set SOULARR_API_KEY",
+        which an operator reads as Seekr's variable. For a registered stack the
+        key is the one the STACK declared, so the error must say so."""
+        import downloader
+        self.db.upsert_worker("soularr2", base_url="http://b")
+        code, body = fleet.command(self.db, _FakeSettings(), "pause",
+                                   command_fn=downloader.command)
+        self.assertEqual(code, 400)
+        err = body["results"]["soularr2"]["body"]["error"]
+        self.assertIn("stack soularr2 declared no control key", err)
+        self.assertIn("[API] api_key", err)
+        self.assertIn("stack soularr2", body["error"])
+
+    def test_the_single_stack_stand_in_keeps_seekrs_wording(self):
+        import downloader
+        code, body = fleet.command(
+            self.db, _FakeSettings(SOULARR_URL="http://a"), "pause",
+            command_fn=downloader.command)
+        self.assertEqual(code, 400)
+        self.assertIn("set SOULARR_API_KEY",
+                      body["results"]["default"]["body"]["error"])
+
+    def test_a_rejected_declared_key_names_the_stack_not_seekrs_setting(self):
+        """F-02, the 401 path: the stack refused the key it declared. Changing
+        SOULARR_API_KEY on Seekr would change nothing."""
+        self.db.upsert_worker("soularr2", base_url="http://b", api_key="k")
+        _, body = fleet.command(
+            self.db, _FakeSettings(), "pause",
+            command_fn=lambda b, k, a: (502, {
+                "ok": False, "upstream_status": 401,
+                "error": "check SOULARR_API_KEY matches"}))
+        err = body["results"]["soularr2"]["body"]["error"]
+        self.assertIn("stack soularr2 rejected the key it declared", err)
+        self.assertNotIn("SOULARR_API_KEY", err)
+
+    def test_queue_and_stats_auth_errors_name_the_stack(self):
+        self.db.upsert_worker("soularr2", base_url="http://b")
+        auth = {"configured": True, "reachable": True, "auth_error": True,
+                "albums": [], "totals": {}, "error": "set SOULARR_API_KEY"}
+        q = fleet.queue(self.db, _FakeSettings(),
+                        queue_fn=lambda b, a=None, **k: dict(auth))
+        st = fleet.stats(self.db, _FakeSettings(),
+                         stats_fn=lambda b, a=None, **k: dict(auth))
+        for got in (q, st):
+            err = got["workers"]["soularr2"]["error"]
+            self.assertIn("stack soularr2 declared no control key", err)
+
+    def test_the_stand_in_keeps_seekrs_wording_on_auth_errors(self):
+        auth = {"configured": True, "reachable": True, "auth_error": True,
+                "albums": [], "error": "set SOULARR_API_KEY"}
+        q = fleet.queue(self.db, _FakeSettings(SOULARR_URL="http://a"),
+                        queue_fn=lambda b, a=None, **k: dict(auth))
+        self.assertEqual(q["workers"]["default"]["error"], "set SOULARR_API_KEY")
 
     def test_a_mixed_failure_is_still_a_502(self):
         """One stack misconfigured and one unreachable is not one fault."""

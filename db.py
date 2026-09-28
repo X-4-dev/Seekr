@@ -4379,8 +4379,18 @@ class Database:
 
     def claim_specific_albums(
         self, worker: str, album_ids: list[int], ttl_seconds: int = 600,
+        release_others: bool = False,
     ) -> list[dict]:
         """Lease these PARTICULAR albums to `worker`, and say which it got.
+
+        `release_others` also drops every OTHER claim `worker` holds, in the same
+        transaction. For a stack's first word after a restart (POST
+        /wanted/claim/adopt): whatever it held before that is not in its resumed
+        set is a lease nothing will ever renew -- an album reconcile dropped, a
+        journal the operator deleted, a crash's leftovers -- and Seekr's ordinary
+        claim skips albums held by ANYONE, the holder included, so such an album
+        is unclaimable fleet-wide until the TTL (config drive 2026-09-28, F-12).
+        With it, an empty `album_ids` is meaningful: "I resume nothing".
 
         For a stack RESUMING work it already did. A stack that restarts finishes
         the albums sitting in its own staging tree, but a clean stop released
@@ -4401,12 +4411,22 @@ class Database:
         grant are simply absent; the caller compares.
         """
         album_ids = [int(a) for a in album_ids]
-        if not album_ids:
+        if not album_ids and not release_others:
             return []
         now = _now()
         now_epoch = _epoch_now()
         expires = now_epoch + ttl_seconds
         with self._tx() as conn:
+            if release_others:
+                placeholders = ",".join("?" * len(album_ids))
+                keep_clause = (f" AND album_id NOT IN ({placeholders})"
+                               if album_ids else "")
+                conn.execute(
+                    f"DELETE FROM album_claims WHERE worker = ?{keep_clause}",
+                    (worker, *album_ids),
+                )
+                if not album_ids:
+                    return []
             rows = conn.execute(
                 _claim_select_sql(len(album_ids)),
                 (now_epoch, worker, worker, now_epoch, *album_ids),

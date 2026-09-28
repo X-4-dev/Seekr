@@ -140,6 +140,23 @@ def _claim_limit() -> int:
     return free
 
 
+def _resumable_album_ids():
+    """The albums the next start will resume: the persisted grab_list's keys.
+
+    Their claims must survive a clean stop (F-12). If the journal cannot be read
+    we cannot tell which albums those are, so every claim is kept: a lease that
+    expires after the TTL costs the fleet minutes, a released in-flight album
+    costs a second download.
+    """
+    try:
+        return set(soularr.load_grab_list(soularr.grab_list_file_path))
+    except Exception:                                     # noqa: BLE001
+        logger.warning("Could not read the grab list at shutdown; keeping every "
+                       "claim for the next start (they expire at the lease TTL).",
+                       exc_info=True)
+        return claims.held()
+
+
 def grab_most_wanted(albums, in_flight=None, continuous=False):
     """
     This is the "main loop" that calls all the functions to do all the work.
@@ -582,6 +599,9 @@ def main():
                 in_flight = soularr.reconcile_in_flight(
                     soularr.load_grab_list(soularr.grab_list_file_path)
                 )
+                # Take the resumed albums' leases back so the heartbeat renews them
+                # (F-12); see claims.adopt_resumed.
+                claims.adopt_resumed(in_flight.keys())
                 # Re-drive any import interrupted by a prior crash/shutdown (Phase
                 # 4.8). Idempotent; on success the album leaves in_flight so it isn't
                 # also resumed as an in-flight download. Recovery records terminal
@@ -624,7 +644,11 @@ def main():
         # albums can move -- at two stacks that is ten minutes of halved
         # capacity for a shutdown that was orderly.
         claims.stop()
-        claims.release_all()
+        # The journal is read only when there is a claim to keep: most exits
+        # (every run-once cycle, a stack that never joined) hold none, and an
+        # unreadable journal would otherwise warn about keeping claims that do
+        # not exist.
+        claims.release_all(keep=_resumable_album_ids() if claims.held() else ())
         # Stop RE-ASSERTING before the check-out, or the thread could re-register
         # this stack a moment after it announced it was leaving -- departed_at
         # cleared, and PN told the host is present again while it shuts down.

@@ -211,10 +211,24 @@ def setup_logging(config):
     else:
         log_config = dict(DEFAULT_LOGGING_CONF)
 
-    level = log_config.get("level", DEFAULT_LOGGING_CONF["level"])
+    # Problems found in [Logging] itself, reported once logging is up.
+    complaints = []
+    # Case-insensitive, and an unknown name falls back to INFO: basicConfig
+    # accepts only upper-case names, and `level = debug` used to raise before
+    # anything else ran, so the daemon exited and the container restart-looped
+    # (config drive 2026-09-28, F-09).
+    level = str(log_config.get("level", DEFAULT_LOGGING_CONF["level"])).strip().upper()
+    if level not in logging.getLevelNamesMapping():
+        complaints.append(f"[Logging] level = {level!r} is not a logging level "
+                          f"(DEBUG, INFO, WARNING, ERROR, CRITICAL); using INFO.")
+        level = "INFO"
     fmt = log_config.get("format", DEFAULT_LOGGING_CONF["format"])
     datefmt = log_config.get("datefmt", DEFAULT_LOGGING_CONF["datefmt"])
-    filemode = log_config.get("filemode", "a")
+    filemode = str(log_config.get("filemode", "a")).strip().lower()
+    if filemode not in ("a", "w"):
+        complaints.append(f"[Logging] filemode = {filemode!r} is not \"a\" or \"w\"; "
+                          f"appending.")
+        filemode = "a"
 
     formatter = logging.Formatter(fmt=fmt, datefmt=datefmt)
     handlers = [logging.StreamHandler()]
@@ -224,10 +238,14 @@ def setup_logging(config):
         log_dir = os.path.dirname(log_path)
         if log_dir:
             os.makedirs(log_dir, exist_ok=True)
+        if filemode == "w":
+            # Truncate here: RotatingFileHandler forces mode "a" whenever
+            # maxBytes > 0, so passing "w" to it was silently ignored (F-08).
+            open(log_path, "w", encoding="utf-8").close()
         handlers.append(
             logging.handlers.RotatingFileHandler(
                 log_path,
-                mode=filemode,
+                mode="a",
                 maxBytes=LOG_MAX_BYTES,
                 backupCount=LOG_BACKUP_COUNT,
                 encoding="utf-8",
@@ -243,6 +261,8 @@ def setup_logging(config):
     # repeated call (e.g. in tests, or a re-run in the same interpreter) doesn't
     # double-log or leave a stale file handle attached.
     logging.basicConfig(level=level, handlers=handlers, force=True)
+    for complaint in complaints:
+        logger.warning(complaint)
 
 
 # --------------------------------------------------------------------------- #

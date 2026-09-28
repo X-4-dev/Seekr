@@ -195,8 +195,13 @@ def delete_from_wanted(album_id, reason="reason not recorded"):
 def get_records(raise_on_error=False) -> list:
     """
     Fetches the full wanted list from Seekr. The endpoint returns the
-    entire list in a single JSON response with no pagination; if max_albums_per_run
-    is configured we truncate the result locally.
+    entire list in a single JSON response with no pagination.
+
+    NEVER truncated by max_albums_per_run. The one caller is the refresher's
+    EVICTION read, which drops every pending album missing from this list: cut
+    to Seekr's global first N (usually other stacks' leases), it evicted this
+    stack's own pending work at every refresh (config drive 2026-09-28, F-14).
+    max_albums_per_run caps what is CLAIMED, in cli._claim_limit.
 
     raise_on_error: by default a fetch failure returns [] so a Seekr blip never
     crashes a run — but that makes an outage indistinguishable from a genuinely
@@ -225,9 +230,6 @@ def get_records(raise_on_error=False) -> list:
             raise ValueError(f"Seekr returned unexpected payload type {type(records).__name__}")
         return []
     logger.info(f"Fetched {len(records)} wanted record(s) from Seekr")
-    if soularr.max_albums_per_run > 0 and len(records) > soularr.max_albums_per_run:
-        logger.info(f"Truncating to first {soularr.max_albums_per_run} record(s) per max_albums_per_run setting")
-        records = records[:soularr.max_albums_per_run]
     # The wanted list is the main door albums come through, and the name is the
     # only thing that makes the id-keyed log lines downstream (removals, denylist
     # entries, per-peer blocks) greppable. See albumnames.
@@ -330,6 +332,40 @@ def resume_claims_remote(album_ids):
         # strand an album this worker had every right to import.
         raise ValueError(
             f"Seekr returned an unexpected resume-claim payload from {url}: "
+            f"{type(body).__name__}")
+    soularr.remember_albums(albums)
+    return albums
+
+
+def adopt_claims_remote(album_ids):
+    """A restarted stack's first claim call: resume these, release the rest.
+
+    Like resume_claims_remote, but Seekr also drops every OTHER claim this worker
+    holds -- the leases of albums a prior life kept and this one will not resume
+    (see Seekr's POST /wanted/claim/adopt). An empty list is a real request
+    ("I resume nothing"), not a no-op.
+
+    A Seekr older than the route answers 404; that falls back to a plain resume,
+    so the resumed albums are still renewed and only the release is lost (those
+    leases lapse at the TTL, as they always did). RAISES on transport failure,
+    like resume_claims_remote.
+    """
+    album_ids = [int(a) for a in album_ids]
+    url = soularr.seekr_host_url.rstrip("/") + "/wanted/claim/adopt"
+    response = requests.post(
+        url, headers=_seekr_headers(),
+        json={"worker": soularr.worker_name, "album_ids": album_ids},
+        timeout=30)
+    if response.status_code == 404:
+        logger.info("Seekr has no /wanted/claim/adopt; resuming without "
+                    "releasing leases left over from before the restart.")
+        return soularr.resume_claims_remote(album_ids)
+    response.raise_for_status()
+    body = response.json()
+    albums = body.get("albums") if isinstance(body, dict) else None
+    if not isinstance(albums, list):
+        raise ValueError(
+            f"Seekr returned an unexpected adopt-claim payload from {url}: "
             f"{type(body).__name__}")
     soularr.remember_albums(albums)
     return albums

@@ -1573,11 +1573,13 @@ class TestRefill:
         monkeypatch.setattr(s, "search_for_album", lambda a: False)
         handled = []
         monkeypatch.setattr(s, "handle_search_failure", lambda a: handled.append(a["id"]))
-        fs, nm = [], set()
-        assert s._refill([self._album(1)], {}, [], fs, nm) == 0
+        fg, fs, nm = [], [], set()
+        assert s._refill([self._album(1)], {}, fg, fs, nm) == 0
         assert handled == [1]
         assert [a["id"] for a in fs] == [1]
-        assert nm == set()  # search failure is not a no-match/download failure
+        assert fg == []  # a search failure is not a download failure
+        # ...but it is excluded from re-claim until the next refresh (F-10).
+        assert nm == {1}
 
     def test_no_match_added_to_no_match_ids(self, s, monkeypatch):
         s.search_workers = 1
@@ -1633,3 +1635,46 @@ class TestRefill:
         monkeypatch.setattr(s, "enqueue_plan", enq)
         s._refill([self._album(1)], {}, [], [], set(), {1: 2})
         assert seen["retries"] == 2
+
+
+class TestSearchBlacklistWholeWords:
+    """F-05 (config drive 2026-09-28): search_blacklist stripped substrings
+    inside words, e.g. `EP` turned "Depeche Mode" into "Deche Mode"."""
+
+    @pytest.mark.parametrize("raw, words, expected", [
+        ("Def Leppard Pyromania EP", ["EP"], "Def Leppard Pyromania"),
+        ("Depeche Mode Violator", ["EP"], "Depeche Mode Violator"),
+        ("Oliver Tree Ugly Is Beautiful (Live)", ["Live"], "Oliver Tree Ugly Is Beautiful ()"),
+        ("Album Deluxe Edition", ["deluxe", "EDITION"], "Album"),
+        ("Vol. 2", ["Vol"], ". 2"),
+        # An entry whose EDGE is punctuation already ends a word there: it still
+        # matches against a letter, as the old substring match did.
+        ("Abbey Road(Remastered)", ["(Remastered)"], "Abbey Road"),
+        ("Greatest Hits Vol.2", ["Vol."], "Greatest Hits 2"),
+        ("Album [FLAC]", ["[flac]"], "Album"),
+        # ...and its word-character edge is still a whole-word edge.
+        ("Album (Remastered)", ["(Remaster"], "Album (Remastered)"),
+    ])
+    def test_whole_words_only(self, s, raw, words, expected):
+        s.search_blacklist = words
+        assert s._build_search_query(raw) == expected
+
+    def test_the_per_artist_query_is_never_stripped(self, s, monkeypatch):
+        """The per-artist search is the artist name alone: stripping `Live`
+        from the artist "Live" left an empty query and no search at all."""
+        s.search_blacklist = ["Live"]
+        queries = []
+        monkeypatch.setattr(s, "_run_search",
+                            lambda query, **kw: queries.append(query) or None)
+        s.search_for_artist("  Live ")
+        assert queries == ["Live"]
+
+    def test_the_prepended_artist_is_never_stripped(self, s, mock_slskd):
+        s.config = _make_config(album_prepend_artist="True")
+        s.search_blacklist = ["Live"]
+        mock_slskd.searches.search_text.return_value = {"id": "sid"}
+        mock_slskd.searches.state.return_value = {"state": "Completed, TimedOut"}
+        mock_slskd.searches.search_responses.return_value = []
+        s.search_for_album({"id": 1, "title": "Throwing Copper Live", "artistName": "Live"})
+        called = mock_slskd.searches.search_text.call_args.kwargs["searchText"]
+        assert called == "Live Throwing Copper"

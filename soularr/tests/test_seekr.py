@@ -142,13 +142,16 @@ class TestGetRecords:
         monkeypatch.setattr(s.requests, "get", MagicMock(return_value=self._resp(records)))
         assert s.get_records() == records
 
-    def test_truncates_to_max(self, s, monkeypatch):
+    def test_is_never_truncated_by_max_albums_per_run(self, s, monkeypatch):
+        """F-14 (config drive 2026-09-28): the refresher evicts every pending
+        album missing from this list, so truncating it to the first N evicted
+        this stack's own work. The cap applies to claims (cli._claim_limit)."""
         s.seekr_host_url = "http://seekr:8001"
         s.max_albums_per_run = 2
         records = [{"id": i} for i in range(5)]
         monkeypatch.setattr(s.requests, "get", MagicMock(return_value=self._resp(records)))
-        result = s.get_records()
-        assert len(result) == 2
+        result = s.get_records(raise_on_error=True)
+        assert len(result) == 5
 
     def test_request_error_returns_empty(self, s, monkeypatch):
         s.seekr_host_url = "http://seekr:8001"
