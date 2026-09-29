@@ -472,7 +472,8 @@ Three classes are deleted without ever being retried, because no retry could rea
 - An entry whose saved `input\` half holds no audio — no batch could ever stage it.
 - `failed\orphaned-output-*`, which carries no album identity at all. It holds only
   mastered outputs; the inputs they belonged to were either shipped or saved as their own
-  entry.
+  entry. Its "deleted" line is written before the delete and names the album directories
+  it held, as does the Stage line that created it.
 
 **`retry -Album` is still there** for a deliberate second look: it clears *both* counters
 (the pull one and the quarantine one) and restores the saved input to the staging tree, so

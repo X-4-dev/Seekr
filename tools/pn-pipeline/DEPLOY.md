@@ -1075,6 +1075,12 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.49.1.** Nothing to do, and no new config keys. `failed\orphaned-output-*`
+follows the same rule as condemned albums: the "deleted" line is written before the delete,
+and a directory whose line cannot be written waits for the next sweep. Both the Stage line
+("orphaned output moved to ...") and the "deleted" line now name the album directories it
+held, so a deleted orphan stays traceable.
+
 **Upgrading to 2.49.0.** Nothing to do, and no new config keys. Three behaviour changes:
 
 - **Only audio ships.** Top-level artwork, cue sheets and other non-audio files no longer

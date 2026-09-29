@@ -830,9 +830,14 @@ function Invoke-PnStagePhase {
             Write-PnHeartbeat -Config $Config -Activity 'stage'
             Move-Item -LiteralPath $item.FullName -Destination ([System.IO.Path]::Combine($dest, $item.Name)) -Force
         }
-        Add-PnPendingAlert -Config $Config -Message "Orphaned output quarantined to $dest"
+        # Naming what it held matters because the directory has no album identity and the
+        # next condemned sweep deletes it; after that, this line is all that says what was
+        # in it.
+        $held = Get-PnOrphanedAlbumList -Path $dest
+        $what = if ($held) { "; it holds $held" } else { '' }
+        Add-PnPendingAlert -Config $Config -Message "Orphaned output quarantined to $dest$what"
         Write-PnLog -Config $Config -Level 'WARN' -Event 'stage' -Batch $Manifest.BatchId `
-            -Message "orphaned output moved to $dest"
+            -Message "orphaned output moved to $dest$what"
     }
 
     # SAY IT NOW, not after an hour of Platinum Notes on an album that cannot finish.

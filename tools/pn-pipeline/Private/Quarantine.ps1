@@ -235,7 +235,7 @@ function Get-PnQuarantineEntry {
         itself and report its parent artist directory as the entry.
 
         orphaned-output-* is NOT an entry. Those carry no verdict and no album identity, so
-        no counter can ever apply to them, and Invoke-PnCondemnedSweep handles them on age.
+        no counter can ever apply to them, and Invoke-PnCondemnedSweep deletes them on sight.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
@@ -264,9 +264,9 @@ function Select-PnRetryCandidate {
 
         THE AUDIO CONDITION IS NOT PEDANTRY. An entry with an empty input/ would reach the
         manifest with TrackCount 0, and Collect's check is `found < TrackCount` -- so zero
-        outputs against zero tracks PASSES, and Ship sends an empty directory. The sweep
-        deals with those separately, on age, because their output/ half may still hold
-        mastered audio nothing ever shipped.
+        outputs against zero tracks PASSES, and Ship sends an empty directory. The
+        condemned sweep deletes those on sight instead, because no retry can ever reach
+        them.
 
         THE COLLISION RULE. Two origin stacks' copies of one `Artist\Album` are distinct
         entries -- keyed on (Source, RelPath) -- but they share ONE staged path, because
@@ -387,19 +387,69 @@ function Remove-PnOrphanedOutput {
     foreach ($d in @(Get-ChildItem -LiteralPath $root -Directory -Filter 'orphaned-output-*' `
                                    -ErrorAction SilentlyContinue)) {
         $size = Get-PnDirectorySize -Path $d.FullName
-        try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop }
+
+        # THE RECORD IS WRITTEN BEFORE THE DELETE, the same rule as the condemned entries
+        # above: a log write that threw after Remove-Item left no line saying the directory
+        # went, and the throw escaped the sweep, taking its summary and alert with it. If
+        # the record cannot be written, the directory waits for the next sweep.
+        $held = Get-PnOrphanedAlbumList -Path $d.FullName
+        $what = if ($held) { "; it held $held" } else { '' }
+        try {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $BatchId -Message (
+                "deleted $($d.Name) ($([math]::Round($size/1GB, 2))GB): mastered output with no " +
+                "album identity, which no batch can ever reprocess$what")
+        }
         catch {
             $failed++
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $BatchId -Message (
-                "could not delete $($d.Name): $($_.Exception.Message)")
             continue
         }
-        Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $BatchId -Message (
-            "deleted $($d.Name) ($([math]::Round($size/1GB, 2))GB): mastered output with no " +
-            "album identity, which no batch can ever reprocess")
+
+        try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop }
+        catch {
+            # Corrects the "deleted" line just written; the next sweep writes it again.
+            $failed++
+            $msg = $_.Exception.Message
+            try {
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $BatchId -Message (
+                    "could NOT delete $($d.Name) after all; leaving it for the next sweep: $msg")
+            }
+            catch { }
+            continue
+        }
         $removed++; $bytes += $size
     }
     return [PSCustomObject]@{ Removed = $removed; Bytes = $bytes; Failed = $failed }
+}
+
+function Get-PnOrphanedAlbumList {
+    <#
+        Which album directories an orphaned-output tree holds, for the log.
+
+        orphaned-output-* carries no album identity, and before 2.49.1 neither of its two
+        log lines (moved at Stage, deleted at the sweep) said what was inside. Once the
+        directory was gone, nothing recorded which albums' outputs it had held. Every
+        directory holding at least one file counts, relative to the orphan root, sorted
+        ordinally and capped. '' when it holds no files.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [int]$MaxNames = 10
+    )
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    $root = $Path.TrimEnd('\') + '\'
+    $dirs = @{}
+    foreach ($f in @(Get-ChildItem -LiteralPath $Path -File -Recurse -Force -ErrorAction SilentlyContinue)) {
+        $dir = [string]$f.DirectoryName
+        $rel = if ($dir.Length -gt $root.Length) { $dir.Substring($root.Length) } else { '.' }
+        $dirs[$rel] = $true
+    }
+    if ($dirs.Count -eq 0) { return '' }
+    $sorted = [string[]]@($dirs.Keys)
+    [Array]::Sort($sorted, [System.StringComparer]::Ordinal)
+    $shown = @($sorted | Select-Object -First $MaxNames | ForEach-Object { "'$_'" })
+    $more  = if ($sorted.Count -gt $MaxNames) { " and $($sorted.Count - $MaxNames) more" } else { '' }
+    return (($shown -join ', ') + $more)
 }
 
 function Invoke-PnCondemnedSweep {

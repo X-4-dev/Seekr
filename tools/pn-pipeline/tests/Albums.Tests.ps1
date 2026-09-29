@@ -159,3 +159,28 @@ Describe 'Get-PnShortAlbumReason' {
         $r | Should -Be 'expected 2 output(s), found 0'
     }
 }
+
+Describe 'Get-PnOrphanedAlbumList' {
+    It 'lists every directory holding a file, sorted and capped, and nothing for an empty tree' {
+        $root = Join-Path $TestDrive ('orph' + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        foreach ($rel in 'B\Two', 'A\One', 'C\Three', '_src_s1\D\Four') {
+            New-Item -ItemType Directory -Path (Join-Path $root $rel) -Force | Out-Null
+            'x' | Set-Content (Join-Path $root "$rel\01_pn.mp3")
+        }
+        'x' | Set-Content (Join-Path $root 'stray_pn.mp3')
+        New-Item -ItemType Directory -Path (Join-Path $root 'Empty\Dir') -Force | Out-Null
+        $empty = Join-Path $TestDrive ('none' + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        New-Item -ItemType Directory -Path $empty -Force | Out-Null
+        $r = InModuleScope PnPipeline -Parameters @{ r = $root; e = $empty } {
+            param($r, $e)
+            [PSCustomObject]@{
+                All   = Get-PnOrphanedAlbumList -Path $r
+                Cap   = Get-PnOrphanedAlbumList -Path $r -MaxNames 2
+                Empty = Get-PnOrphanedAlbumList -Path $e
+            }
+        }
+        $r.All   | Should -Be "'.', 'A\One', 'B\Two', 'C\Three', '_src_s1\D\Four'"
+        $r.Cap   | Should -Be "'.', 'A\One' and 3 more"
+        $r.Empty | Should -Be ''
+    }
+}
