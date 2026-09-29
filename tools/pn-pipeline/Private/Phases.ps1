@@ -1809,19 +1809,31 @@ function Invoke-PnHousekeepPhase {
     # This deletes both staging trees -- about 100GB on a full production batch -- with no
     # loop of its own to report from, so it beats per top-level entry. A watcher that is
     # deleting is working, and the heartbeat is what stands between "working" and "killed".
-    foreach ($dir in @($Config.PnInputDir, $Config.PnOutputDir)) {
-        Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue |
-            ForEach-Object {
-                Write-PnHeartbeat -Config $Config -Activity 'housekeep'
-                Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
-            }
+    $left = Remove-PnStagingTrees -Config $Config
+
+    # A PLATINUM NOTES STILL HOLDING A STAGED FILE. Measured 2026-09-29, batch
+    # 2026-09-29T150721: PN hung on one track with its window up, so the process phase
+    # ended reason=stalled with PN 'healthy' and -- by design -- left it running. Collect
+    # copied the album to failed\ (PN shares read), but PN does not share delete, so the
+    # input could not be removed and this phase went systemic every five minutes for ever:
+    # the only kill was the restart before the NEXT handover, which cannot come until this
+    # phase succeeds. By now everything worth keeping has shipped or been copied to
+    # failed\, so nothing PN can still be doing in these trees is wanted. No output-activity
+    # veto and no PnRestartEachBatch opt-out here: either would bring the deadlock back.
+    if ($left.Count -gt 0 -and (Stop-PnApplicationHoldingStaging -Config $Config -BatchId $Manifest.BatchId -Held $left)) {
+        $left = Remove-PnStagingTrees -Config $Config
     }
 
-    foreach ($dir in @($Config.PnInputDir, $Config.PnOutputDir)) {
-        $left = @(Get-ChildItem -LiteralPath $dir -Force -Recurse -ErrorAction SilentlyContinue)
-        if ($left.Count -gt 0) {
-            return (New-PnPhaseResult -Success $false -Outcome 'systemic' -Message "could not empty $dir")
-        }
+    if ($left.Count -gt 0) {
+        # Name the file. "could not empty C:\pn\in" alone sent the operator to the box to
+        # find out which one it was.
+        $first = $left[0]
+        $dir   = @($Config.PnInputDir, $Config.PnOutputDir) |
+                 Where-Object { $first.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) } |
+                 Select-Object -First 1
+        if (-not $dir) { $dir = $Config.PnInputDir }
+        return (New-PnPhaseResult -Success $false -Outcome 'systemic' -Message (
+            "could not empty $dir`: $($left.Count) file(s) left, first '$first'"))
     }
 
     # MAINTENANCE HANGING OFF THIS PHASE, not part of its contract.
@@ -1894,6 +1906,34 @@ function Invoke-PnHousekeepPhase {
     Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'done'
     Write-PnLog -Config $Config -Level 'INFO' -Event 'housekeep' -Batch $Manifest.BatchId -Message 'batch retired'
     return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'housekeep complete' -Manifest $Manifest)
+}
+
+function Remove-PnStagingTrees {
+    <#
+        Delete everything under both staging trees; return the FILES still there after,
+        as full paths. Directories are not reported: a directory left behind only because
+        a file inside it is held says nothing the file does not.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    foreach ($dir in @($Config.PnInputDir, $Config.PnOutputDir)) {
+        Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                Write-PnHeartbeat -Config $Config -Activity 'housekeep'
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
+    }
+
+    $left = New-Object System.Collections.Generic.List[string]
+    foreach ($dir in @($Config.PnInputDir, $Config.PnOutputDir)) {
+        $all = @(Get-ChildItem -LiteralPath $dir -Force -Recurse -ErrorAction SilentlyContinue)
+        $files = @($all | Where-Object { -not $_.PSIsContainer })
+        # An empty directory that would not go is still a tree that is not empty.
+        if ($files.Count -eq 0 -and $all.Count -gt 0) { $files = $all }
+        foreach ($f in $files) { $left.Add([string]$f.FullName) }
+    }
+    return ,$left.ToArray()
 }
 
 function Move-PnAlbumToFailed {

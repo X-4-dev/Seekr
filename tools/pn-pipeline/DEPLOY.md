@@ -1075,6 +1075,16 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.50.1.** Nothing to do. One fix:
+
+- **Housekeep no longer deadlocks on a Platinum Notes stuck on a track.** On 2026-09-29 PN
+  hung on one track of a 539-album batch with its window up. The process phase ended
+  `reason=stalled` with PN healthy and left it running, Collect quarantined the album, and
+  Housekeep could not delete the input PN still held, so it went systemic `could not empty
+  C:\pn\in` every five minutes: the only kill was the restart before the next handover, which
+  needs Housekeep to finish. Housekeep now stops a running PN when the staging trees will not
+  empty, then retries, and the systemic message names the file that is left.
+
 **Upgrading to 2.50.0.** Nothing to do. One optional key, `MaxHandoverLadders` (default 3),
 which reloads live. One fix:
 
@@ -1269,7 +1279,7 @@ What changes:
 | `WARN quarantine ... failed for the same reason twice, so retrying cannot help` | Two quarantines with a byte-identical reason | Deliberate, and the general form of the MAX_PATH rule. The album keeps the one retry it has already had and is not offered a second. If the cause really is transient, the reason text would have differed |
 | Systemic stop: `Platinum Notes logged a licensing failure and mastered nothing` | PN refused to process. Either its activation data could not be decrypted — it is DPAPI-protected and **per-user, so a password change on the pipeline account invalidates it** — or Mixed In Key's licence endpoint was unreachable | Open PN as the pipeline account and re-activate it if needed, then `pn-control.ps1 start`. The batch is **held, not abandoned**, and resumes where it stopped. Without this check the whole batch would have quarantined album by album, spending a retry on each |
 | Systemic stop: `no outputs found under ...` | PN's output folder or mirroring setting changed | Fix PN's settings (step 4), then `pn-control.ps1 start` |
-| Systemic stop: `could not empty ...` | A file in a staging tree is locked | Close Platinum Notes, then `pn-control.ps1 start` |
+| Systemic stop: `could not empty ...: N file(s) left, first '...'` | A file in a staging tree is locked. Since 2.50.1 Housekeep first stops a running Platinum Notes (the usual holder: PN stuck on a track after `reason=stalled`) and retries, so seeing this means something **else** holds the named file | Find what holds that file (antivirus, an Explorer window, a second PN), release it, then `pn-control.ps1 start` |
 | Orphaned output quarantined at Stage | An earlier batch died before Housekeep | The current batch is unaffected. `failed\orphaned-output-*` is deleted when this batch retires, so inspect it now if you want it |
 
 For quarantine verdicts, condemned-album lines, destination collisions and Platinum Notes
