@@ -1293,7 +1293,7 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type,
             + f". It stays out of the review queue. If this album IS one you "
             f"want, check its class in {soularr.discarded_log_path()} "
             f"-- raise [Import] discard_max_distance (distance), turn off "
-            f"discard_track_count (track_count), or lower "
+            f"discard_track_count (track_count, incomplete_match), or lower "
             f"discard_path_min_similarity / turn off discard_path_check "
             f"(path_mismatch) -- and re-add it."
         )

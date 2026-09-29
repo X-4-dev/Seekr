@@ -44,11 +44,13 @@ The path check compares every candidate's artist (a case-insensitive
 substring, else a fuzzy match, after folding punctuation and accents) and album
 title (fuzzy) with
 the part of the album's folder path below its source root -- never with the
-files' tags. It changes the policy's answer in two ways and only these:
+files' tags. It changes the policy's answer in three ways and only these:
 `path_mismatch` discards an album the policy would park when NO candidate is
-the album the folder names, and `spare` keeps for review a `distance` discard
-when one IS. Where it cannot tell, it changes nothing. Its own dry run logs
-those two changes as `would-path_mismatch` / `would-spare` and leaves every
+the album the folder names; `incomplete_match` discards one when the only
+candidates that are that album are missing tracks (only under `track_count:
+discard`); and `spare` keeps for review a `distance` discard when a complete
+one IS. Where it cannot tell, it changes nothing. Its own dry run logs
+those changes as `would-<class>` and leaves every
 other class acting as it does with the check off; the master `dry_run` still
 covers everything.
 
@@ -167,9 +169,14 @@ def should_discard(task, policy):
 # basis for a deletion.
 
 PATH_MISMATCH = "path_mismatch"
+INCOMPLETE_MATCH = "incomplete_match"
 SPARE = "spare"
 
 AGREES = "agrees"
+# Some candidate is the album the folder names, but every such candidate is
+# missing tracks: beets found the right release and the download does not hold
+# all of it.
+AGREES_INCOMPLETE = "agrees_incomplete"
 DISAGREES = "disagrees"
 UNKNOWN = "unknown"
 
@@ -414,20 +421,34 @@ def candidate_agrees(info, text, min_similarity):
     return True
 
 
+def _missing_tracks(match):
+    """True when beets found tracks of this release that the files lack."""
+    return bool(getattr(match, "extra_tracks", None))
+
+
 def path_agreement(task, text, min_similarity):
-    """AGREES when any candidate matches the folder, DISAGREES when every one
-    definitely does not, UNKNOWN otherwise.
+    """AGREES when a candidate matches the folder and holds every track,
+    AGREES_INCOMPLETE when candidates match but every one of them is missing
+    tracks, DISAGREES when every candidate definitely does not match, UNKNOWN
+    otherwise.
 
     Any candidate rather than the best one, because a reviewer can pick a
-    lower-ranked candidate: one that matches the folder is a reason to keep the
-    album for review. One unreadable candidate makes the whole answer UNKNOWN.
+    lower-ranked candidate: one that matches the folder and is complete is a
+    reason to keep the album for review. One unreadable candidate makes the
+    whole answer UNKNOWN, except that a complete match still AGREES -- and an
+    unreadable one also turns AGREES_INCOMPLETE into AGREES, since it may be
+    the complete release: it can keep an album, never discard one.
     """
     candidates = list(getattr(task, "candidates", None) or [])
     if not text or not candidates:
         return UNKNOWN
     answers = [candidate_agrees(getattr(match, "info", None), text, min_similarity)
                for match in candidates]
-    if any(answer is True for answer in answers):
+    agreeing = [match for match, answer in zip(candidates, answers) if answer is True]
+    if agreeing:
+        if all(_missing_tracks(match) for match in agreeing) \
+                and not any(answer is None for answer in answers):
+            return AGREES_INCOMPLETE
         return AGREES
     if any(answer is None for answer in answers):
         return UNKNOWN
@@ -445,12 +466,21 @@ def path_verdict(task, policy, agreement):
     `distance` class is spared: `track_count` discards an incomplete download
     of the right album on purpose, so that it is fetched again.
 
+    INCOMPLETE_MATCH: the policy parks this album, and the only candidates
+    that are the album the folder names are missing tracks -- the release was
+    found and the download does not hold all of it, which is what `track_count`
+    discards, only here the complete-looking best candidate is a different
+    album. Governed by the `track_count` policy: parking there parks here.
+
     None: no change. An album the policy already discards keeps its existing
     class rather than being relabelled, and UNKNOWN never changes anything.
     """
     discarding = should_discard(task, policy)
     if agreement == DISAGREES and not discarding:
         return PATH_MISMATCH
+    if (agreement == AGREES_INCOMPLETE and not discarding
+            and policy.get(TRACK_COUNT) == "discard"):
+        return INCOMPLETE_MATCH
     if agreement == AGREES and discarding and classify(task) == DISTANCE:
         return SPARE
     return None
@@ -472,8 +502,8 @@ def decide(task, policy, verdict, path_dry):
             return entries
     if should_discard(task, policy):
         entries.append((classify(task), False))
-    elif verdict == PATH_MISMATCH:
-        entries.append((PATH_MISMATCH, path_dry))
+    elif verdict in (PATH_MISMATCH, INCOMPLETE_MATCH):
+        entries.append((verdict, path_dry))
     return entries
 
 

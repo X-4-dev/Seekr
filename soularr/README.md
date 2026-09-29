@@ -712,20 +712,27 @@ folder saying `Pink` — and its album title scores at least
 give, so `Blur` does not match `Blue`. Punctuation and accents are folded
 first (`AC/DC`, `AC-DC` and the sanitized `ACDC` all match), and bracketed parts
 of a title are optional. "Various Artists" never counts against a candidate.
-It changes the answer in two ways only:
+It changes the answer in three ways only:
 
 - **`path_mismatch`** — beets parked the album (on distance, or on track count
   under `discard_track_count = False`) and **no** candidate is the album that was
   asked for. Discarded, whatever the distance.
-- **`spare`** — the `distance` class would discard it, but a candidate **is** the
-  album asked for, so it parks for review instead. `track_count` discards are
-  never spared: those are incomplete downloads of the right album, discarded so
-  they are fetched again.
+- **`incomplete_match`** — beets parked the album, and the only candidates that
+  **are** the album asked for are missing tracks: the right release, a download
+  that does not hold all of it (unreadable or absent files). Discarded, only
+  under `discard_track_count = True`. One complete matching candidate, or one
+  the check cannot read, keeps it for review instead.
+- **`spare`** — the `distance` class would discard it, but a complete candidate
+  **is** the album asked for, so it parks for review instead. `track_count`
+  discards are never spared: those are incomplete downloads of the right album.
+
+Every discard, like every other terminal outcome, removes the album from
+Seekr's wanted list: it is not searched for again unless re-added.
 
 Where it cannot tell (no candidates, a name that folds to nothing) it changes
 nothing. Turning on `discard_path_check` previews it, because
-`discard_path_check_dry_run` defaults to on: read the `would-path_mismatch` and
-`would-spare` counts in `python -m soularr.review --summary`, then set
+`discard_path_check_dry_run` defaults to on: read the `would-path_mismatch`,
+`would-incomplete_match` and `would-spare` counts in `python -m soularr.review --summary`, then set
 `discard_path_check_dry_run = False` to let it act. Its known blind
 spot is a folder title that is only *part* of the MusicBrainz title ("2001" vs
 "The Chronic 2001"), which scores low and would be discarded; a title that is a

@@ -662,10 +662,12 @@ def _assign_tags(entries, log_path, offset):
 # make that policy safe, it makes it SILENT -- the album is deleted, staging is
 # empty, no tag matches, and beets_import_album's audio check then accounts the
 # deletion as a successful import. `path_mismatch` is the path check's class
-# (discard_path_check). `spare` is deliberately NOT here: it marks an album the
-# path check kept, which parks with its audio still in staging.
+# (discard_path_check), and so is `incomplete_match` (the only candidates that
+# are the asked-for album are missing tracks). `spare` is deliberately NOT
+# here: it marks an album the path check kept, which parks with its audio
+# still in staging.
 _DISCARD_TAGS = frozenset({"no_candidates", "track_count", "distance",
-                           "path_mismatch"})
+                           "path_mismatch", "incomplete_match"})
 
 
 def _assign_discards(entries, log_path, offset):

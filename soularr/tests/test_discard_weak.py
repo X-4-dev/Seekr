@@ -388,6 +388,33 @@ class TestPathAgreement:
         task = _task(candidates=[_named(artist="Webb Pierce", album="Webb Pierce")])
         assert discard_weak.path_agreement(task, text, 0.8) == "unknown"
 
+    def test_only_incomplete_matches_is_agrees_incomplete(self):
+        """Relay 2026-09-29, Entrance - Wandering Stranger: 7 of 9 files
+        unreadable; the only candidate naming the album was missing 7 tracks,
+        and the best one was a Lionel Richie single at 0.587."""
+        text = discard_weak.fold("17777371/Entrance - Wandering Stranger (2004)")
+        task = _task(candidates=[
+            _named(artist="Lionel Richie", distance=0.5873,
+                   album="All Night Long (All Night) / Wandering Stranger"),
+            _named(artist="Entrance", album="Wandering Stranger",
+                   distance=0.993, missing=7)])
+        assert discard_weak.path_agreement(task, text, 0.8) == "agrees_incomplete"
+        verdict = discard_weak.path_verdict(task, dict(_POLICY, max_distance=0.71),
+                                            "agrees_incomplete")
+        assert verdict == "incomplete_match"
+
+    def test_one_complete_match_is_enough_to_agree(self):
+        assert self._agreement(_named(missing=2), _named()) == "agrees"
+
+    def test_unmatched_files_are_not_missing_tracks(self):
+        # Billy's Band: the right release with one file it could not place.
+        match = _named()
+        match.extra_items = [object()]
+        assert self._agreement(match) == "agrees"
+
+    def test_an_unreadable_candidate_may_be_the_complete_one(self):
+        assert self._agreement(_named(missing=2), _named(album="")) == "agrees"
+
     def test_a_definite_mismatch_outweighs_an_unreadable_other_field(self):
         assert self._agreement(_named(artist="Aphex Twin", album="")) == "disagrees"
 
@@ -428,6 +455,19 @@ class TestPathVerdict:
         discards on purpose, so it gets downloaded again."""
         assert self._verdict("agrees", _named(distance=0.1, missing=1)) is None
 
+    def test_an_incomplete_match_the_policy_would_park_is_discarded(self):
+        assert self._verdict("agrees_incomplete",
+                             _named(distance=0.4)) == "incomplete_match"
+
+    def test_an_incomplete_match_parks_under_track_count_park(self):
+        policy = dict(_POLICY, track_count="park")
+        assert self._verdict("agrees_incomplete", _named(distance=0.4),
+                             policy=policy) is None
+
+    def test_an_incomplete_match_is_never_spared(self):
+        # The distance class discards it anyway, under its own class.
+        assert self._verdict("agrees_incomplete", _named(distance=0.9)) is None
+
     def test_unknown_changes_nothing(self):
         assert self._verdict("unknown", _named(distance=0.9)) is None
         assert self._verdict("unknown", _named(distance=0.4)) is None
@@ -457,6 +497,12 @@ class TestDecide:
     def test_a_dry_mismatch_is_only_previewed(self):
         assert self._decide(_named(distance=0.4), "path_mismatch", True) == [
             ("path_mismatch", True)]
+
+    def test_an_incomplete_match_is_disposed_of_or_previewed(self):
+        assert self._decide(_named(distance=0.4), "incomplete_match") == [
+            ("incomplete_match", False)]
+        assert self._decide(_named(distance=0.4), "incomplete_match", True) == [
+            ("incomplete_match", True)]
 
     def test_a_live_spare_parks_the_album(self):
         assert self._decide(_named(distance=0.9), "spare") == [("spare", False)]
