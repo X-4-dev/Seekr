@@ -46,6 +46,9 @@ BeforeAll {
             # ladder is spent, not about the ladder.
             HandoverRetrySeconds  = 0
             HandoverRetryMinutes  = 0
+            # Never the real PN log on this box (PN is installed here): a licensing event in
+            # it would hold the batch and flip these tests.
+            PnErrorLogPath        = (Join-Path $root 'no-pn-log.xml')
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
             New-Item -ItemType Directory -Path $cfg[$k] -Force | Out-Null
@@ -175,6 +178,28 @@ Describe 'A batch of retried albums Platinum Notes never starts on' {
         $r.Phase    | Should -Be 'staged'
         $r.Statuses | Should -Be @('pending', 'pending')
         $r.Ladders  | Should -Be 1
+    }
+}
+
+Describe 'A batch Platinum Notes never starts on because it is unlicensed' {
+    It 'is held, not quarantined, even when every album is a retry' {
+        # Collect's rule, applied where this path judges instead of Collect: a licence
+        # failure masters nothing, and that is the box, not the albums.
+        $cfg = New-NsConfig
+        $log = Join-Path $cfg.Root 'PlatinumNotesErrorLog.xml'
+        $cfg.PnErrorLogPath = $log
+        $m = New-NsBatch -Config $cfg -BatchId 'L1' -Albums @(@{ RelPath = 'Johnny Dodds\Great'; Source = 'retry' })
+        $when = (Get-Date).ToUniversalTime().AddMinutes(1).ToString('o')
+        Set-Content -LiteralPath $log -Value ("<E2ETraceEvent><System><TimeCreated SystemTime=`"$when`" /></System>" +
+            "<ApplicationData><TraceData><DataItem>System.ServiceModel.EndpointNotFoundException: no endpoint at " +
+            "Platinum_Notes.Online.ILicenseServiceAsync.CheckLicense</DataItem></TraceData></ApplicationData></E2ETraceEvent>")
+
+        $r = Invoke-NsProcess -Config $cfg -Manifest $m
+
+        $r.Outcome  | Should -Be 'systemic'
+        $r.Phase    | Should -Be 'staged'
+        $r.Statuses | Should -Be @('pending')
+        Get-NsLog -Config $cfg | Should -Match 'LICENSING failure'
     }
 }
 

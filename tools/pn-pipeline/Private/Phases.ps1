@@ -1211,7 +1211,30 @@ function Invoke-PnProcessPhase {
             $stops    = Add-PnAttempt -Config $Config -Key $key -Phase "$($retry.Counter)Stops" -Kind 'fault'
             $stopWord = 'stop'
         }
+        # A LICENCE FAILURE IS NOT A BATCH OF BAD ALBUMS -- the rule Collect applies before it
+        # judges anything, and this path judges instead of Collect. An unlicensed Platinum
+        # Notes masters nothing, which is exactly what reaches here; quarantining would spend
+        # a retry on every album (and condemn a retry-only batch outright) for a fault in the
+        # box. Best-effort and bounded to this batch, as in Collect: no start time, no evidence.
+        $licensing = $false
         if ($pending.Count -gt 0 -and ($allRetry -or $stops -ge $ladders)) {
+            try {
+                $since = ConvertFrom-PnManifestTime -Text ([string]$Manifest.CreatedUtc)
+                if ($null -ne $since) {
+                    $licensing = [bool](Get-PnAppFailureIndex -Config $Config -Since $since).Licensing
+                }
+            }
+            catch { $licensing = $false }
+            if ($licensing) {
+                Write-PnLog -Config $Config -Level 'ERROR' -Event 'process' -Batch $Manifest.BatchId `
+                    -Message ("Platinum Notes logged a LICENSING failure during this batch, so its albums are " +
+                              "not judged: the batch is held until the activation is fixed")
+                Add-PnPendingAlert -Config $Config -Message (
+                    "Platinum Notes logged a LICENSING failure during batch $($Manifest.BatchId) and produced no output. " +
+                    "Check its activation. The batch is held, not quarantined.")
+            }
+        }
+        if ($pending.Count -gt 0 -and -not $licensing -and ($allRetry -or $stops -ge $ladders)) {
             $why = if ($allRetry) {
                 "every album in it was already quarantined once, so they are judged now"
             } else {
