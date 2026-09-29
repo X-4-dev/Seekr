@@ -1734,7 +1734,8 @@ class TestAssignDiscards:
         finally:
             sys.path.remove(plugin_dir)
         disposed_under = {discard_weak.NO_CANDIDATES, discard_weak.TRACK_COUNT,
-                          discard_weak.DISTANCE, discard_weak.PATH_MISMATCH}
+                          discard_weak.DISTANCE, discard_weak.PATH_MISMATCH,
+                          discard_weak.INCOMPLETE_MATCH}
         assert disposed_under <= s.beets_import._DISCARD_TAGS
         assert discard_weak.SPARE not in s.beets_import._DISCARD_TAGS
 

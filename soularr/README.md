@@ -659,8 +659,11 @@ renames the album into `processed_dir` itself.
 - **Judges it not worth reviewing** (only when you turn this on — see
   [Discarding albums that are not worth reviewing](#discarding-albums-that-are-not-worth-reviewing))
   → the `discard_weak` beets plugin disposes of the album during the run and
-  Soularr records it `discarded` instead of parking it. Like every other outcome
-  it leaves the wanted list. **Off by default.**
+  Soularr records it `discarded` instead of parking it. Unlike every other
+  outcome it **stays on the wanted list**: a discard rejects that copy, not the
+  album. The peers that supplied the copy are blocked for that album (the
+  download blocklist, `enable_download_blocklist`), so the next search picks a
+  different copy. **Off by default.**
 
 A hard beets error (non-zero exit, timeout, or `beet` missing) is **not** treated as
 either outcome: the album stays journaled and is retried on the next start, exactly
@@ -708,24 +711,36 @@ say whatever the uploader wrote. A candidate matches when one of its artist name
 folder path below the download dir — or, failing that, a stretch of it scores at
 least `discard_path_min_similarity` against the name, so `P!nk` still matches a
 folder saying `Pink` — and its album title scores at least
-`discard_path_min_similarity` against it. Names under five characters get less
+`discard_path_min_similarity` against it — scored without the part of the path
+that is the artist alone (a folder, or the side of an ` - ` that is just the
+artist), so `Webb Pierce - Webb! (1959)` does not match the self-titled *Webb
+Pierce*, while `Weezer - Weezer (1994)` matches Weezer's *Weezer*. Names under five characters get less
 give, so `Blur` does not match `Blue`. Punctuation and accents are folded
 first (`AC/DC`, `AC-DC` and the sanitized `ACDC` all match), and bracketed parts
 of a title are optional. "Various Artists" never counts against a candidate.
-It changes the answer in two ways only:
+It changes the answer in three ways only:
 
 - **`path_mismatch`** — beets parked the album (on distance, or on track count
   under `discard_track_count = False`) and **no** candidate is the album that was
   asked for. Discarded, whatever the distance.
-- **`spare`** — the `distance` class would discard it, but a candidate **is** the
-  album asked for, so it parks for review instead. `track_count` discards are
-  never spared: those are incomplete downloads of the right album, discarded so
-  they are fetched again.
+- **`incomplete_match`** — beets parked the album, and the only candidates that
+  **are** the album asked for are missing tracks: the right release, a download
+  that does not hold all of it (unreadable or absent files). Discarded, only
+  under `discard_track_count = True`. One complete matching candidate, or one
+  the check cannot read, keeps it for review instead.
+- **`spare`** — the `distance` class would discard it, but a complete candidate
+  **is** the album asked for, so it parks for review instead. `track_count`
+  discards are never spared: those are incomplete downloads of the right album.
+
+A discard never removes the album from Seekr's wanted list: the peers whose
+copy was discarded are blocked for that album and it is searched for again. A
+peer that supplied the whole album is blocked at once; when several peers
+supplied it (multi-disc) each is charged one ordinary download failure.
 
 Where it cannot tell (no candidates, a name that folds to nothing) it changes
 nothing. Turning on `discard_path_check` previews it, because
-`discard_path_check_dry_run` defaults to on: read the `would-path_mismatch` and
-`would-spare` counts in `python -m soularr.review --summary`, then set
+`discard_path_check_dry_run` defaults to on: read the `would-path_mismatch`,
+`would-incomplete_match` and `would-spare` counts in `python -m soularr.review --summary`, then set
 `discard_path_check_dry_run = False` to let it act. Its known blind
 spot is a folder title that is only *part* of the MusicBrainz title ("2001" vs
 "The Chronic 2001"), which scores low and would be discarded; a title that is a

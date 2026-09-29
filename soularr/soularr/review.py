@@ -382,7 +382,7 @@ def _print_discards(discard_log_path):
         by_class = ", ".join(
             f"{name} {n}" for name, n in sorted(discards["would_by_class"].items()))
         print(f"\n  Would discard (a dry run is ON — discard_dry_run, or "
-              f"discard_path_check_dry_run for path_mismatch — nothing was "
+              f"discard_path_check_dry_run for path_mismatch / incomplete_match — nothing was "
               f"disposed of): {discards['would_discard']} — {by_class}")
         print("    Read these against the queue below before turning the dry "
               "run off — this is the step that validates discard_max_distance "

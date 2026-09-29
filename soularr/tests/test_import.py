@@ -1579,16 +1579,58 @@ class TestDiscardedAccounting:
         monkeypatch.setattr(s, "clear_search_denylist_entry",
                             lambda aid: seen["cleared"].append(aid))
         monkeypatch.setattr(s.importer, "record_import_success", lambda: None)
+        seen["released"], seen["blocked"] = [], []
+        monkeypatch.setattr(s.importer.claims, "release",
+                            lambda ids: seen["released"].extend(ids))
+        monkeypatch.setattr(s, "block_album_user",
+                            lambda bl, aid, user, threshold, failures=1:
+                            seen["blocked"].append((aid, user, failures)))
+        monkeypatch.setattr(s, "save_download_blocklist", lambda *a: None)
+        s.enable_download_blocklist = True
+        s.max_peer_download_failures = 3
         return seen
 
-    def test_discarded_album_is_dropped_from_wanted_and_not_parked(
+    def test_discarded_album_stays_wanted_and_is_not_parked(
             self, s, monkeypatch, tmp_path):
+        """User ruling 2026-09-29: a discard rejects the copy, not the want."""
         seen = self._wire(s, monkeypatch)
         s.delete_discards = True
         s._import_with_beets(_discard_album(), str(tmp_path / "staging"), "album")
         assert seen["parked"] == []          # the whole point: never reviewed
         assert seen["recorded"] == ["discarded"]
-        assert seen["dropped"] and "discard" in seen["dropped"][0]
+        assert seen["dropped"] == []
+        assert seen["released"] == [8412]    # another stack may take it
+
+    def test_the_discarded_copy_s_peer_is_blocked_for_the_album(
+            self, s, monkeypatch, tmp_path):
+        # One peer: the same folder is discarded again every time, so it is
+        # excluded at once rather than re-downloaded.
+        seen = self._wire(s, monkeypatch)
+        s.delete_discards = True
+        files = [{"filename": "a/01.flac", "username": "peer1"},
+                 {"filename": "a/cover.jpg", "username": "peer1"}]
+        s._import_with_beets(_discard_album(files), str(tmp_path / "staging"), "album")
+        assert seen["blocked"] == [(8412, "peer1", 3)]
+
+    def test_several_peers_are_each_charged_one_failure(
+            self, s, monkeypatch, tmp_path):
+        seen = self._wire(s, monkeypatch)
+        s.delete_discards = True
+        files = [{"filename": "a/01.flac", "username": "peer1"},
+                 {"filename": "b/02.flac", "username": "peer2"}]
+        s._import_with_beets(_discard_album(files), str(tmp_path / "staging"), "album")
+        assert seen["blocked"] == [(8412, "peer1", 1), (8412, "peer2", 1)]
+
+    def test_a_blocklist_failure_does_not_escape(self, s, monkeypatch, tmp_path):
+        seen = self._wire(s, monkeypatch)
+        s.delete_discards = True
+
+        def boom(*a, **kw):
+            raise RuntimeError("disk full")
+        monkeypatch.setattr(s, "block_album_user", boom)
+        files = [{"filename": "a/01.flac", "username": "peer1"}]
+        s._import_with_beets(_discard_album(files), str(tmp_path / "staging"), "album")
+        assert seen["released"] == [8412]
 
     def test_the_search_denylist_tally_is_cleared(self, s, monkeypatch, tmp_path):
         # The download itself succeeded; only the match failed. Same clearing

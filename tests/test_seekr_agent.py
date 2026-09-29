@@ -202,6 +202,31 @@ class ScanCommandTest(unittest.TestCase):
         self.assertTrue(body["dry_run"])
         self.assertEqual(body["workers"], 4)
 
+    def test_index_tracks_is_forwarded_and_off_by_default(self):
+        """The music player's track index is filled only by a scan run with
+        this flag, and the agent shipped without it -- so the only way to
+        fill the index from the collection host was the web page."""
+        for argv, expected in ((["scan", "--no-wait"], False),
+                               (["scan", "--no-wait", "--index-tracks"], True)):
+            with self.subTest(argv=argv):
+                with _api(payloads=[{"started": True}]) as (a, api):
+                    a.main(argv)
+                self.assertIs(api.calls[0]["json"]["index_tracks"], expected)
+
+    def test_it_sends_every_option_the_server_accepts(self):
+        """`--index-tracks` was added to `ScanRequest` and the web form but
+        never here. Read the model's fields from main.py's source rather than
+        importing the server, and require the agent's body to carry each."""
+        import ast
+        tree = ast.parse((_REPO / "main.py").read_text(encoding="utf-8"))
+        model = next(n for n in ast.walk(tree)
+                     if isinstance(n, ast.ClassDef) and n.name == "ScanRequest")
+        fields = {n.target.id for n in model.body
+                  if isinstance(n, ast.AnnAssign)}
+        with _api(payloads=[{"started": True}]) as (a, api):
+            a.main(["scan", "--no-wait"])
+        self.assertEqual(set(api.calls[0]["json"]), fields)
+
     def test_it_polls_until_the_run_ends(self):
         with _api(payloads=[
                 {"started": True},

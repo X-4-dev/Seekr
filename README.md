@@ -455,6 +455,7 @@ seekr-agent scan                       # Run a collection scan ON THE SERVER
                                        #   --dry-run, --incremental,
                                        #   --no-add-artists, --tag-first,
                                        #   --diagnose, --workers N,
+                                       #   --album-id-tier, --index-tracks,
                                        #   --monitor-mode MODE, --no-wait
 seekr-agent scan-cancel                # Stop it at the next artist folder
 ```
@@ -1297,6 +1298,7 @@ of guessed from the name.
 ```bash
 docker exec collection-agent seekr-agent scan [--dry-run] [--incremental] \
     [--no-add-artists] [--tag-first] [--diagnose] [--workers N] \
+    [--album-id-tier] [--index-tracks] \
     [--monitor-mode none|all|selected] [--no-wait]
 ```
 
@@ -1307,6 +1309,7 @@ docker exec collection-agent seekr-agent scan [--dry-run] [--incremental] \
 | `--no-add-artists` | off | Reconcile only artists already in the library. Much faster, though a folder whose files carry artist ids still resolves them — that is how it binds to a row held under a different name. A folder with no tags is left alone |
 | `--tag-first` | off | Read identity from file tags before trying the folder name — the old `import-collection` ordering, as a flag on the one scan rather than a second command |
 | `--album-id-tier` | off | Resolve an album's beets-unified id through an upstream lookup when the free release-group match misses. **Measured on a 70,667-album collection: 7,906 albums reach it, 7,829 of them (99%) already bind correctly by title, and its real upside is about 16 albums — bought with 7,906–15,812 rate-limited calls, 10–20 minutes on a 23.6-minute scan.** Every run reports `upstream_reachable_tag_id`, so re-derive the trade on your own collection rather than inheriting this one |
+| `--index-tracks` | off | Also read every file's tags into the track index (m041) the music player searches and orders by. **Measured: 87% of a folder's read cost — 0.215s → 1.523s per folder, a full production scan from ~89 min to ~10.5 h.** With `--incremental` only albums whose files changed are indexed, so an existing collection needs one non-incremental `--index-tracks` run before the index is complete |
 | `--monitor-mode` | `all` | Monitor mode for artists added during the scan |
 | `--workers` | `1` | How many artist folders to process at once (1–32). The scan resolves artists through the same rate-limited sources the sync uses, so this bounds how hard one operation leans on a shared pool — it is not a machine-capacity number |
 | `--diagnose` | off | Attribute every no-match to a cause — `digit-mismatch`, `empty-discography`, `too-short-for-fuzzy`, `near-miss` with its similarity ratio, `unmatchable-title` — with the nearest candidate, and report which file tags failed to resolve and why (`mb_404`, `name_mismatch`, `va_uuid`, `api_failure`, `unknown_format`). Opt-in: it re-walks every candidate by character similarity |

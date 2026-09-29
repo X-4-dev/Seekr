@@ -44,11 +44,13 @@ The path check compares every candidate's artist (a case-insensitive
 substring, else a fuzzy match, after folding punctuation and accents) and album
 title (fuzzy) with
 the part of the album's folder path below its source root -- never with the
-files' tags. It changes the policy's answer in two ways and only these:
+files' tags. It changes the policy's answer in three ways and only these:
 `path_mismatch` discards an album the policy would park when NO candidate is
-the album the folder names, and `spare` keeps for review a `distance` discard
-when one IS. Where it cannot tell, it changes nothing. Its own dry run logs
-those two changes as `would-path_mismatch` / `would-spare` and leaves every
+the album the folder names; `incomplete_match` discards one when the only
+candidates that are that album are missing tracks (only under `track_count:
+discard`); and `spare` keeps for review a `distance` discard when a complete
+one IS. Where it cannot tell, it changes nothing. Its own dry run logs
+those changes as `would-<class>` and leaves every
 other class acting as it does with the check off; the master `dry_run` still
 covers everything.
 
@@ -167,9 +169,14 @@ def should_discard(task, policy):
 # basis for a deletion.
 
 PATH_MISMATCH = "path_mismatch"
+INCOMPLETE_MATCH = "incomplete_match"
 SPARE = "spare"
 
 AGREES = "agrees"
+# Some candidate is the album the folder names, but every such candidate is
+# missing tracks: beets found the right release and the download does not hold
+# all of it.
+AGREES_INCOMPLETE = "agrees_incomplete"
 DISAGREES = "disagrees"
 UNKNOWN = "unknown"
 
@@ -368,14 +375,62 @@ def album_similarity(title, text):
     return max(_partial_ratio(variant, text) for variant in variants)
 
 
-def candidate_agrees(info, text, min_similarity):
-    """True, False, or None (cannot tell) for one candidate.
+# Where a path divides into parts: a folder boundary, or a dash with blanks
+# around it ("Artist - Title"). A dash inside a word ("Jay-Z") divides nothing.
+_PART_BREAK = re.compile(r"[\\/]|\s+[-–—]\s+")
+
+
+def path_parts(rel):
+    """`rel` split into its folded parts, empty ones dropped: "Weezer/Weezer -
+    Weezer (1994)" gives ["weezer", "weezer", "weezer1994"]."""
+    if not isinstance(rel, str):
+        return []
+    return [part for part in (fold(piece) for piece in _PART_BREAK.split(rel))
+            if part]
+
+
+def _is_artist_part(part, names, min_similarity):
+    """True when `part` is the artist's name and nothing else."""
+    return any(part == name or difflib.SequenceMatcher(
+        None, name, part, autojunk=False).ratio() >= min_similarity
+        for name in names)
+
+
+def _title_texts(info, parts, min_similarity):
+    """What the album title may be scored against: the path with one part that
+    is the candidate's artist left out, for every such part, or the whole path
+    when no part is the artist alone.
+
+    The artist is checked against the artist part and the title against the
+    rest. Scored against the whole path, a self-titled candidate agrees with
+    every album by its artist: "Webb Pierce - Webb Pierce" matched the folder
+    "Webb Pierce - Webb! (1959)" at 1.0 on the artist part alone, and parked
+    an album whose only candidate was the wrong release. Found 2026-09-29.
+
+    Whole parts are left out, never a name cut from inside one: "Weezer
+    (Blue Album)" and "Beatles for Sale" name the artist only inside the
+    title, and cutting it there turned the right album into a disagreement,
+    which deletes. Only one part is left out at a time and the caller keeps
+    the best score, so "Weezer - Weezer" still agrees with Weezer's "Weezer".
+    """
+    names = _artist_names(info)
+    texts = ["".join(parts[:i] + parts[i + 1:]) for i, part in enumerate(parts)
+             if names and _is_artist_part(part, names, min_similarity)]
+    return texts or ["".join(parts)]
+
+
+def candidate_agrees(info, parts, min_similarity):
+    """True, False, or None (cannot tell) for one candidate, against the
+    folded `parts` of its path.
 
     Agreement needs both names. Either one definitely failing is a
     disagreement, even when the other could not be read.
     """
-    artist = artist_in_path(info, text, min_similarity)
-    similarity = album_similarity(getattr(info, "album", None), text)
+    artist = artist_in_path(info, "".join(parts), min_similarity)
+    scores = [album_similarity(getattr(info, "album", None), rest)
+              for rest in _title_texts(info, parts, min_similarity)]
+    scores = [score for score in scores if score is not None]
+    similarity = max(scores) if scores else None
     if artist is False:
         return False
     if similarity is not None and similarity < min_similarity:
@@ -385,20 +440,35 @@ def candidate_agrees(info, text, min_similarity):
     return True
 
 
-def path_agreement(task, text, min_similarity):
-    """AGREES when any candidate matches the folder, DISAGREES when every one
-    definitely does not, UNKNOWN otherwise.
+def _missing_tracks(match):
+    """True when beets found tracks of this release that the files lack."""
+    return bool(getattr(match, "extra_tracks", None))
+
+
+def path_agreement(task, rel, min_similarity):
+    """AGREES when a candidate matches the folder and holds every track,
+    AGREES_INCOMPLETE when candidates match but every one of them is missing
+    tracks, DISAGREES when every candidate definitely does not match, UNKNOWN
+    otherwise.
 
     Any candidate rather than the best one, because a reviewer can pick a
-    lower-ranked candidate: one that matches the folder is a reason to keep the
-    album for review. One unreadable candidate makes the whole answer UNKNOWN.
+    lower-ranked candidate: one that matches the folder and is complete is a
+    reason to keep the album for review. One unreadable candidate makes the
+    whole answer UNKNOWN, except that a complete match still AGREES -- and an
+    unreadable one also turns AGREES_INCOMPLETE into AGREES, since it may be
+    the complete release: it can keep an album, never discard one.
     """
     candidates = list(getattr(task, "candidates", None) or [])
-    if not text or not candidates:
+    parts = path_parts(rel)
+    if not parts or not candidates:
         return UNKNOWN
-    answers = [candidate_agrees(getattr(match, "info", None), text, min_similarity)
+    answers = [candidate_agrees(getattr(match, "info", None), parts, min_similarity)
                for match in candidates]
-    if any(answer is True for answer in answers):
+    agreeing = [match for match, answer in zip(candidates, answers) if answer is True]
+    if agreeing:
+        if all(_missing_tracks(match) for match in agreeing) \
+                and not any(answer is None for answer in answers):
+            return AGREES_INCOMPLETE
         return AGREES
     if any(answer is None for answer in answers):
         return UNKNOWN
@@ -416,12 +486,21 @@ def path_verdict(task, policy, agreement):
     `distance` class is spared: `track_count` discards an incomplete download
     of the right album on purpose, so that it is fetched again.
 
+    INCOMPLETE_MATCH: the policy parks this album, and the only candidates
+    that are the album the folder names are missing tracks -- the release was
+    found and the download does not hold all of it, which is what `track_count`
+    discards, only here the complete-looking best candidate is a different
+    album. Governed by the `track_count` policy: parking there parks here.
+
     None: no change. An album the policy already discards keeps its existing
     class rather than being relabelled, and UNKNOWN never changes anything.
     """
     discarding = should_discard(task, policy)
     if agreement == DISAGREES and not discarding:
         return PATH_MISMATCH
+    if (agreement == AGREES_INCOMPLETE and not discarding
+            and policy.get(TRACK_COUNT) == "discard"):
+        return INCOMPLETE_MATCH
     if agreement == AGREES and discarding and classify(task) == DISTANCE:
         return SPARE
     return None
@@ -443,8 +522,8 @@ def decide(task, policy, verdict, path_dry):
             return entries
     if should_discard(task, policy):
         entries.append((classify(task), False))
-    elif verdict == PATH_MISMATCH:
-        entries.append((PATH_MISMATCH, path_dry))
+    elif verdict in (PATH_MISMATCH, INCOMPLETE_MATCH):
+        entries.append((verdict, path_dry))
     return entries
 
 
@@ -882,14 +961,14 @@ class DiscardWeakPlugin(BeetsPlugin):
             path_dry = False
             if self.config["path_check"].get(bool):
                 path_dry = self.config["path_check_dry_run"].get(bool)
-                text = fold(path_text(path, sources) or "")
+                rel = path_text(path, sources)
                 # Clamped here as well as in Soularr's config loader, because the
                 # music server configures the plugin directly: above 1.0 no
                 # title could agree, and every parked album would be discarded.
                 min_similarity = min(1.0, max(
                     0.0, self.config["path_min_similarity"].get(float)))
                 verdict = path_verdict(task, policy, path_agreement(
-                    task, text, min_similarity))
+                    task, rel, min_similarity))
             for tag, dry in decide(task, policy, verdict, path_dry):
                 self._pending.append((tag, path, dry))
         except Exception:

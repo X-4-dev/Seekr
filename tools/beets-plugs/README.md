@@ -147,7 +147,7 @@ it.
 - `<beets config dir>/discarded.log` — one `<tag> <path>` line per disposal,
   deliberately the shape of beets' own `-l` import log, so Soularr's offset-scoped
   reader applies to it unchanged. Tags: `track_count`, `distance`,
-  `no_candidates`, `path_mismatch`, each with a `would-` twin under the dry run,
+  `no_candidates`, `path_mismatch`, `incomplete_match`, each with a `would-` twin under the dry run,
   plus `spare` / `would-spare` for an album the path check kept (it parks; it
   is not a disposal).
 - The log is the **only** signal that separates a discarded album from an imported
@@ -164,10 +164,16 @@ it.
 
 Off unless `path_check: yes`. It compares every candidate's artist and album
 with the album's **folder path below its source root** — never with the tags
-beets read from the files — and changes the policy's answer in two ways only:
+beets read from the files — and changes the policy's answer in three ways only:
 
 - **`path_mismatch`**: the policy parks the album and **no** candidate matches
   the folder. Discarded, whatever the distance.
+- **`incomplete_match`**: the policy parks the album, and the only candidates
+  that match the folder are missing tracks — the right release, a download that
+  does not hold all of it (unreadable or absent files). Discarded, but only under
+  `track_count: discard`. One complete matching candidate, or one candidate the
+  check cannot read, keeps the album instead. Unmatched files are not missing
+  tracks.
 - **`spare`**: the `distance` class would discard it and a candidate **does**
   match. It parks for review instead. `track_count` discards are never spared.
 
@@ -186,8 +192,8 @@ or `[FLAC]` costs nothing, and its bracketed parts are optional. "Various
 Artists" never counts against a candidate. Where it cannot tell — no
 candidates, or a name that folds to nothing — it changes nothing.
 
-**Its own dry run.** `path_check_dry_run: yes` logs `would-path_mismatch` and
-`would-spare` and acts on neither, while every other class goes on disposing as
+**Its own dry run.** `path_check_dry_run: yes` logs `would-path_mismatch`,
+`would-incomplete_match` and `would-spare` and acts on none, while every other class goes on disposing as
 configured. The master `dry_run` still covers everything. It is **on by
 default** (unlike `dry_run`), so a config that adds only `path_check: yes`
 previews the check; write `path_check_dry_run: no` to let it act.
