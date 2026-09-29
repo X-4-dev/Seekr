@@ -1075,6 +1075,22 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.50.0.** Nothing to do. One optional key, `MaxHandoverLadders` (default 3),
+which reloads live. One fix:
+
+- **A batch Platinum Notes never starts on is no longer re-driven for ever.** On 2026-09-29 a
+  single retried album, hard-clipped at the source, made PN master nothing. Each spent handover
+  ladder stopped the watcher 'systemic', the watchdog restarted it into the same batch, and it
+  cycled every 1 h 50 min with no bound. Now a batch made only of retried albums is quarantined
+  on its first spent ladder, which usually condemns them, and any other batch after
+  `MaxHandoverLadders` ladders. The pipeline then moves on. A batch already stuck like this at
+  the upgrade is judged on its next ladder.
+- **The same holds when Platinum Notes dies on every relaunch without mastering anything.**
+  That path stopped 'systemic' after `MaxTransientAttempts` relaunches and then, past its
+  limit, ran PN once and stopped again on every watchdog restart, for ever. Each such stop now
+  counts as one ladder against `MaxHandoverLadders`, and a retry-only batch is judged at the
+  first.
+
 **Upgrading to 2.49.1.** Nothing to do, and no new config keys. `failed\orphaned-output-*`
 follows the same rule as condemned albums: the "deleted" line is written before the delete,
 and a directory whose line cannot be written waits for the next sweep. Both the Stage line

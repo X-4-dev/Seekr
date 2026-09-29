@@ -360,9 +360,10 @@ if ($Report) {
                 $classes = @([regex]::Matches($raw, '<DataItem>([A-Za-z0-9_\.]+(?:Exception|Error))') |
                              ForEach-Object { $_.Groups[1].Value }) | Group-Object | Sort-Object Count -Descending
                 foreach ($c in $classes) { Write-Note ("  {0,5}  {1}" -f $c.Count, $c.Name) }
-                Write-Note 'PERMANENT CLASSES ARE ONLY: MixedInKey "Unable to decode audio file" and'
-                Write-Note 'TagLib CorruptFileException. FileNotFound is the MAX_PATH skip and COMException is'
-                Write-Note 'DirectShow, both deliberately transient -- so 0 permanent is CORRECT without them.'
+                Write-Note 'THE ONLY PERMANENT CLASS IS MixedInKey "Unable to decode audio file". TagLib'
+                Write-Note 'CorruptFileException names no file, so it cannot be attributed. FileNotFound is the'
+                Write-Note 'MAX_PATH skip and COMException is DirectShow, both deliberately transient -- so 0'
+                Write-Note 'permanent is CORRECT without a decode failure.'
             }
             Write-Note "Licensing = $($idx.Licensing)  (item 5: False is correct on a licensed box)"
         }
