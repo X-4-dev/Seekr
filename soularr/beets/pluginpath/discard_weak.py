@@ -368,6 +368,32 @@ def album_similarity(title, text):
     return max(_partial_ratio(variant, text) for variant in variants)
 
 
+def _title_texts(info, text):
+    """The stretches of `text` the album title may be scored against: `text`
+    with one exact occurrence of the candidate's artist cut out, for every
+    occurrence, or `text` itself when the artist is not in it verbatim.
+
+    The artist and the title must be found in different parts of the path.
+    Scored against the whole path, a self-titled candidate agrees with every
+    album by its artist: "Webb Pierce - Webb Pierce" matched the folder
+    "Webb Pierce - Webb! (1959)" at 1.0 on the artist part alone, and parked
+    an album whose only candidate was the wrong release. Found 2026-09-29.
+
+    Every occurrence is tried and the caller keeps the best score, so an
+    artist whose name recurs inside the title ("Air - Moon Safari") loses only
+    the copy that is the credit. A fuzzy-only artist match cuts nothing: which
+    stretch it matched is not known, and scoring the whole path can only err
+    towards agreement, which keeps.
+    """
+    texts = []
+    for name in _artist_names(info):
+        start = text.find(name)
+        while start != -1:
+            texts.append(text[:start] + text[start + len(name):])
+            start = text.find(name, start + 1)
+    return texts or [text]
+
+
 def candidate_agrees(info, text, min_similarity):
     """True, False, or None (cannot tell) for one candidate.
 
@@ -375,7 +401,10 @@ def candidate_agrees(info, text, min_similarity):
     disagreement, even when the other could not be read.
     """
     artist = artist_in_path(info, text, min_similarity)
-    similarity = album_similarity(getattr(info, "album", None), text)
+    scores = [album_similarity(getattr(info, "album", None), rest)
+              for rest in _title_texts(info, text)]
+    scores = [score for score in scores if score is not None]
+    similarity = max(scores) if scores else None
     if artist is False:
         return False
     if similarity is not None and similarity < min_similarity:

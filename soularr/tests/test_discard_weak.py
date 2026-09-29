@@ -360,6 +360,34 @@ class TestPathAgreement:
         task = _task(candidates=[_named(artist="P!nk", album="Funhouse")])
         assert discard_weak.path_agreement(task, text, 0.8) == "agrees"
 
+    def test_a_self_titled_candidate_does_not_agree_on_the_artist_alone(self):
+        """The artist part of the folder is not evidence for the title. Both
+        were parked on the live queue 2026-09-29 instead of being discarded."""
+        cases = (("8412/Webb Pierce - Webb! (1959)", "Webb Pierce", "Webb Pierce"),
+                 ("8412/Desert Rose Band - Running (1988)",
+                  "The Desert Rose Band", "The Desert Rose Band"))
+        for folder, artist, album in cases:
+            task = _task(candidates=[_named(artist=artist, album=album)])
+            assert discard_weak.path_agreement(
+                task, discard_weak.fold(folder), 0.8) == "disagrees", folder
+
+    def test_the_self_titled_album_itself_still_agrees(self):
+        text = discard_weak.fold("8412/Webb Pierce - Webb Pierce (1955)")
+        task = _task(candidates=[_named(artist="Webb Pierce", album="Webb Pierce")])
+        assert discard_weak.path_agreement(task, text, 0.8) == "agrees"
+
+    def test_an_artist_name_inside_the_title_is_not_cut_from_it(self):
+        # "air" recurs in "safari"; only the credit's copy may be removed.
+        text = discard_weak.fold("8412/Air - Moon Safari (1998)")
+        task = _task(candidates=[_named(artist="Air", album="Moon Safari")])
+        assert discard_weak.path_agreement(task, text, 0.8) == "agrees"
+
+    def test_a_folder_naming_only_the_artist_cannot_judge_a_self_titled_album(self):
+        # Nothing is left to score the title against: no opinion, not a no.
+        text = discard_weak.fold("Webb Pierce")
+        task = _task(candidates=[_named(artist="Webb Pierce", album="Webb Pierce")])
+        assert discard_weak.path_agreement(task, text, 0.8) == "unknown"
+
     def test_a_definite_mismatch_outweighs_an_unreadable_other_field(self):
         assert self._agreement(_named(artist="Aphex Twin", album="")) == "disagrees"
 
