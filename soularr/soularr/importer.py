@@ -1055,6 +1055,40 @@ def _drop_from_wanted(album_data, disposition):
     return False
 
 
+def _block_discarded_peers(album_data):
+    """Block, for this album only, the peers whose copy the discard plugin threw
+    away, so the album -- which stays wanted -- is re-searched from someone else.
+
+    A discard is deterministic for a single-peer copy: the same folder gets the
+    same beets candidates and is discarded again, so that peer is charged the
+    full threshold, as _coverage_ok charges a short folder. With several peers
+    (multi-disc) the fault cannot be pinned on one of them, so each is charged
+    one ordinary failure, for the reason _coverage_ok's docstring gives.
+
+    Bookkeeping only: a failure here is logged, never raised, because the album
+    is already disposed of and must not be re-driven.
+    """
+    if not soularr.enable_download_blocklist:
+        return
+    peers = sorted({f["username"] for f in album_data.get("files") or ()
+                    if f.get("username") and _is_audio(f.get("filename", ""))})
+    if not peers:
+        return
+    charge = soularr.max_peer_download_failures if len(peers) == 1 else 1
+    try:
+        for username in peers:
+            soularr.block_album_user(
+                soularr.download_blocklist, album_data.get("album_id"), username,
+                soularr.max_peer_download_failures, failures=charge)
+        soularr.save_download_blocklist(
+            soularr.download_blocklist_path, soularr.download_blocklist)
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "Could not block the peers of discarded %s; the re-search may pick "
+            "the same copy again", soularr.album_label(
+                album_data, album_data.get("album_id")))
+
+
 def _import_with_music_tag(album_data, import_folder_fullpath, release_type):
     """Legacy import tail: write basic tags in place, then move the whole folder to
     processed_dir. Records `imported` and drops the album from the wanted list."""
@@ -1273,12 +1307,13 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type,
         _drop_from_wanted(album_data, "already in the beets library")
         return
     if outcome == "discarded":
-        # The discard plugin judged this album not worth a human's review and
-        # disposed of it during the run. Terminal, like every other outcome
-        # here: the download succeeded and re-fetching it cannot improve a
-        # metadata match. Deliberately NOT parked — the whole point is that the
-        # review queue should hold only albums where reviewing changes
-        # something.
+        # The discard plugin judged this COPY not worth a human's review and
+        # disposed of it during the run. Deliberately NOT parked -- the review
+        # queue should hold only albums where reviewing changes something -- and
+        # deliberately NOT dropped from the wanted list: the copy was wrong, not
+        # the want (user ruling 2026-09-29). The peers that supplied it are
+        # blocked for this album instead, so the re-search picks another copy
+        # rather than re-downloading this one.
         #
         # No scope-dir cleanup here on purpose: _remove_scope_dir already runs
         # unconditionally in this function's caller once the tail returns, so
@@ -1290,17 +1325,19 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type,
             f"usable MusicBrainz match, and was "
             + ("deleted" if soularr.delete_discards
                else f"moved to {soularr.discard_dir}")
-            + f". It stays out of the review queue. If this album IS one you "
-            f"want, check its class in {soularr.discarded_log_path()} "
-            f"-- raise [Import] discard_max_distance (distance), turn off "
-            f"discard_track_count (track_count, incomplete_match), or lower "
+            + f". It stays out of the review queue and stays wanted, to be "
+            f"fetched from another peer. If every copy is discarded, check its "
+            f"class in {soularr.discarded_log_path()} -- raise [Import] "
+            f"discard_max_distance (distance), turn off discard_track_count "
+            f"(track_count, incomplete_match), or lower "
             f"discard_path_min_similarity / turn off discard_path_check "
-            f"(path_mismatch) -- and re-add it."
+            f"(path_mismatch)."
         )
         soularr.stats_record_grab(album_data, "discarded")
         soularr.clear_search_denylist_entry(album_data["album_id"])
         record_import_success()
-        _drop_from_wanted(album_data, "discarded as not worth reviewing")
+        _block_discarded_peers(album_data)
+        claims.release([album_data["album_id"]])
         return
     if outcome == "needs_review":
         parked = soularr.park_album_for_review(album_data, import_folder_fullpath)
