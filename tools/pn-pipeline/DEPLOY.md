@@ -923,7 +923,7 @@ Get-Content "$root\logs\pipeline-$(Get-Date -f yyyy-MM-dd).log" -Tail 60
 | The log | `assemble` → `pull` → `process` → `collect` → `ship` → `housekeep: batch retired`, and **no** `no foreground window at all` |
 | The `assemble` line | `read the source in one command (find)`. The alternative, `walked the source directory by directory`, is correct but slow; see Troubleshooting |
 | Source, `CompletedPath` | The artist's folder is **gone** |
-| Destination, `MusicDownloadPath` | `Artist\Album\*_pn.*` with the structure intact, plus artwork and sidecars |
+| Destination, `MusicDownloadPath` | `Artist\Album\*_pn.*` with the structure intact, and nothing else: artwork and sidecars are not shipped |
 | Track counts | Outputs match inputs, album for album |
 | `PnInputDir`, `PnOutputDir` | Empty |
 | `Root\failed` | Empty |
@@ -1074,6 +1074,21 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   release notes (`README.md` and the git log for `tools/pn-pipeline`) for behaviour changes
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
+
+**Upgrading to 2.49.0.** Nothing to do, and no new config keys. Three behaviour changes:
+
+- **Only audio ships.** Top-level artwork, cue sheets and other non-audio files no longer
+  ride along to `MusicDownloadPath`. Subfolder files never did. Both are dropped with the
+  staging tree.
+- **A condemned album is recorded before it is deleted.** If the log cannot be written,
+  the album waits for the next sweep instead of being deleted with no record. Each
+  album's quarantine counter is cleared as it goes, not in a block a throw could skip.
+- **A locked log no longer loses lines or stops the watcher.** `Write-PnLog` retries for
+  about 1.5 s, then writes to `pipeline-<date>.fallback.log`. Check for that file when
+  reading a day's log.
+
+A short album's reason now names the tracks with no output:
+`expected 3 output(s), found 2; no output for 'xedh 03.mp3'`.
 
 **Upgrading to 2.48.0.** Nothing to do, and no new required keys. One addition:
 

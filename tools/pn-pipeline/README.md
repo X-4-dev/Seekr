@@ -436,8 +436,18 @@ pipeline, and anything sitting in it that cannot move is a blockage: `FailedDir`
 
 `MaxQuarantineAttempts` (default **2**) is how many quarantines an album may accrue before
 it is **condemned** — deleted from `failed\` at the next Housekeep, with a `WARN` line
-naming the album, its last failure and the batch it came from. One ntfy alert covers the
-whole sweep, never one per album.
+naming the album, its last failure and the batch it came from. That line is written
+**before** the delete; if the log cannot be written, the album is left for the next sweep
+rather than deleted without a record. One ntfy alert covers the whole sweep, never one per
+album.
+
+A log another process holds open without write-sharing (an AV scanner, a backup agent, an
+operator's `tail -F`) no longer loses lines: `Write-PnLog` retries for about 1.5 s, then
+writes to `pipeline-<date>.fallback.log` beside it. Read both when reconstructing a day.
+Use `Get-Content -Wait` to follow the log; MSYS `tail -F` locks it outright.
+
+Only audio ships. Artwork, cue sheets, NFOs and every other non-audio file are dropped with
+the staging tree, whether at the album's top level or in a subfolder.
 
 > **Condemning destroys the only copy.** Pull deletes an album from its source the moment
 > the local copy verifies, so by the time anything is condemned, the `failed\` entry is the
@@ -793,7 +803,7 @@ Two habits the suite depends on, worth keeping when adding tests:
 | `WARN cleanup ... condemned, but it could not be deleted` | A file in the entry is locked — usually Platinum Notes still holding an output | Nothing to do; the next Housekeep tries again. The sweep is best-effort per entry and never fails the phase |
 | `failed\` never shrinks                         | The pipeline is not reaching Housekeep — the sweep runs there | Check the log for a batch stuck before `batch retired` |
 | `ERROR quarantine ... ship failed N time(s) and gave up` | Ship could not place that album after its full retry budget | Read the reason it logged and fix it at the destination. The rest of the batch shipped normally, and since 2.29.0 the next batch retries this album on its own — but only `MaxQuarantineAttempts` times, so fix the cause before the budget runs out or it is deleted |
-| `ERROR quarantine ... expected N output(s), found M` | Platinum Notes did not produce every track | Nothing to do since 2.29.0 — the next batch puts it through PN again by itself, up to `MaxQuarantineAttempts` times. Checked at Collect **and** again at Ship, because only the second is the moment the bytes leave |
+| `ERROR quarantine ... expected N output(s), found M; no output for '<track>'` | Platinum Notes did not produce every track. The named tracks are the ones with no `_pn` output (the first five, sorted) | Nothing to do since 2.29.0 — the next batch puts it through PN again by itself, up to `MaxQuarantineAttempts` times. Checked at Collect **and** again at Ship, because only the second is the moment the bytes leave |
 | `ERROR quarantine ... Platinum Notes cannot open ... reaches N characters` | A track's mastered path hits MAX_PATH | PN skips those **silently**, so the album would come back short with no reason given. **Not retried, and deleted when the batch retires** — the path length is the same every run, and Pull already removed it from the source, so that is the only copy. Download it again under a shorter name, or first shorten `PnOutputDir` / raise `MaxOutputPathLength` — see below |
 | `ERROR quarantine ... Platinum Notes still had '...' open` | The readiness wait timed out with PN still writing that album | Usually PN being slow. `retry -Album` re-runs it. Shipping it would have sent a truncated file that verifies perfectly against itself |
 | `status` shows an **abandoned** batch           | Some phase returned a terminal verdict — nothing does today | Read the reason it prints, fix the cause, then `retry -Batch <id>` **before the next batch runs**. Recovering by hand from `failed\orphaned-output-*` is no longer a fallback: since 2.29.0 the sweep deletes those at the next Housekeep |

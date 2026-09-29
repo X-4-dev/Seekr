@@ -141,7 +141,29 @@ function Write-PnLog {
         $stamp, $Level, (ConvertTo-PnLogField $Event), (ConvertTo-PnLogField $Batch),
         (ConvertTo-PnLogField $Album), (ConvertTo-PnLogField $Message)
 
-    Add-Content -LiteralPath $file -Value $line -Encoding UTF8
+    # A LOCKED LOG IS NOT A REASON TO LOSE THE LINE. Any reader that opens the file
+    # without write-sharing -- an AV scanner, a backup agent, an operator's `tail -F` --
+    # makes Add-Content throw "being used by another process". MEASURED on the 2026-09-28
+    # live drive: a bare Add-Content here threw mid-sweep, AFTER Invoke-PnCondemnedSweep
+    # had deleted an album, so the one line recording that deletion never existed. So:
+    # retry briefly, then write to a fallback file beside it (still `pipeline-*.log`, so
+    # every reader and the retention prune see it), and only throw if both refuse.
+    $delays = @(50, 100, 200, 400, 800)
+    $lastError = $null
+    for ($i = 0; $i -le $delays.Count; $i++) {
+        try {
+            Add-Content -LiteralPath $file -Value $line -Encoding UTF8 -ErrorAction Stop
+            Write-Verbose $line
+            return
+        }
+        catch {
+            $lastError = $_
+            if ($i -lt $delays.Count) { Start-Sleep -Milliseconds $delays[$i] }
+        }
+    }
+    $fallback = [System.IO.Path]::Combine($Config.LogDir, ("pipeline-{0}.fallback.log" -f (Get-Date).ToString('yyyy-MM-dd')))
+    try { Add-Content -LiteralPath $fallback -Value $line -Encoding UTF8 -ErrorAction Stop }
+    catch { throw $lastError }
     Write-Verbose $line
 }
 

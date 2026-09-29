@@ -119,3 +119,43 @@ Describe 'Group-PnPackingUnit' {
         @($r).Count | Should -Be 0
     }
 }
+
+Describe 'Get-PnShortAlbumReason' {
+    <#
+        "expected N output(s), found M" never said WHICH track was at fault. MEASURED on
+        the 2026-09-28 live drive: three albums were condemned over one bad track each,
+        and nothing that survived them named the track.
+    #>
+    BeforeEach {
+        $script:in  = Join-Path $TestDrive ('in'  + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        $script:out = Join-Path $TestDrive ('out' + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        New-Item -ItemType Directory -Path $script:in, $script:out -Force | Out-Null
+    }
+
+    It 'names the track with no output, pairing on name and ignoring the extension' {
+        foreach ($f in '01 a.flac', '02 b.mp3', '03 c.mp3', 'cover.jpg') { 'x' | Set-Content (Join-Path $script:in $f) }
+        foreach ($f in '01 a_pn.mp3', '03 C_pn.mp3') { 'x' | Set-Content (Join-Path $script:out $f) }
+        $r = InModuleScope PnPipeline -Parameters @{ i = $script:in; o = $script:out } {
+            param($i, $o)
+            Get-PnShortAlbumReason -Expected 3 -Outputs @(Get-ChildItem -LiteralPath $o -File) -InputDir $i
+        }
+        $r | Should -Be "expected 3 output(s), found 2; no output for '02 b.mp3'"
+    }
+
+    It 'sorts and caps the names so a repeated failure reads byte-identically' {
+        foreach ($n in 7, 3, 1, 6, 2, 5, 4) { 'x' | Set-Content (Join-Path $script:in "0$n.mp3") }
+        $r = InModuleScope PnPipeline -Parameters @{ i = $script:in } {
+            param($i)
+            Get-PnShortAlbumReason -Expected 7 -Outputs @() -InputDir $i -MaxNames 5
+        }
+        $r | Should -Be "expected 7 output(s), found 0; no output for '01.mp3', '02.mp3', '03.mp3', '04.mp3', '05.mp3' and 2 more"
+    }
+
+    It 'falls back to the count alone when the input half is gone' {
+        $r = InModuleScope PnPipeline -Parameters @{ i = (Join-Path $TestDrive 'nope') } {
+            param($i)
+            Get-PnShortAlbumReason -Expected 2 -Outputs @() -InputDir $i
+        }
+        $r | Should -Be 'expected 2 output(s), found 0'
+    }
+}
