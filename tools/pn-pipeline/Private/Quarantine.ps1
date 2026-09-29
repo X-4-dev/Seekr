@@ -235,7 +235,7 @@ function Get-PnQuarantineEntry {
         itself and report its parent artist directory as the entry.
 
         orphaned-output-* is NOT an entry. Those carry no verdict and no album identity, so
-        no counter can ever apply to them, and Invoke-PnCondemnedSweep handles them on age.
+        no counter can ever apply to them, and Invoke-PnCondemnedSweep deletes them on sight.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
@@ -264,9 +264,9 @@ function Select-PnRetryCandidate {
 
         THE AUDIO CONDITION IS NOT PEDANTRY. An entry with an empty input/ would reach the
         manifest with TrackCount 0, and Collect's check is `found < TrackCount` -- so zero
-        outputs against zero tracks PASSES, and Ship sends an empty directory. The sweep
-        deals with those separately, on age, because their output/ half may still hold
-        mastered audio nothing ever shipped.
+        outputs against zero tracks PASSES, and Ship sends an empty directory. The
+        condemned sweep deletes those on sight instead, because no retry can ever reach
+        them.
 
         THE COLLISION RULE. Two origin stacks' copies of one `Artist\Album` are distinct
         entries -- keyed on (Source, RelPath) -- but they share ONE staged path, because
@@ -387,19 +387,69 @@ function Remove-PnOrphanedOutput {
     foreach ($d in @(Get-ChildItem -LiteralPath $root -Directory -Filter 'orphaned-output-*' `
                                    -ErrorAction SilentlyContinue)) {
         $size = Get-PnDirectorySize -Path $d.FullName
-        try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop }
+
+        # THE RECORD IS WRITTEN BEFORE THE DELETE, the same rule as the condemned entries
+        # above: a log write that threw after Remove-Item left no line saying the directory
+        # went, and the throw escaped the sweep, taking its summary and alert with it. If
+        # the record cannot be written, the directory waits for the next sweep.
+        $held = Get-PnOrphanedAlbumList -Path $d.FullName
+        $what = if ($held) { "; it held $held" } else { '' }
+        try {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $BatchId -Message (
+                "deleted $($d.Name) ($([math]::Round($size/1GB, 2))GB): mastered output with no " +
+                "album identity, which no batch can ever reprocess$what")
+        }
         catch {
             $failed++
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $BatchId -Message (
-                "could not delete $($d.Name): $($_.Exception.Message)")
             continue
         }
-        Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $BatchId -Message (
-            "deleted $($d.Name) ($([math]::Round($size/1GB, 2))GB): mastered output with no " +
-            "album identity, which no batch can ever reprocess")
+
+        try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop }
+        catch {
+            # Corrects the "deleted" line just written; the next sweep writes it again.
+            $failed++
+            $msg = $_.Exception.Message
+            try {
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $BatchId -Message (
+                    "could NOT delete $($d.Name) after all; leaving it for the next sweep: $msg")
+            }
+            catch { }
+            continue
+        }
         $removed++; $bytes += $size
     }
     return [PSCustomObject]@{ Removed = $removed; Bytes = $bytes; Failed = $failed }
+}
+
+function Get-PnOrphanedAlbumList {
+    <#
+        Which album directories an orphaned-output tree holds, for the log.
+
+        orphaned-output-* carries no album identity, and before 2.49.1 neither of its two
+        log lines (moved at Stage, deleted at the sweep) said what was inside. Once the
+        directory was gone, nothing recorded which albums' outputs it had held. Every
+        directory holding at least one file counts, relative to the orphan root, sorted
+        ordinally and capped. '' when it holds no files.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [int]$MaxNames = 10
+    )
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    $root = $Path.TrimEnd('\') + '\'
+    $dirs = @{}
+    foreach ($f in @(Get-ChildItem -LiteralPath $Path -File -Recurse -Force -ErrorAction SilentlyContinue)) {
+        $dir = [string]$f.DirectoryName
+        $rel = if ($dir.Length -gt $root.Length) { $dir.Substring($root.Length) } else { '.' }
+        $dirs[$rel] = $true
+    }
+    if ($dirs.Count -eq 0) { return '' }
+    $sorted = [string[]]@($dirs.Keys)
+    [Array]::Sort($sorted, [System.StringComparer]::Ordinal)
+    $shown = @($sorted | Select-Object -First $MaxNames | ForEach-Object { "'$_'" })
+    $more  = if ($sorted.Count -gt $MaxNames) { " and $($sorted.Count - $MaxNames) more" } else { '' }
+    return (($shown -join ', ') + $more)
 }
 
 function Invoke-PnCondemnedSweep {
@@ -451,11 +501,17 @@ function Invoke-PnCondemnedSweep {
     if ($null -ne $Manifest) { $batchId = [string]$Manifest.BatchId }
 
     $n = 0; $bytes = [long]0; $stuck = 0
-    # The RelPaths whose entries actually went, so their counters can go too. See the
-    # block after the loop.
-    $condemned = New-Object System.Collections.ArrayList
+    $entries = @(Get-PnQuarantineEntry -Config $Config)
 
-    foreach ($e in @(Get-PnQuarantineEntry -Config $Config)) {
+    # How many entries still share each RelPath, so a counter is cleared only when the
+    # LAST of them goes. See "THE COUNTER GOES WITH THE ALBUM IT COUNTED" below.
+    $remaining = @{}
+    foreach ($e in $entries) {
+        $k = ([string]$e.RelPath).ToLowerInvariant()
+        if ($remaining.ContainsKey($k)) { $remaining[$k]++ } else { $remaining[$k] = 1 }
+    }
+
+    foreach ($e in $entries) {
         Write-PnHeartbeat -Config $Config -Activity 'housekeep'
 
         $why = ''
@@ -472,63 +528,79 @@ function Invoke-PnCondemnedSweep {
         if ($why -eq '') { continue }
 
         $size = [long]$e.TotalBytes
+        $lastReason = $e.Reason
+        if ([string]::IsNullOrWhiteSpace($lastReason)) { $lastReason = 'none recorded' }
+
+        # THE RECORD IS WRITTEN BEFORE THE DELETE, NEVER AFTER. This line is the only record
+        # that will remain of the album, so it has to exist before the album stops existing.
+        # MEASURED on the 2026-09-28 live drive: the delete ran first, the log write after it
+        # threw ("being used by another process"), and an album was destroyed with no record
+        # anywhere. If the record cannot be written, nothing is deleted: the entry waits for
+        # the next sweep, which is what a locked file already gets. Per album, at WARN,
+        # naming the path, the budget and the last reason it failed.
+        try {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $batchId `
+                -Album $e.RelPath -Message ("condemned and DELETED from failed\ - $why. " +
+                    "Last reason: $lastReason. Source: $($e.Source), quarantined in batch " +
+                    "$($e.BatchId), $([math]::Round($size/1MB, 1))MB reclaimed.")
+        }
+        catch {
+            $stuck++
+            continue
+        }
+
         try { Remove-Item -LiteralPath $e.Path -Recurse -Force -ErrorAction Stop }
         catch {
             # A locked file -- Platinum Notes still holding an output -- is the real cause,
-            # and the next Housekeep tries again. Counted so the caller can see it.
+            # and the next Housekeep tries again. Counted so the caller can see it. This line
+            # corrects the "DELETED" one just written; the next sweep writes that one again.
             $stuck++
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $batchId `
-                -Album $e.RelPath -Message ("condemned, but it could not be deleted; " +
-                    "leaving it for the next sweep: $($_.Exception.Message)")
+            $msg = $_.Exception.Message
+            try {
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $batchId `
+                    -Album $e.RelPath -Message ("condemned, but it could NOT be deleted after all; " +
+                        "leaving it for the next sweep: $msg")
+            }
+            catch { }
             continue
         }
         Remove-PnEmptyQuarantineParent -Config $Config -Path $e.Path
-
-        # THE LAST MOMENT THIS ALBUM EXISTS ANYWHERE, so this line is the only record that
-        # will remain of it. Per album, at WARN, naming the path, the budget and the last
-        # reason it failed.
-        $lastReason = $e.Reason
-        if ([string]::IsNullOrWhiteSpace($lastReason)) { $lastReason = 'none recorded' }
-        Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $batchId `
-            -Album $e.RelPath -Message ("condemned and DELETED from failed\ - $why. " +
-                "Last reason: $lastReason. Source: $($e.Source), quarantined in batch " +
-                "$($e.BatchId), $([math]::Round($size/1MB, 1))MB reclaimed.")
         $n++; $bytes += $size
-        [void]$condemned.Add([string]$e.RelPath)
-    }
 
-    # THE COUNTER GOES WITH THE ALBUM IT COUNTED.
-    #
-    # Found by driving this against real Platinum Notes on 2026-09-12: failed\ came back
-    # empty, both staging trees were clean, and state\ still held
-    # attempts-quarantine_Fleet_Games-<hash>.psd1 reading `quarantine = 2` for an album
-    # that no longer existed anywhere. Three things follow from leaving it:
-    #
-    #   * state\ grows one file per condemned album, for ever -- the same unbounded
-    #     growth this sweep exists to stop, one directory over.
-    #   * A LATER DOWNLOAD OF THE SAME ALBUM IS CONDEMNED ON SIGHT. Same tracks and bytes
-    #     means the same release key, so Get-PnQuarantineAttempt reads the dead album's 2
-    #     and the fresh copy is deleted at its FIRST quarantine with no retry at all.
-    #   * Test-PnAnyAttemptRecorded stays true for ever, so Assemble runs its per-album
-    #     pull filter across the whole source on every poll -- a cost that was only ever
-    #     acceptable because it was supposed to be temporary.
-    #
-    # NOT CLEARED WHEN ANOTHER ENTRY STILL SHARES THE PATH. Two origins' copies of one
-    # Artist\Album share a counter (see Get-PnQuarantineAttemptKey), so clearing it while
-    # the second is still waiting would hand that one a budget it has already spent.
-    if ($condemned.Count -gt 0) {
-        $survivors = @{}
-        foreach ($s in @(Get-PnQuarantineEntry -Config $Config)) {
-            $survivors[([string]$s.RelPath).ToLowerInvariant()] = $true
-        }
-        foreach ($rel in @($condemned | Sort-Object -Unique)) {
-            if ($survivors.ContainsKey($rel.ToLowerInvariant())) { continue }
-            try { Clear-PnAttempt -Config $Config -Key (Get-PnQuarantineAttemptKey -RelPath $rel) }
-            catch {
+        # THE COUNTER GOES WITH THE ALBUM IT COUNTED -- cleared here, per entry, and not in
+        # a block after the loop that any throw above could skip. MEASURED on the
+        # 2026-09-28 live drive: a throw mid-loop skipped that block and stranded
+        # attempts-quarantine_Sergi Boal_Nylon & Turtle-*.psd1 in state\.
+        #
+        # Found by driving this against real Platinum Notes on 2026-09-12: failed\ came back
+        # empty, both staging trees were clean, and state\ still held
+        # attempts-quarantine_Fleet_Games-<hash>.psd1 reading `quarantine = 2` for an album
+        # that no longer existed anywhere. Three things follow from leaving it:
+        #
+        #   * state\ grows one file per condemned album, for ever -- the same unbounded
+        #     growth this sweep exists to stop, one directory over.
+        #   * A LATER DOWNLOAD OF THE SAME ALBUM IS CONDEMNED ON SIGHT. Same tracks and bytes
+        #     means the same release key, so Get-PnQuarantineAttempt reads the dead album's 2
+        #     and the fresh copy is deleted at its FIRST quarantine with no retry at all.
+        #   * Test-PnAnyAttemptRecorded stays true for ever, so Assemble runs its per-album
+        #     pull filter across the whole source on every poll -- a cost that was only ever
+        #     acceptable because it was supposed to be temporary.
+        #
+        # NOT CLEARED WHEN ANOTHER ENTRY STILL SHARES THE PATH. Two origins' copies of one
+        # Artist\Album share a counter (see Get-PnQuarantineAttemptKey), so clearing it while
+        # the second is still waiting would hand that one a budget it has already spent.
+        $k = ([string]$e.RelPath).ToLowerInvariant()
+        $remaining[$k]--
+        if ($remaining[$k] -gt 0) { continue }
+        try { Clear-PnAttempt -Config $Config -Key (Get-PnQuarantineAttemptKey -RelPath $e.RelPath) }
+        catch {
+            $msg = $_.Exception.Message
+            try {
                 Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $batchId `
-                    -Album $rel -Message ("deleted the entry but could not clear its " +
-                        "quarantine counter: $($_.Exception.Message)")
+                    -Album $e.RelPath -Message ("deleted the entry but could not clear its " +
+                        "quarantine counter: $msg")
             }
+            catch { }
         }
     }
 

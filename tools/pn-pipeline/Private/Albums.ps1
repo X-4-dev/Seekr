@@ -56,6 +56,59 @@ function Get-PnOverlongTrack {
     return @($out)
 }
 
+function Get-PnShortAlbumReason {
+    <#
+        "expected N output(s), found M", plus the input tracks that produced no output.
+
+        The count alone never said WHICH file was at fault. MEASURED on the 2026-09-28
+        live drive: three albums were condemned over one bad track each, and the reason
+        that survived them named none of the three. Pairing is by name: Platinum Notes
+        writes `<base>_pn.<ext>` for the input `<base>.<ext>`. The extension is ignored,
+        so a format change on the way through still pairs.
+
+        DETERMINISTIC ON PURPOSE. Test-PnAttemptReasonRepeated compares reasons byte for
+        byte, so the names are sorted ordinally and capped at a fixed count. Naming them
+        makes that check sharper, not looser: the same track failing twice still reads
+        identically, while a different track failing now reads differently.
+
+        When the input half is gone or every track pairs, the count stands alone.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][int]$Expected,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Outputs,
+        [Parameter(Mandatory)][string]$InputDir,
+        [int]$MaxNames = 5
+    )
+    $why = "expected $Expected output(s), found $(@($Outputs).Count)"
+    if (-not (Test-Path -LiteralPath $InputDir)) { return $why }
+
+    $made = @{}
+    foreach ($o in @($Outputs)) {
+        $name = [string]$o.Name
+        $ext  = Get-PnNameExtension -Name $name
+        $base = if ($ext) { $name.Substring(0, $name.Length - $ext.Length) } else { $name }
+        if ($base.EndsWith('_pn', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $made[$base.Substring(0, $base.Length - 3).ToLowerInvariant()] = $true
+        }
+    }
+
+    $missing = New-Object System.Collections.Generic.List[string]
+    foreach ($f in @((Get-PnAlbumContent -Path $InputDir).AudioFiles)) {
+        $name = [string]$f.Name
+        $ext  = Get-PnNameExtension -Name $name
+        $base = if ($ext) { $name.Substring(0, $name.Length - $ext.Length) } else { $name }
+        if (-not $made.ContainsKey($base.ToLowerInvariant())) { $missing.Add($name) }
+    }
+    if ($missing.Count -eq 0) { return $why }
+
+    $sorted = $missing.ToArray()
+    [Array]::Sort($sorted, [System.StringComparer]::Ordinal)
+    $shown = @($sorted | Select-Object -First $MaxNames | ForEach-Object { "'$_'" })
+    $more  = if ($sorted.Count -gt $MaxNames) { " and $($sorted.Count - $MaxNames) more" } else { '' }
+    return "$why; no output for $($shown -join ', ')$more"
+}
+
 function Get-PnAlbumRelease {
     <#
         Which RELEASE is sitting at an `Artist\Album` path right now.

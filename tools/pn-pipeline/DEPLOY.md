@@ -923,7 +923,7 @@ Get-Content "$root\logs\pipeline-$(Get-Date -f yyyy-MM-dd).log" -Tail 60
 | The log | `assemble` → `pull` → `process` → `collect` → `ship` → `housekeep: batch retired`, and **no** `no foreground window at all` |
 | The `assemble` line | `read the source in one command (find)`. The alternative, `walked the source directory by directory`, is correct but slow; see Troubleshooting |
 | Source, `CompletedPath` | The artist's folder is **gone** |
-| Destination, `MusicDownloadPath` | `Artist\Album\*_pn.*` with the structure intact, plus artwork and sidecars |
+| Destination, `MusicDownloadPath` | `Artist\Album\*_pn.*` with the structure intact, and nothing else: artwork and sidecars are not shipped |
 | Track counts | Outputs match inputs, album for album |
 | `PnInputDir`, `PnOutputDir` | Empty |
 | `Root\failed` | Empty |
@@ -1075,7 +1075,7 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
-**Upgrading to 2.49.0.** Nothing to do. One optional key, `MaxHandoverLadders` (default 3),
+**Upgrading to 2.50.0.** Nothing to do. One optional key, `MaxHandoverLadders` (default 3),
 which reloads live. One fix:
 
 - **A batch Platinum Notes never starts on is no longer re-driven for ever.** On 2026-09-29 a
@@ -1090,6 +1090,27 @@ which reloads live. One fix:
   limit, ran PN once and stopped again on every watchdog restart, for ever. Each such stop now
   counts as one ladder against `MaxHandoverLadders`, and a retry-only batch is judged at the
   first.
+
+**Upgrading to 2.49.1.** Nothing to do, and no new config keys. `failed\orphaned-output-*`
+follows the same rule as condemned albums: the "deleted" line is written before the delete,
+and a directory whose line cannot be written waits for the next sweep. Both the Stage line
+("orphaned output moved to ...") and the "deleted" line now name the album directories it
+held, so a deleted orphan stays traceable.
+
+**Upgrading to 2.49.0.** Nothing to do, and no new config keys. Three behaviour changes:
+
+- **Only audio ships.** Top-level artwork, cue sheets and other non-audio files no longer
+  ride along to `MusicDownloadPath`. Subfolder files never did. Both are dropped with the
+  staging tree.
+- **A condemned album is recorded before it is deleted.** If the log cannot be written,
+  the album waits for the next sweep instead of being deleted with no record. Each
+  album's quarantine counter is cleared as it goes, not in a block a throw could skip.
+- **A locked log no longer loses lines or stops the watcher.** `Write-PnLog` retries for
+  about 1.5 s, then writes to `pipeline-<date>.fallback.log`. Check for that file when
+  reading a day's log.
+
+A short album's reason now names the tracks with no output:
+`expected 3 output(s), found 2; no output for 'xedh 03.mp3'`.
 
 **Upgrading to 2.48.0.** Nothing to do, and no new required keys. One addition:
 

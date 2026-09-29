@@ -39,7 +39,7 @@ Describe 'Pipeline phases' {
         }
         New-Item -ItemType Directory -Path $script:musicDl -Force | Out-Null
 
-        # Two albums by one artist, plus artwork that must ride along.
+        # Two albums by one artist, plus artwork that must NOT ride along.
         foreach ($name in @('One', 'Two')) {
             $dir = Join-Path $script:completed "Artist\$name"
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -160,7 +160,26 @@ Describe 'Pipeline phases' {
         (Get-ChildItem $script:cfg.FailedDir -Recurse -Filter 'stray_pn.mp3').Count | Should -Be 1
     }
 
-    It 'collects complete albums and carries their artwork across' {
+    It 'names the album directories an orphan holds, since nothing else ever will' {
+        # orphaned-output-* has no album identity and the next sweep deletes it. Before
+        # 2.49.1 neither log line said what was inside, so nothing did once it was gone.
+        $d = Join-Path $script:cfg.PnOutputDir 'Old Artist\Old Album'
+        New-Item -ItemType Directory -Path $d -Force | Out-Null
+        'junk' | Set-Content (Join-Path $d '01_pn.mp3')
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnStagePhase -Config $c -Manifest $a.Manifest | Out-Null
+        }
+        $lines = @(Get-ChildItem $script:cfg.LogDir -Filter 'pipeline-*.log' |
+                   ForEach-Object { Get-Content -LiteralPath $_.FullName } |
+                   Where-Object { $_ -match 'orphaned output moved to' })
+        $lines[-1] | Should -Match ([regex]::Escape("it holds 'Old Artist\Old Album'"))
+    }
+
+    It 'collects complete albums and leaves their artwork behind' {
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)
             $t = New-PnTransfer -Config $c -Kind 'Local'
@@ -173,7 +192,8 @@ Describe 'Pipeline phases' {
         }
         $r.Success | Should -BeTrue
         Test-Path (Join-Path $script:cfg.PnOutputDir 'Artist\One\01_pn.mp3') | Should -BeTrue
-        Test-Path (Join-Path $script:cfg.PnOutputDir 'Artist\One\cover.jpg') | Should -BeTrue
+        # An audio pipeline: only mastered tracks ship. Nothing non-audio rides along.
+        Test-Path (Join-Path $script:cfg.PnOutputDir 'Artist\One\cover.jpg') | Should -BeFalse
     }
 
     It 'quarantines only the short album and keeps both of its halves' {
@@ -191,6 +211,10 @@ Describe 'Pipeline phases' {
         }
         # The input survives in quarantine: /completed no longer has it.
         (Get-ChildItem $script:cfg.FailedDir -Recurse -Filter '01.flac').Count | Should -BeGreaterThan 0
+        # And the reason names the tracks that produced nothing, not just the count.
+        $v = Get-ChildItem $script:cfg.FailedDir -Recurse -Filter 'verdict.json' | Select-Object -First 1
+        (Get-Content -LiteralPath $v.FullName -Raw | ConvertFrom-Json).Reason |
+            Should -Be "expected 2 output(s), found 0; no output for '01.flac', '02.flac'"
     }
 
     It 'ships only the pending albums and marks them shipped' {

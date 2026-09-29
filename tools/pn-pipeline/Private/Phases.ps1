@@ -830,9 +830,14 @@ function Invoke-PnStagePhase {
             Write-PnHeartbeat -Config $Config -Activity 'stage'
             Move-Item -LiteralPath $item.FullName -Destination ([System.IO.Path]::Combine($dest, $item.Name)) -Force
         }
-        Add-PnPendingAlert -Config $Config -Message "Orphaned output quarantined to $dest"
+        # Naming what it held matters because the directory has no album identity and the
+        # next condemned sweep deletes it; after that, this line is all that says what was
+        # in it.
+        $held = Get-PnOrphanedAlbumList -Path $dest
+        $what = if ($held) { "; it holds $held" } else { '' }
+        Add-PnPendingAlert -Config $Config -Message "Orphaned output quarantined to $dest$what"
         Write-PnLog -Config $Config -Level 'WARN' -Event 'stage' -Batch $Manifest.BatchId `
-            -Message "orphaned output moved to $dest"
+            -Message "orphaned output moved to $dest$what"
     }
 
     # SAY IT NOW, not after an hour of Platinum Notes on an album that cannot finish.
@@ -1351,7 +1356,8 @@ function Invoke-PnCollectPhase {
             # ASK PN WHY BEFORE GUESSING. "expected 12, found 11" is the same sentence for a
             # transient crash and for a track that can never be decoded, and the difference
             # is one wasted mastering pass plus, at the end of it, a deleted album.
-            $why  = "expected $($a.TrackCount) output(s), found $($found.Count)"
+            $why  = Get-PnShortAlbumReason -Expected ([int]$a.TrackCount) -Outputs $found `
+                        -InputDir ([System.IO.Path]::Combine($Config.PnInputDir, $stageRel))
             $perm = $false
             if ($null -ne $pnFailures) {
                 $inDir = @(Get-PnAppAlbumFailure -Index $pnFailures `
@@ -1382,17 +1388,11 @@ function Invoke-PnCollectPhase {
             continue
         }
 
-        # Artwork and sidecars ride along beside the mastered tracks.
-        $inDir = [System.IO.Path]::Combine($Config.PnInputDir, $stageRel)
-        if (Test-Path -LiteralPath $inDir) {
-            $exts = Get-PnAudioExtension
-            foreach ($f in (Get-ChildItem -LiteralPath $inDir -File)) {
-                if ($exts -notcontains $f.Extension.ToLower()) {
-                    Copy-Item -LiteralPath $f.FullName `
-                        -Destination ([System.IO.Path]::Combine($outDir, $f.Name)) -Force
-                }
-            }
-        }
+        # NOTHING RIDES ALONG. This is an audio pipeline: only the mastered tracks ship, and
+        # artwork, cue sheets, NFOs and every other non-audio file are dropped with the
+        # staging tree. (Until 2026-09-29 top-level non-audio files were copied across,
+        # while the same file one directory down was dropped -- an inconsistency the
+        # 2026-09-28 live drive surfaced, settled in favour of audio only.)
 
         Write-PnLog -Config $Config -Level 'INFO' -Event 'collect' -Batch $Manifest.BatchId `
             -Album $a.RelPath -Message "$($found.Count) output(s) verified"
@@ -1531,7 +1531,9 @@ function Invoke-PnShipPhase {
         if ($outputs.Count -lt [int]$a.TrackCount) {
             Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
                 -Source $albSource `
-                -Reason "expected $([int]$a.TrackCount) output(s), found $($outputs.Count)"
+                -Reason (Get-PnShortAlbumReason -Expected ([int]$a.TrackCount) -Outputs $outputs `
+                    -InputDir (Get-PnSourceStagePath -InputDir $Config.PnInputDir `
+                                   -Source $albSource -RelPath $a.RelPath))
             continue
         }
 

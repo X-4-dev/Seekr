@@ -217,6 +217,57 @@ Describe 'Invoke-PnCondemnedSweep' {
         $r.Left    | Should -Be 0
     }
 
+    <#
+        The same order as the condemned entries (F1 of the 2026-09-28 drive): the record
+        first, then the delete. Before 2.49.1 a log write that threw after Remove-Item
+        left no line, and the throw escaped the sweep with its summary and alert.
+    #>
+    It 'records an orphan, naming what it held, before deleting it' {
+        $d = Join-Path $script:cfg.FailedDir 'orphaned-output-20260101-010101'
+        New-Item -ItemType Directory -Path (Join-Path $d 'Artist\Album') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $d 'Artist\Album\01_pn.mp3') -Value 'x' -NoNewline
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; d = $d } {
+            param($c, $d)
+            Mock Invoke-RestMethod { }
+            $script:orphan = $d
+            $script:seen = New-Object System.Collections.ArrayList
+            Mock Write-PnLog {
+                if ($Message -match '^deleted orphaned-output-') {
+                    [void]$script:seen.Add([PSCustomObject]@{
+                        Message = $Message; Existed = (Test-Path -LiteralPath $script:orphan) })
+                }
+            }
+            $s = Invoke-PnCondemnedSweep -Config $c
+            [PSCustomObject]@{ Removed = $s.Removed; Seen = @($script:seen) }
+        }
+        $r.Removed         | Should -Be 1
+        @($r.Seen).Count   | Should -Be 1
+        $r.Seen[0].Existed | Should -BeTrue
+        $r.Seen[0].Message | Should -Match ([regex]::Escape("it held 'Artist\Album'"))
+    }
+
+    It 'leaves an orphan in place, and still finishes the sweep, when its record cannot be written' {
+        New-SweepEntry -Config $script:cfg -Attempts 2 | Out-Null
+        $d = Join-Path $script:cfg.FailedDir 'orphaned-output-20260101-010101'
+        New-Item -ItemType Directory -Path $d -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $d 'x_pn.mp3') -Value 'x' -NoNewline
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            $script:summary = $false
+            Mock Write-PnLog {
+                if ($Message -match '^deleted orphaned-output-') { throw 'being used by another process' }
+                if ($Message -match '^condemned sweep: removed') { $script:summary = $true }
+            }
+            $s = Invoke-PnCondemnedSweep -Config $c
+            [PSCustomObject]@{ Removed = $s.Removed; Failed = $s.Failed; Summary = $script:summary }
+        }
+        Test-Path -LiteralPath $d | Should -BeTrue   # no record, no delete
+        $r.Removed | Should -Be 1                    # the condemned entry still went
+        $r.Failed  | Should -Be 1
+        $r.Summary | Should -BeTrue                  # and the sweep reached its summary
+    }
+
     It 'deletes an entry with no audio at once, because no retry can ever reach it' {
         # It can NEVER be offered -- the retry source needs audio in input/ -- so no
         # counter will ever reach the budget. An age window would be the only thing
@@ -266,6 +317,82 @@ Describe 'Invoke-PnCondemnedSweep' {
         $r.Removed | Should -Be 0
         $r.Failed  | Should -Be 1
         $r.Still   | Should -Be 1     # left alone, to be retried on the next Housekeep
+    }
+
+    <#
+        SILENT LOSS, MEASURED on the 2026-09-28 live drive: `Sergi Boal\Nylon & Turtle`
+        was deleted from failed\ with no "condemned and DELETED" line, and its counter was
+        left stranded in state\. The delete ran first; the log write after it threw
+        (another process held the log); and that throw also skipped the counter-clearing
+        block after the loop. The record now comes first, and counters go per entry.
+    #>
+    It 'writes the record while the album still exists, before deleting it' {
+        New-SweepEntry -Config $script:cfg -Attempts 2 | Out-Null
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            $script:existedAtRecord = $null
+            $script:entry = [IO.Path]::Combine($c.FailedDir, 'B1\Artist\Album')
+            Mock Write-PnLog {
+                if ($Message -match 'condemned and DELETED') {
+                    $script:existedAtRecord = Test-Path -LiteralPath $script:entry
+                }
+            }
+            $s = Invoke-PnCondemnedSweep -Config $c
+            [PSCustomObject]@{ Removed = $s.Removed; Existed = $script:existedAtRecord }
+        }
+        $r.Existed | Should -BeTrue
+        $r.Removed | Should -Be 1
+    }
+
+    It 'deletes nothing, and keeps the counter, when the record cannot be written' {
+        New-SweepEntry -Config $script:cfg -Attempts 2 | Out-Null
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            Mock Write-PnLog { throw 'The process cannot access the file because it is being used by another process.' }
+            $s = Invoke-PnCondemnedSweep -Config $c
+            [PSCustomObject]@{
+                Removed = $s.Removed; Failed = $s.Failed
+                Still   = @(Get-PnQuarantineEntry -Config $c).Count
+                Counter = (Get-PnAttempt -Config $c -Key (Get-PnQuarantineAttemptKey -RelPath 'Artist\Album') `
+                              -Phase 'quarantine' -Release (Get-PnAlbumRelease -TrackCount 1 -Bytes 10))
+            }
+        }
+        $r.Removed | Should -Be 0
+        $r.Failed  | Should -Be 1
+        $r.Still   | Should -Be 1   # the next sweep tries again, with a record this time
+        $r.Counter | Should -Be 2
+    }
+
+    It 'clears each condemned album''s counter even when a later entry fails' {
+        New-SweepEntry -Config $script:cfg -BatchId 'B1' -StageRel 'A\First'  -RelPath 'A\First'  -Attempts 2 | Out-Null
+        New-SweepEntry -Config $script:cfg -BatchId 'B1' -StageRel 'A\Second' -RelPath 'A\Second' -Attempts 2 | Out-Null
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            # Whichever entry the sweep reaches second finds the log locked.
+            $script:records = 0
+            Mock Write-PnLog {
+                if ($Message -match 'condemned and DELETED') {
+                    $script:records++
+                    if ($script:records -gt 1) { throw 'being used by another process' }
+                }
+            }
+            Invoke-PnCondemnedSweep -Config $c | Out-Null
+            $rel = Get-PnAlbumRelease -TrackCount 1 -Bytes 10
+            $left = @(@(Get-PnQuarantineEntry -Config $c) | ForEach-Object { $_.RelPath })
+            [PSCustomObject]@{
+                Left     = $left
+                GoneCtr  = @('A\First', 'A\Second' | Where-Object { $left -notcontains $_ } | ForEach-Object {
+                               Get-PnAttempt -Config $c -Key (Get-PnQuarantineAttemptKey -RelPath $_) -Phase 'quarantine' -Release $rel })
+                LeftCtr  = @($left | ForEach-Object {
+                               Get-PnAttempt -Config $c -Key (Get-PnQuarantineAttemptKey -RelPath $_) -Phase 'quarantine' -Release $rel })
+            }
+        }
+        @($r.Left).Count | Should -Be 1
+        @($r.GoneCtr)    | Should -Be @(0)   # the deleted one's counter went with it
+        @($r.LeftCtr)    | Should -Be @(2)   # the unrecorded one kept everything
     }
 }
 
