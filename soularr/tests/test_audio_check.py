@@ -77,6 +77,33 @@ class TestParseMp3val:
         assert verdict == "corrupt"
         assert "Wrong number of MPEG frames" in detail or "stream error" in detail
 
+    @staticmethod
+    def _xing_only(declared, found):
+        return ('Analyzing file "a.mp3"...\n'
+                f'WARNING: "/tmp/a.mp3": Wrong number of MPEG frames specified in '
+                f'Xing header ({declared} instead of {found})\n'
+                f'INFO: "/tmp/a.mp3": {found} MPEG frames (MPEG 1 Layer III), CBR\n'
+                "Done!\n")
+
+    def test_a_few_frames_short_is_a_warning(self):
+        # Relay 2026-09-29: whole albums, every track 3-9 frames short.
+        for short in (1, 9, audio_check.XING_SHORTFALL_TOLERANCE):
+            assert audio_check.parse_mp3val(
+                self._xing_only(9000, 9000 - short), 0)[0] == "warning", short
+
+    def test_more_than_the_tolerance_short_is_corrupt(self):
+        # Marc Benno: ~500 frames (13 s) short on every track.
+        short = audio_check.XING_SHORTFALL_TOLERANCE + 1
+        assert audio_check.parse_mp3val(self._xing_only(9000, 9000 - short), 0)[0] == "corrupt"
+        assert audio_check.parse_mp3val(self._xing_only(9000, 8500), 0)[0] == "corrupt"
+
+    def test_extra_frames_are_a_warning(self):
+        assert audio_check.parse_mp3val(self._xing_only(384, 395), 0)[0] == "warning"
+
+    def test_unparseable_counts_stay_corrupt(self):
+        out = self._xing_only(1, 1).replace("(1 instead of 1)", "(?)")
+        assert audio_check.parse_mp3val(out, 0)[0] == "corrupt"
+
     def test_leading_junk_is_not_corrupt(self):
         verdict, _ = audio_check.parse_mp3val(LEADING_JUNK, 45)
         assert verdict == "warning"
@@ -487,6 +514,46 @@ class TestRunAndConcurrency:
         assert audio_check.preflight() == {"flac": True, "mp3val": False}
 
 
+_TAIL_LOST_SYNC = (
+    "a.flac: *** Got error code 0:FLAC__STREAM_DECODER_ERROR_STATUS_LOST_SYNC "
+    "after processing {n} samples\n\na.flac: ERROR during decoding\n"
+    "            state = FLAC__STREAM_DECODER_END_OF_STREAM\n")
+
+
+class TestFlacTrailingDataOnly:
+    """flac -t stderr as the image's flac printed it (probe, 2026-09-29)."""
+
+    def test_lost_sync_after_every_sample(self):
+        assert audio_check.flac_trailing_data_only(_TAIL_LOST_SYNC.format(n=882000), 882000)
+
+    def test_id3v1_note_does_not_count_as_an_error(self):
+        err = ("a.flac: NOTE, found something that looks like an ID3v1 tag. If decoding "
+               "returns an error, this ID3v1 tag is probably the cause.\n"
+               + _TAIL_LOST_SYNC.format(n=882000))
+        assert audio_check.flac_trailing_data_only(err, 882000)
+
+    def test_lost_sync_before_the_last_sample(self):
+        assert not audio_check.flac_trailing_data_only(
+            _TAIL_LOST_SYNC.format(n=659456), 882000)
+
+    def test_unknown_or_zero_total_proves_nothing(self):
+        for total in (None, 0):
+            assert not audio_check.flac_trailing_data_only(
+                _TAIL_LOST_SYNC.format(n=0), total)
+
+    def test_any_other_error_kind(self):
+        err = _TAIL_LOST_SYNC.format(n=882000).replace("LOST_SYNC", "FRAME_CRC_MISMATCH")
+        assert not audio_check.flac_trailing_data_only(err, 882000)
+
+    def test_an_md5_mismatch_alongside(self):
+        err = _TAIL_LOST_SYNC.format(n=882000) + "a.flac: ERROR, MD5 signature mismatch\n"
+        assert not audio_check.flac_trailing_data_only(err, 882000)
+
+    def test_no_error_line_at_all(self):
+        assert not audio_check.flac_trailing_data_only(
+            "a.flac: ERROR, MD5 signature mismatch\n", 882000)
+
+
 needs_flac = pytest.mark.skipif(shutil.which("flac") is None, reason="flac not installed")
 needs_mp3val = pytest.mark.skipif(shutil.which("mp3val") is None, reason="mp3val not installed")
 
@@ -500,6 +567,33 @@ class TestRealFlac:
     def test_zeroed_block_is_corrupt(self, tmp_path):
         path = _flac_file(tmp_path)
         _zero_middle(path)
+        result = audio_check.check_file(str(path), 60)
+        assert (result.verdict, result.stage) == ("corrupt", "flac")
+
+    def test_trailing_tag_is_a_warning_not_corrupt(self, tmp_path):
+        # 329 of 688 corrupt files on relay (2026-09-29) were this shape.
+        path = _flac_file(tmp_path)
+        for suffix in (b"TAG" + b" " * 125, b"APETAGEX" + b"a" * 200, b"\x00" * 4096):
+            tagged = tmp_path / "tagged.flac"
+            tagged.write_bytes(path.read_bytes() + suffix)
+            result = audio_check.check_file(str(tagged), 60)
+            assert (result.verdict, result.stage) == ("warning", "flac"), suffix[:8]
+
+    def test_zeroed_tail_is_corrupt(self, tmp_path):
+        # A preallocated file whose download stopped: same flac -t text as a
+        # trailing tag, but fewer samples than STREAMINFO declares.
+        path = _flac_file(tmp_path)
+        data = bytearray(path.read_bytes())
+        cut = len(data) * 3 // 4
+        data[cut:] = b"\x00" * (len(data) - cut)
+        path.write_bytes(bytes(data))
+        result = audio_check.check_file(str(path), 60)
+        assert (result.verdict, result.stage) == ("corrupt", "flac")
+
+    def test_truncated_is_corrupt(self, tmp_path):
+        path = _flac_file(tmp_path)
+        data = path.read_bytes()
+        path.write_bytes(data[:len(data) * 3 // 4])
         result = audio_check.check_file(str(path), 60)
         assert (result.verdict, result.stage) == ("corrupt", "flac")
 
@@ -531,6 +625,21 @@ class TestRealMp3val:
         _zero_middle(path)
         result = audio_check.check_file(str(path), 60)
         assert (result.verdict, result.stage) == ("corrupt", "mp3val")
+
+    def test_truncated_by_a_quarter_is_corrupt(self, tmp_path):
+        # Also pins "(declared instead of found)" against the installed binary:
+        # read the other way round this would be 96 frames EXTRA, a warning.
+        data = open(FIXTURE_MP3, "rb").read()
+        path = tmp_path / "t.mp3"
+        path.write_bytes(data[:len(data) * 3 // 4])
+        result = audio_check.check_file(str(path), 60)
+        assert (result.verdict, result.stage) == ("corrupt", "mp3val")
+
+    def test_last_few_frames_missing_is_not_corrupt(self, tmp_path):
+        data = open(FIXTURE_MP3, "rb").read()
+        path = tmp_path / "t.mp3"
+        path.write_bytes(data[:-1300])  # ~3 frames at 128k
+        assert audio_check.check_file(str(path), 60).verdict == "warning"
 
     def test_junk_before_first_frame_is_not_corrupt(self, tmp_path):
         data = open(FIXTURE_MP3, "rb").read()

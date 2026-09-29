@@ -60,12 +60,35 @@ def id3v2_end(header):
     return 10 + size + footer
 
 
+# mp3val prints "(<declared> instead of <found>)". Found BELOW declared is audio
+# missing from the end; found above it is extra frames under a stale header,
+# with nothing missing. Measured on relay 2026-09-29: 64 of 71 Xing hits were
+# whole albums, every track short by the SAME 3-9 frames (0.1-0.2 s) from one
+# uploader -- a tool's accounting, not damage (Soularr's byte-size check rules
+# out a short transfer, so the shortfall was in the peer's file already). The
+# real truncations were 479+ frames. 16 frames is ~0.4 s, inaudible at the
+# end of a track, and sits well clear of both.
+XING_SHORTFALL_TOLERANCE = 16
+_XING_COUNTS = re.compile(r"\((\d+) instead of (\d+)\)")
+
+
+def _xing_shortfall(line):
+    """Frames the file holds fewer than its Xing header declares (<= 0 when it
+    holds as many or more). An unparseable line is treated as unbounded, so it
+    stays corrupt as it was before the tolerance existed."""
+    match = _XING_COUNTS.search(line)
+    if not match:
+        return float("inf")
+    declared, found = map(int, match.groups())
+    return declared - found
+
+
 def parse_mp3val(output, leading_end):
     """(verdict, detail) from mp3val's stdout.
 
     mp3val's exit code carries nothing, so the text is the verdict. Allowlisted:
-    only two message shapes mean damage -- a Xing/Info frame count that
-    disagrees with the frames found, and a stream error past the leading
+    only two message shapes mean damage -- a Xing/Info frame count more than
+    XING_SHORTFALL_TOLERANCE above the frames found, and a stream error past the leading
     region. Any other WARNING is recorded as a warning and passes. Output with
     no INFO summary means mp3val analysed nothing: unknown.
     """
@@ -77,6 +100,8 @@ def parse_mp3val(output, leading_end):
         return "ok", ""
     for line in warnings:
         if _XING_FRAMES in line:
+            if _xing_shortfall(line) <= XING_SHORTFALL_TOLERANCE:
+                continue
             return "corrupt", line
         if _STREAM_ERROR in line:
             match = _OFFSET.search(line)
@@ -146,7 +171,8 @@ def _chained_oserror(exc):
 
 
 def _header(path, ext):
-    """(FileResult or None, first 10 bytes). None = go on to the decoder.
+    """(FileResult or None, first 10 bytes, FLAC total_samples or None).
+    None = go on to the decoder.
 
     Opens the file itself rather than handing mutagen the path: mutagen wraps a
     FileNotFoundError in MutagenError (measured, 1.48.1), which would read as
@@ -156,43 +182,46 @@ def _header(path, ext):
     try:
         fh = open(path, "rb")
     except OSError as exc:
-        return FileResult(path, "unknown", "header", f"could not open: {exc}"), b""
+        return FileResult(path, "unknown", "header", f"could not open: {exc}"), b"", None
     with fh:
         try:
             head = fh.read(10)
             fh.seek(0)
             audio = mutagen.File(fh)
         except OSError as exc:
-            return FileResult(path, "unknown", "header", f"could not read: {exc}"), b""
+            return FileResult(path, "unknown", "header", f"could not read: {exc}"), b"", None
         except mutagen.MutagenError as exc:
             inner = _chained_oserror(exc)
             if inner is not None and inner.errno is not None:
                 # A real I/O failure, wrapped: not a finding about the contents.
-                return FileResult(path, "unknown", "header", f"could not read: {exc}"), b""
+                return FileResult(path, "unknown", "header", f"could not read: {exc}"), b"", None
             if inner is not None:
                 # mutagen's read_full raises a bare IOError() -- no errno -- on a
                 # short read: a tag whose declared size runs past the end of the
                 # file. A content problem. Let the decoder judge the audio; with
                 # no decoder, the header is all the evidence there is.
                 if decodable:
-                    return None, head
+                    return None, head, None
                 return FileResult(
                     path, "corrupt", "header",
-                    "header unreadable: short read (a declared size runs past the end of the file)"), head
-            return FileResult(path, "corrupt", "header", f"header unreadable: {exc}"), head
+                    "header unreadable: short read (a declared size runs past the end of the file)"), head, None
+            return FileResult(path, "corrupt", "header", f"header unreadable: {exc}"), head, None
     if audio is None:
-        return FileResult(path, "corrupt", "header", "not a recognised audio format"), head
+        return FileResult(path, "corrupt", "header", "not a recognised audio format"), head, None
     expected = _HEADER_TYPES.get(ext)
     if expected is not None and not isinstance(audio, expected):
         return FileResult(path, "corrupt", "header",
-                          f"extension {ext}, content {type(audio).__name__}"), head
+                          f"extension {ext}, content {type(audio).__name__}"), head, None
     # Only where no decoder will look: a FLAC's STREAMINFO total_samples = 0
     # means "length unknown" (streamed/piped encodes), and those files are valid.
     if not decodable:
         length = getattr(getattr(audio, "info", None), "length", None)
         if not length or length <= 0:
-            return FileResult(path, "corrupt", "header", "zero length"), head
-    return None, head
+            return FileResult(path, "corrupt", "header", "zero length"), head, None
+    total = None
+    if isinstance(audio, mutagen.flac.FLAC):
+        total = getattr(getattr(audio, "info", None), "total_samples", None)
+    return None, head, total
 
 
 # flac -t's stderr can end with a generic "please report it at <url>" footer;
@@ -210,6 +239,37 @@ def _flac_detail(err):
     if state and state not in parts:
         parts.append(state)
     return " / ".join(parts)
+
+
+_FLAC_GOT_ERROR = re.compile(
+    r"\*\*\* Got error code \d+:(\w+) after processing (\d+) samples")
+
+
+def flac_trailing_data_only(err, total_samples):
+    """True when flac -t's only complaint is data AFTER the last audio frame.
+
+    Measured 2026-09-29 against the image's flac: an ID3v1/APEv2 tag, zeros or
+    junk appended to a clean FLAC make `flac -t` exit 1 with LOST_SYNC "after
+    processing <every sample>" and state END_OF_STREAM. A zeroed or truncated
+    TAIL prints the very same text, but after FEWER samples than STREAMINFO
+    declares. So the sample count is the whole distinction: every error must
+    be LOST_SYNC at exactly `total_samples`, and nothing else may be reported
+    (no MD5 mismatch, no short-decode line). An unknown or zero total
+    ("length unknown" encodes) can prove nothing and answers False.
+    """
+    if not isinstance(total_samples, int) or total_samples <= 0:
+        return False
+    errors = _FLAC_GOT_ERROR.findall(err)
+    if not errors:
+        return False
+    if any(kind != "FLAC__STREAM_DECODER_ERROR_STATUS_LOST_SYNC"
+           or int(done) != total_samples for kind, done in errors):
+        return False
+    for line in err.splitlines():
+        if "ERROR" in line and "*** Got error code" not in line \
+                and "ERROR during decoding" not in line:
+            return False
+    return True
 
 
 def check_file(path, timeout):
@@ -239,7 +299,7 @@ def _decoder_gave_up(path, tool, rc):
 
 def _check_file(path, timeout):
     ext = os.path.splitext(path)[1].lower()
-    failed, head = _header(path, ext)
+    failed, head, total_samples = _header(path, ext)
     if failed is not None:
         return failed
     tool = _DECODERS.get(ext)
@@ -264,6 +324,10 @@ def _check_file(path, timeout):
         gave_up = _decoder_gave_up(path, "flac", rc)
         if gave_up is not None:
             return gave_up
+        if flac_trailing_data_only(err, total_samples):
+            return FileResult(path, "warning", "flac",
+                              "data after the last audio frame (every sample decoded): "
+                              + _flac_detail(err))
         return FileResult(path, "corrupt", "flac", _flac_detail(err))
     if rc < 0:
         return FileResult(path, "unknown", "mp3val", f"mp3val killed by signal {-rc}")
