@@ -241,6 +241,8 @@ class _FakeStorage:
         self.inventory_calls = []
         self.signal_calls = []
         self.tag_calls = []
+        #: (reldir, known_signatures) per call.
+        self.known_calls = []
         #: Transient (retryable) failures to serve before answering, as a
         #: flaky tailnet or a restarting agent would.
         self.transient_list_failures = 0
@@ -261,8 +263,9 @@ class _FakeStorage:
         return sorted(self.tree)
 
     def inventory(self, artist_reldir, *, with_track_signal=True,
-                  with_track_tags=False):
+                  with_track_tags=False, known_signatures=None):
         self.inventory_calls.append(artist_reldir)
+        self.known_calls.append((artist_reldir, known_signatures))
         self.signal_calls.append((artist_reldir, with_track_signal))
         #: (reldir, with_track_tags) per call. Separate from signal_calls
         #: because the two flags gate two separate full parses of every
@@ -280,11 +283,18 @@ class _FakeStorage:
         albums = []
         for title, kwargs in self.tree.get(artist_reldir, []):
             kwargs = dict(kwargs)
+            reldir = f"{artist_reldir}/{title}"
+            signature = kwargs.pop("signature", (1, 10, 100))
+            # What the real parse does with the cache: an album still at its
+            # known signature is not tag-read.
+            if (not with_track_tags
+                    or (known_signatures or {}).get(reldir) == signature):
+                kwargs.pop("track_tags", None)
             albums.append(collectioninv.AlbumObservation(
                 title=title,
                 year=kwargs.pop("year", None),
-                reldir=f"{artist_reldir}/{title}",
-                signature=kwargs.pop("signature", (1, 10, 100)),
+                reldir=reldir,
+                signature=signature,
                 **kwargs))
         return collectioninv.ArtistInventory(
             version=collectioninv.INVENTORY_VERSION,
@@ -453,7 +463,7 @@ def _minimal_ctx(**overrides):
         db=None, storage=overrides.pop("storage_backend", None),
         sources_registry=None, lookups=None, blocks=(), xref=None,
         album_tag_resolver=None, global_lookup=lambda *a, **k: None,
-        cached={}, dry_run=False, incremental=False, index_tracks=False,
+        cached={}, cached_by_dir={}, dry_run=False, incremental=False,
         add_artists=False,
         monitor_mode="all", diagnose=False, tag_first=False, should_stop=None,
     )
@@ -1721,12 +1731,14 @@ _TAGS = [("01.flac", "Everything", "Radiohead", 1, 1, 251),
          ("02.flac", "Kid A", "Radiohead", 1, 2, 274)]
 
 
-class IndexTracksFlagTest(RunScanTest):
-    """The --index-tracks flag.
+class TrackIndexTest(RunScanTest):
+    """Every scan maintains the track index. There is no flag to forget.
 
-    Default OFF, because turning it on takes the production scan from
-    ~89min back to ~10.5h — the 87% measurement in
-    collectionscan._with_track_signal.
+    It used to be `--index-tracks`, off by default, and forgetting it on a
+    scan that imported new albums left them unindexed for good: the scan
+    cached their signatures, so the next indexing run skipped them. It is
+    affordable on every run because an incremental scan hands the agent its
+    signature cache and only CHANGED albums are tag-read.
     """
 
     def _tree(self, **extra):
@@ -1739,77 +1751,115 @@ class IndexTracksFlagTest(RunScanTest):
         aid = self._artist("Radiohead")
         return self._album(aid, "Kid A", 2000)
 
-    def test_the_flag_defaults_to_off(self):
+    def test_there_is_no_option_to_turn_it_off(self):
         import inspect
-        sig = inspect.signature(collectionscan.run_scan)
-        self.assertIs(sig.parameters["index_tracks"].default, False)
+        self.assertNotIn("index_tracks",
+                         inspect.signature(collectionscan.run_scan).parameters)
 
-    def test_off_asks_for_neither_the_signal_nor_the_tags(self):
-        # The default scan must keep its current cost profile exactly.
-        self._setup_album()
-        store = _FakeStorage(self._tree())
-        self._run(store, index_tracks=False)
-        self.assertTrue(store.signal_calls)
-        self.assertEqual({sig for _r, sig in store.signal_calls}, {False})
-        self.assertEqual({tag for _r, tag in store.tag_calls}, {False})
-
-    def test_on_asks_for_the_tags_but_still_not_the_signal(self):
+    def test_it_asks_for_the_tags_but_still_not_the_signal(self):
         """The two flags gate two SEPARATE full parses of every audio file.
 
         Asking for the signal here would be a second parse whose result
-        nothing on this pass reads — which is exactly the regression this
-        pair of assertions exists to catch. The signal's only consumer is
+        nothing on this pass reads. The signal's only consumer is
         identity-proof stage 3, reached through _with_track_signal.
         """
         self._setup_album()
         store = _FakeStorage(self._tree(track_tags=_TAGS))
-        self._run(store, index_tracks=True)
+        self._run(store)
         self.assertTrue(store.tag_calls)
         self.assertEqual({tag for _r, tag in store.tag_calls}, {True})
         self.assertEqual({sig for _r, sig in store.signal_calls}, {False})
 
-    def test_off_writes_no_index(self):
+    def test_it_writes_the_index_for_matched_albums(self):
         alb = self._setup_album()
-        self._run(_FakeStorage(self._tree()), index_tracks=False)
-        self.assertEqual(self.db.get_album_track_tags(alb), {})
-
-    def test_on_writes_the_index_for_matched_albums(self):
-        alb = self._setup_album()
-        self._run(_FakeStorage(self._tree(track_tags=_TAGS)),
-                  index_tracks=True)
+        self._run(_FakeStorage(self._tree(track_tags=_TAGS)))
         tags = self.db.get_album_track_tags(alb)
         self.assertEqual(set(tags), {"01.flac", "02.flac"})
         self.assertEqual(tags["02.flac"]["duration_s"], 274)
 
-    def test_off_leaves_an_index_a_previous_run_built(self):
-        # THE important one. A scan without the flag still rewrites the
-        # manifest through set_album_files_bulk; it must not touch the
-        # index, directly or by writing an empty tag list over it.
-        alb = self._setup_album()
-        self._run(_FakeStorage(self._tree(track_tags=_TAGS)),
-                  index_tracks=True)
-        self._run(_FakeStorage(self._tree()), index_tracks=False)
-        self.assertEqual(len(self.db.get_album_track_tags(alb)), 2)
-
-    def test_on_bumps_the_indexed_counter(self):
+    def test_it_bumps_the_indexed_counter(self):
         self._setup_album()
-        report = self._run(_FakeStorage(self._tree(track_tags=_TAGS)),
-                           index_tracks=True)
+        report = self._run(_FakeStorage(self._tree(track_tags=_TAGS)))
         self.assertEqual(report["stats"].get("tracks_indexed"), 2)
 
     def test_an_album_whose_tags_were_not_read_is_not_written_as_empty(self):
         # An empty track_tags means "not read", never "no tags".
         alb = self._setup_album()
-        self._run(_FakeStorage(self._tree(track_tags=_TAGS)),
-                  index_tracks=True)
-        self._run(_FakeStorage(self._tree(track_tags=[])), index_tracks=True)
+        self._run(_FakeStorage(self._tree(track_tags=_TAGS)))
+        self._run(_FakeStorage(self._tree(track_tags=[])))
         self.assertEqual(len(self.db.get_album_track_tags(alb)), 2)
 
     def test_a_dry_run_writes_no_index(self):
         alb = self._setup_album()
-        self._run(_FakeStorage(self._tree(track_tags=_TAGS)),
-                  index_tracks=True, dry_run=True)
+        self._run(_FakeStorage(self._tree(track_tags=_TAGS)), dry_run=True)
         self.assertEqual(self.db.get_album_track_tags(alb), {})
+
+    # --- the incremental cache reaches the parse --------------------------
+
+    def test_incremental_hands_each_folder_its_cached_signatures(self):
+        """The whole speed-up. The signature filter runs AFTER the
+        inventory read, so without this every unchanged album was tag-read
+        and the result thrown away -- an incremental indexing scan cost as
+        much as a full one."""
+        aid = self._artist("Radiohead")
+        self._album(aid, "Kid A", 2000)
+        other = self._artist("Portishead", source_id="2")
+        self._album(other, "Dummy", 1994)
+        tree = self._tree(track_tags=_TAGS)
+        tree["Portishead"] = [("Dummy", {"year": 1994,
+                                         "files": [("01.flac", 1, 1.0)]})]
+        self._run(_FakeStorage(tree))                 # fills the cache
+        store = _FakeStorage(tree)
+        self._run(store, incremental=True)
+        known = dict(store.known_calls)
+        # Each folder gets ITS albums only, not the whole collection's.
+        self.assertEqual(known["Radiohead"], {"Radiohead/Kid A": (1, 10, 100)})
+        self.assertEqual(known["Portishead"],
+                         {"Portishead/Dummy": (1, 10, 100)})
+
+    def test_a_full_scan_sends_no_cache_and_so_reindexes_everything(self):
+        # The operator's "rebuild the index" lever: omit --incremental.
+        self._setup_album()
+        self._run(_FakeStorage(self._tree(track_tags=_TAGS)))
+        store = _FakeStorage(self._tree(track_tags=_TAGS))
+        self._run(store)
+        self.assertEqual({k for _r, k in store.known_calls}, {None})
+
+    def test_incremental_reindexes_a_changed_album(self):
+        alb = self._setup_album()
+        self._run(_FakeStorage(self._tree(track_tags=_TAGS)))
+        retagged = [("01.flac", "Everything In Its Right Place", "Radiohead",
+                     1, 1, 251)]
+        self._run(_FakeStorage(self._tree(track_tags=retagged,
+                                          signature=(1, 11, 200))),
+                  incremental=True)
+        tags = self.db.get_album_track_tags(alb)
+        self.assertEqual(set(tags), {"01.flac"})
+        self.assertEqual(tags["01.flac"]["title"],
+                         "Everything In Its Right Place")
+
+    def test_incremental_keeps_an_unchanged_albums_index(self):
+        alb = self._setup_album()
+        self._run(_FakeStorage(self._tree(track_tags=_TAGS)))
+        self._run(_FakeStorage(self._tree(track_tags=_TAGS)),
+                  incremental=True)
+        self.assertEqual(len(self.db.get_album_track_tags(alb)), 2)
+
+    def test_a_new_album_is_indexed_by_an_incremental_scan(self):
+        """What the retired flag got wrong when forgotten: a scan that
+        imported an album cached it, unindexed, for good."""
+        aid = self._artist("Radiohead")
+        self._album(aid, "Kid A", 2000)
+        amnesiac = self._album(aid, "Amnesiac", 2001)
+        self._run(_FakeStorage(self._tree(track_tags=_TAGS)))
+        tree = self._tree(track_tags=_TAGS)
+        tree["Radiohead"].append(("Amnesiac", {
+            "year": 2001, "files": [("01.flac", 1, 1.0)],
+            "signature": (1, 5, 300),
+            "track_tags": [("01.flac", "Packt", "Radiohead", 1, 1, 240)]}))
+        self._run(_FakeStorage(tree), incremental=True)
+        self.assertEqual(set(self.db.get_album_track_tags(amnesiac)),
+                         {"01.flac"})
 
     # --- the artist-add re-read ------------------------------------------
     #
@@ -1818,33 +1868,11 @@ class IndexTracksFlagTest(RunScanTest):
     # resolved artist, and building all that to observe one flag would test
     # the add flow rather than the flag.
 
-    def test_the_add_reread_does_not_read_tags_when_indexing_is_off(self):
-        """_with_track_signal ALWAYS asks for the signal — stage 3 has no
-        other evidence — but it must not drag the index along for the ride.
-
-        Its docstring quotes the overhead of that re-read as "exactly one
-        lean read" (+0.215s, +14% per added folder on the production
-        collection). An uncapped tag parse of every album in the folder is
-        not that, and on an --index-tracks=off run nothing would ever read
-        the result.
-        """
-        backend = _FakeStorage(self._tree())
-        ctx = _minimal_ctx(storage_backend=backend, index_tracks=False)
-        lean = backend.inventory("Radiohead", with_track_signal=False)
-        backend.signal_calls.clear()
-        backend.tag_calls.clear()
-
-        collectionscan._with_track_signal(
-            ctx, collectionscan._ScanReport(), "Radiohead", lean)
-
-        self.assertEqual({sig for _r, sig in backend.signal_calls}, {True})
-        self.assertEqual({tag for _r, tag in backend.tag_calls}, {False})
-
-    def test_the_add_reread_carries_the_tags_on_an_indexing_run(self):
+    def test_the_add_reread_carries_the_tags(self):
         """The re-read REPLACES the main pass's inventory, so without this a
         newly-added artist's albums would be the only unindexed ones."""
         backend = _FakeStorage(self._tree(track_tags=_TAGS))
-        ctx = _minimal_ctx(storage_backend=backend, index_tracks=True)
+        ctx = _minimal_ctx(storage_backend=backend)
         lean = backend.inventory("Radiohead", with_track_signal=False)
         backend.signal_calls.clear()
         backend.tag_calls.clear()
@@ -1856,14 +1884,18 @@ class IndexTracksFlagTest(RunScanTest):
         self.assertEqual({tag for _r, tag in backend.tag_calls}, {True})
         self.assertEqual(fresh.albums[0].track_tags, _TAGS)
 
-    def test_incremental_indexes_only_changed_albums(self):
-        # The documented operator consequence: an existing collection needs
-        # one NON-incremental indexing run before the index is complete.
-        alb = self._setup_album()
-        self._run(_FakeStorage(self._tree()))          # caches the signature
-        self._run(_FakeStorage(self._tree(track_tags=_TAGS)),
-                  index_tracks=True, incremental=True)
-        self.assertEqual(self.db.get_album_track_tags(alb), {})
+    def test_the_add_reread_sends_the_folders_cached_signatures_too(self):
+        backend = _FakeStorage(self._tree(track_tags=_TAGS))
+        known = {"Radiohead/Kid A": (1, 10, 100)}
+        ctx = _minimal_ctx(storage_backend=backend, incremental=True,
+                           cached_by_dir={"Radiohead": known})
+        lean = backend.inventory("Radiohead", with_track_signal=False)
+        backend.known_calls.clear()
+
+        collectionscan._with_track_signal(
+            ctx, collectionscan._ScanReport(), "Radiohead", lean)
+
+        self.assertEqual(backend.known_calls, [("Radiohead", known)])
 
 
 class HoldAsLocalTrackIndexTest(unittest.TestCase):

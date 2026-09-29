@@ -202,16 +202,13 @@ class ScanCommandTest(unittest.TestCase):
         self.assertTrue(body["dry_run"])
         self.assertEqual(body["workers"], 4)
 
-    def test_index_tracks_is_forwarded_and_off_by_default(self):
-        """The music player's track index is filled only by a scan run with
-        this flag, and the agent shipped without it -- so the only way to
-        fill the index from the collection host was the web page."""
-        for argv, expected in ((["scan", "--no-wait"], False),
-                               (["scan", "--no-wait", "--index-tracks"], True)):
-            with self.subTest(argv=argv):
-                with _api(payloads=[{"started": True}]) as (a, api):
-                    a.main(argv)
-                self.assertIs(api.calls[0]["json"]["index_tracks"], expected)
+    def test_the_retired_index_tracks_flag_is_accepted_and_not_sent(self):
+        """Every scan indexes now, so the flag means nothing -- but the
+        music server's autotag.sh passes it, and a CLI that rejected it
+        would stop that host's scans until the script was edited too."""
+        with _api(payloads=[{"started": True}]) as (a, api):
+            a.main(["scan", "--no-wait", "--index-tracks"])
+        self.assertNotIn("index_tracks", api.calls[0]["json"])
 
     def test_it_sends_every_option_the_server_accepts(self):
         """`--index-tracks` was added to `ScanRequest` and the web form but

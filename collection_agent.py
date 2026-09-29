@@ -32,6 +32,7 @@ from typing import Iterator, Optional
 
 from fastapi import FastAPI, Header, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 
 import collectioninv
 import pathsafe
@@ -237,6 +238,35 @@ def inventory(
     Auth is checked before the path is resolved, so a wrong key cannot be used
     to probe which directories exist.
     """
+    return _inventory(path, track_signal, track_tags, None, x_api_key)
+
+
+class InventoryRequest(BaseModel):
+    """POST /inventory's body: GET's parameters plus the scan's cache."""
+
+    path: str
+    track_signal: bool = True
+    track_tags: bool = False
+    #: album reldir -> signature the server already holds tags for. Those
+    #: albums are not tag-read; see collectioninv.inventory_for_artist_dir.
+    known_signatures: dict[str, list[int]] = {}
+
+
+@app.post("/inventory")
+def inventory_post(body: InventoryRequest,
+                   x_api_key: Optional[str] = Header(default=None)):
+    """GET /inventory with the incremental scan's signature cache.
+
+    A body rather than a parameter because the map is one entry per album,
+    and a mega-folder is thousands of albums -- no URL survives that. GET
+    stays, unchanged, for a server that predates this.
+    """
+    return _inventory(body.path, body.track_signal, body.track_tags,
+                      body.known_signatures, x_api_key)
+
+
+def _inventory(path: str, track_signal: bool, track_tags: bool,
+               known_signatures: Optional[dict], x_api_key: Optional[str]):
     denied = _auth_error(x_api_key)
     if denied is not None:
         return denied
@@ -245,7 +275,7 @@ def inventory(
     return collectioninv.inventory_to_json(
         collectioninv.inventory_for_artist_dir(
             _root(), path, with_track_signal=track_signal,
-            with_track_tags=track_tags))
+            with_track_tags=track_tags, known_signatures=known_signatures))
 
 
 @app.get("/list")

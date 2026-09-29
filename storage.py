@@ -125,6 +125,16 @@ class CollectionReadTimeout(OSError):
     """
 
 
+class _AgentMethodNotAllowed(OSError):
+    """HTTP 405: the agent predates a route this server uses. The caller
+    that sent it decides whether an older route will do."""
+
+
+#: Agents already warned about lacking POST /inventory. A set add is atomic
+#: under the GIL; a duplicate line from a race is harmless.
+_warned_no_post: set = set()
+
+
 class Storage(Protocol):
     """Read access to the owned collection, backend-agnostic."""
 
@@ -171,7 +181,8 @@ class Storage(Protocol):
 
     def inventory(self, artist_reldir: str, *,
                   with_track_signal: bool = True,
-                  with_track_tags: bool = False
+                  with_track_tags: bool = False,
+                  known_signatures: Optional[dict] = None,
                   ) -> "collectioninv.ArtistInventory":
         """One artist directory as observed on disk: its album folders, their
         tags, change signatures and file manifests.
@@ -186,6 +197,10 @@ class Storage(Protocol):
         nothing will read them may pass it: they are identity-proof stage 3's
         only evidence. The scan's main pass does, and re-asks with ``True``
         for the one folder in a thousand it is about to add an artist for.
+
+        ``known_signatures`` (album reldir -> signature) is the incremental
+        scan's cache: an album still at its known signature is not tag-read.
+        See ``collectioninv.inventory_for_artist_dir``.
         """
         ...
 
@@ -264,7 +279,8 @@ class LocalStorage:
 
     def inventory(self, artist_reldir: str, *,
                   with_track_signal: bool = True,
-                  with_track_tags: bool = False
+                  with_track_tags: bool = False,
+                  known_signatures: Optional[dict] = None,
                   ) -> collectioninv.ArtistInventory:
         # Through pathsafe, not a bare join: `albums.path` gets this treatment
         # at album_dir() above, and an artist reldir arriving from a listing is
@@ -276,7 +292,8 @@ class LocalStorage:
             raise OSError(f"not an artist directory: {artist_reldir!r}")
         return collectioninv.inventory_for_artist_dir(
             self.root, artist_reldir, with_track_signal=with_track_signal,
-            with_track_tags=with_track_tags)
+            with_track_tags=with_track_tags,
+            known_signatures=known_signatures)
 
 
 def _walk(root: Path, album_dir: Path, prefix: str) -> list[Member]:
@@ -472,8 +489,10 @@ class RemoteStorage:
         return ok
 
     def _get_json(self, path: str, params: Optional[dict] = None,
-                  *, read_timeout: Optional[float] = None) -> dict:
-        """One authenticated GET to the agent, returning parsed JSON.
+                  *, read_timeout: Optional[float] = None,
+                  body: Optional[dict] = None) -> dict:
+        """One authenticated GET to the agent, returning parsed JSON. A POST
+        of `body` instead, when one is given.
 
         Every failure becomes OSError -- transport, non-200, unparseable body,
         or a version this server does not speak. Returning a default from any
@@ -494,9 +513,15 @@ class RemoteStorage:
         headers = {"X-API-Key": self._key} if self._key else {}
         read = READ_TIMEOUT_S if read_timeout is None else read_timeout
         try:
-            resp = _get_session(self._base).get(
-                f"{self._base}{path}", params=params,
-                headers=headers, timeout=(CONNECT_TIMEOUT_S, read))
+            session = _get_session(self._base)
+            if body is not None:
+                resp = session.post(
+                    f"{self._base}{path}", json=body,
+                    headers=headers, timeout=(CONNECT_TIMEOUT_S, read))
+            else:
+                resp = session.get(
+                    f"{self._base}{path}", params=params,
+                    headers=headers, timeout=(CONNECT_TIMEOUT_S, read))
         except requests.ReadTimeout as exc:
             # Connected and then ran out of patience. Not the same event as an
             # agent that is gone, and retried on the same budget it would take
@@ -512,7 +537,8 @@ class RemoteStorage:
                 # 5xx is the agent having a bad moment; 4xx is us asking for
                 # something it will refuse just as firmly next time.
                 kind = (CollectionUnavailable if resp.status_code >= 500
-                        else OSError)
+                        else _AgentMethodNotAllowed
+                        if resp.status_code == 405 else OSError)
                 raise kind(
                     f"collection agent returned HTTP {resp.status_code} "
                     f"for {path}")
@@ -538,7 +564,8 @@ class RemoteStorage:
 
     def inventory(self, artist_reldir: str, *,
                   with_track_signal: bool = True,
-                  with_track_tags: bool = False
+                  with_track_tags: bool = False,
+                  known_signatures: Optional[dict] = None,
                   ) -> collectioninv.ArtistInventory:
         # `track_signal` is sent on EVERY call, not only when suppressing it,
         # and it needs no INVENTORY_VERSION bump in either direction: an older
@@ -550,6 +577,28 @@ class RemoteStorage:
         # which is what put a production scan past the 60s default on its
         # mega-folders.
         read_timeout = INDEXING_READ_TIMEOUT_S if with_track_tags else None
+        if known_signatures:
+            # A body, because the map is one entry per album and a
+            # mega-folder is thousands of them. An agent older than the POST
+            # route 405s it; the GET below is what it understands, and is
+            # correct -- it re-reads the known albums' tags -- merely slow.
+            try:
+                return collectioninv.inventory_from_json(self._get_json(
+                    "/inventory", read_timeout=read_timeout, body={
+                        "path": artist_reldir,
+                        "track_signal": with_track_signal,
+                        "track_tags": with_track_tags,
+                        "known_signatures": {
+                            rel: list(sig)
+                            for rel, sig in known_signatures.items()},
+                    }))
+            except _AgentMethodNotAllowed:
+                # Once per agent, not once per folder: 25k identical lines.
+                if self._base not in _warned_no_post:
+                    _warned_no_post.add(self._base)
+                    log.warning("collection agent predates POST /inventory; "
+                                "upgrade it or every scan re-reads every "
+                                "album's tags")
         return collectioninv.inventory_from_json(
             self._get_json("/inventory", {
                 "path": artist_reldir,

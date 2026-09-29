@@ -91,7 +91,7 @@ class _FakeStorage:
         return sorted(self.tree)
 
     def inventory(self, artist_reldir, *, with_track_signal=True,
-                  with_track_tags=False):
+                  with_track_tags=False, known_signatures=None):
         self.signal_calls.append((artist_reldir, with_track_signal))
         self.tag_calls.append((artist_reldir, with_track_tags))
         if with_track_signal and self.raise_on_signal_reread:

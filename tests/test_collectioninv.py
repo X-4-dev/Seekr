@@ -655,6 +655,50 @@ class InventoryTrackTagsTest(_TreeTest):
         self.assertEqual(len(inv.albums[0].track_titles),
                          collectioninv.TRACK_SIGNAL_FILE_CAP)
 
+    def test_an_album_at_its_known_signature_is_not_tag_read(self):
+        """The whole cost of an incremental indexing scan. The signature
+        filter used to run AFTER this read, so every unchanged album in the
+        collection was parsed file by file and its tags thrown away."""
+        self._write("Radiohead/Kid A/01.flac")
+        self._write("Radiohead/Amnesiac/01.flac")
+        kid_a = collectioninv.album_signature(self.root / "Radiohead/Kid A")
+        with patch.object(collectioninv, "require_deps",
+                          return_value=(None, None, None, _StubMutagen())):
+            inv = collectioninv.inventory_for_artist_dir(
+                self.root, "Radiohead", with_track_signal=False,
+                with_track_tags=True,
+                known_signatures={"Radiohead/Kid A": kid_a})
+        by_title = {a.title: a for a in inv.albums}
+        self.assertEqual(by_title["Kid A"].track_tags, [])
+        self.assertEqual(len(by_title["Amnesiac"].track_tags), 1)
+        # Everything else about the known album is still observed: the
+        # signature and manifest are what the scan's own filter reads.
+        self.assertEqual(by_title["Kid A"].signature, kid_a)
+        self.assertTrue(by_title["Kid A"].files)
+
+    def test_an_album_whose_signature_moved_is_tag_read(self):
+        self._write("Radiohead/Kid A/01.flac")
+        with patch.object(collectioninv, "require_deps",
+                          return_value=(None, None, None, _StubMutagen())):
+            inv = collectioninv.inventory_for_artist_dir(
+                self.root, "Radiohead", with_track_signal=False,
+                with_track_tags=True,
+                known_signatures={"Radiohead/Kid A": (1, 999, 0)})
+        self.assertEqual(len(inv.albums[0].track_tags), 1)
+
+    def test_a_known_signature_as_a_json_list_still_matches(self):
+        """Over the agent's wire a signature is a JSON array, not a tuple.
+        A tuple-vs-list mismatch would silently re-read everything."""
+        self._write("Radiohead/Kid A/01.flac")
+        sig = collectioninv.album_signature(self.root / "Radiohead/Kid A")
+        with patch.object(collectioninv, "require_deps",
+                          return_value=(None, None, None, _StubMutagen())):
+            inv = collectioninv.inventory_for_artist_dir(
+                self.root, "Radiohead", with_track_signal=False,
+                with_track_tags=True,
+                known_signatures={"Radiohead/Kid A": list(sig)})
+        self.assertEqual(inv.albums[0].track_tags, [])
+
     def test_the_tags_survive_the_agent_json_round_trip(self):
         self._write("Radiohead/Kid A/01.flac")
         with patch.object(collectioninv, "require_deps",

@@ -295,7 +295,8 @@ class InventoryEndpointTest(CollectionAgentTest):
         """
         seen = {}
 
-        def _spy(root, path, *, with_track_signal=True, with_track_tags=False):
+        def _spy(root, path, *, with_track_signal=True, with_track_tags=False,
+                 known_signatures=None):
             seen.update(signal=with_track_signal, tags=with_track_tags)
             return collectioninv.ArtistInventory(
                 version=collectioninv.INVENTORY_VERSION,
@@ -309,6 +310,48 @@ class InventoryEndpointTest(CollectionAgentTest):
                         "track_tags": "1"},
                 headers={"X-API-Key": _KEY})
         self.assertEqual(seen, {"signal": False, "tags": True})
+
+    def _post(self, body, key=_KEY):
+        return self.client.post("/inventory", json=body,
+                                headers={"X-API-Key": key})
+
+    def test_post_carries_the_known_signatures_through(self):
+        """The incremental scan's cache has to reach the parse, and the parse
+        is HERE. A body, not a query string: a mega-folder is thousands of
+        albums, which no URL survives."""
+        seen = {}
+
+        def _spy(root, path, *, with_track_signal=True, with_track_tags=False,
+                 known_signatures=None):
+            seen.update(signal=with_track_signal, tags=with_track_tags,
+                        known=known_signatures)
+            return collectioninv.ArtistInventory(
+                version=collectioninv.INVENTORY_VERSION,
+                reldir=path, name=path, albums=[])
+
+        with patch.object(collection_agent.collectioninv,
+                          "inventory_for_artist_dir", _spy):
+            r = self._post({"path": "Portishead", "track_signal": False,
+                            "track_tags": True,
+                            "known_signatures": {
+                                "Portishead/Dummy (1994)": [1, 10, 5]}})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen, {"signal": False, "tags": True,
+                                "known": {"Portishead/Dummy (1994)":
+                                          [1, 10, 5]}})
+
+    def test_post_answers_what_get_answers(self):
+        got = self._get("Portishead").json()
+        posted = self._post({"path": "Portishead"}).json()
+        self.assertEqual(got, posted)
+
+    def test_post_is_403_with_the_wrong_key(self):
+        self.assertEqual(
+            self._post({"path": "Portishead"}, key="wrong").status_code, 403)
+
+    def test_post_is_404_for_a_missing_directory(self):
+        self.assertEqual(
+            self._post({"path": "Nobody"}).status_code, 404)
 
     def test_the_track_index_is_off_unless_asked_for(self):
         """Opposite default to track_signal, deliberately. An older SERVER

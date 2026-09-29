@@ -1055,7 +1055,7 @@ def lengths(pw) -> None:
     b = browser(pw)
     ctx, page = fresh(b)
     # Albums 2 and 3 with their indexed lengths stripped, as an album no
-    # --index-tracks scan has reached arrives -- except the last, which
+    # indexing scan has reached arrives -- except the last, which
     # carries a WRONG one: a known length is never second-guessed.
     status = page.evaluate("""async (ids) => {
       const d = {tracks: []};

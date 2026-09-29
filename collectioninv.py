@@ -798,9 +798,20 @@ def list_artist_dirs(root: Path) -> list:
 
 def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
                              with_track_signal: bool = True,
-                             with_track_tags: bool = False
+                             with_track_tags: bool = False,
+                             known_signatures: Optional[dict] = None,
                              ) -> ArtistInventory:
     """Everything on disk under one artist directory.
+
+    `known_signatures` (album reldir -> signature) names albums whose tags
+    the caller already holds at that signature: the incremental scan's
+    cache. An album still at its known signature is NOT tag-read -- its
+    `track_tags` come back empty, which callers already treat as "not
+    read", never as "no tracks". Everything else about it (signature,
+    manifest, sample tags) is observed as usual, because the scan's own
+    change filter reads those. Without this the filter ran AFTER the read,
+    and an incremental indexing scan parsed every file of every unchanged
+    album only to discard the result: the same ~10.5h as a full one.
 
     `with_track_tags` decides whether :func:`read_track_tags` runs, and it is
     deliberately a SEPARATE switch from `with_track_signal` even though both
@@ -865,12 +876,16 @@ def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
         # UNCAPPED, unlike the signal above: the cap is right for stage 3's
         # evidence sample and wrong for an index, which would silently lose
         # every track past the 24th.
+        reldir = album_dir.relative_to(root).as_posix()
+        # tuple(): over the agent's wire a known signature is a JSON array.
+        known = (known_signatures or {}).get(reldir)
+        unchanged = known is not None and tuple(known) == signature
         track_tags = (read_track_tags(album_dir, MutagenFile)
-                      if with_track_tags else [])
+                      if with_track_tags and not unchanged else [])
 
         albums.append(AlbumObservation(
             title=title, year=year,
-            reldir=album_dir.relative_to(root).as_posix(),
+            reldir=reldir,
             signature=signature,
             artist_ids=tags.artist_ids,
             mb_release_group_ids=tags.mb_release_group_ids,

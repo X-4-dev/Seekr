@@ -1726,6 +1726,21 @@ class ScanEndpointTest(unittest.TestCase):
         self.assertTrue(kwargs["diagnose"])
         self.assertTrue(kwargs["tag_first"])
 
+    def test_the_retired_index_tracks_field_is_accepted_and_ignored(self):
+        """Every scan indexes now. The collection agent's CLI deploys
+        separately and an older one still sends the field; refusing it
+        would break the agent's scan until both containers are rebuilt."""
+        with patch.object(main.collectionscan, "run_scan",
+                          return_value={"stats": {}}) as run:
+            r = self._post(incremental=True, index_tracks=True)
+        self.assertEqual(r.status_code, 202)
+        self.assertNotIn("index_tracks", run.call_args.kwargs)
+
+    def test_the_schema_no_longer_advertises_index_tracks(self):
+        model = main.app.openapi()[
+            "components"]["schemas"]["ScanRequest"]["properties"]
+        self.assertNotIn("index_tracks", model)
+
     def test_a_second_scan_is_refused_while_one_runs(self):
         """Two concurrent scans would race on the same ownership writes and
         each record signatures the other's work invalidates."""
