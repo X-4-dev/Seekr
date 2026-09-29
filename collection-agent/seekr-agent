@@ -185,7 +185,7 @@ def cmd_scan(ns):
         "dry_run": ns.dry_run, "incremental": ns.incremental,
         "add_artists": not ns.no_add_artists, "tag_first": ns.tag_first,
         "diagnose": ns.diagnose, "monitor_mode": ns.monitor_mode,
-        "album_id_tier": ns.album_id_tier,
+        "album_id_tier": ns.album_id_tier, "index_tracks": ns.index_tracks,
         "workers": ns.workers,
     })
     if status_code == 409:
@@ -358,6 +358,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "~8k-16k rate-limited calls to rescue ~16 albums "
                         "on a 70k-album collection. Read "
                         "upstream_reachable_tag_id from a scan first")
+    p.add_argument("--index-tracks", action="store_true",
+                   help="also read every file's tags into the player's track "
+                        "index. ~7x slower per folder; with --incremental "
+                        "only changed albums are indexed")
     p.add_argument("--monitor-mode", default="all", choices=_MONITOR_MODES)
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--no-wait", action="store_true",
