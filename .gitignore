@@ -44,6 +44,7 @@ Seekr.geany
 beets-diagnostics/
 import-diagnostics/
 sync-diagnostics/
+pn-diagnostics/
 # Probe response caches (regenerable; MB/Discogs API bodies)
 test-environment/e2e-harness/*.json
 
