@@ -1,0 +1,7 @@
+# /etc/cron.d/mb-search-refresh -- keep the mirror's Solr search indexes current.
+# data.metabrainz.org publishes a new backup every ~3 days (~04:10-05:30 UTC);
+# the script is a no-op until one appears, so checking twice a day is cheap.
+# Clear of replication (03:00).
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+40 7,19 * * * root /opt/mb-search-refresh/refresh-search-indexes.sh >> /var/log/mb-search-refresh.log 2>&1
