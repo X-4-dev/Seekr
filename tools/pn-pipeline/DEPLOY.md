@@ -1085,6 +1085,11 @@ which reloads live. One fix:
   on its first spent ladder, which usually condemns them, and any other batch after
   `MaxHandoverLadders` ladders. The pipeline then moves on. A batch already stuck like this at
   the upgrade is judged on its next ladder.
+- **The same holds when Platinum Notes dies on every relaunch without mastering anything.**
+  That path stopped 'systemic' after `MaxTransientAttempts` relaunches and then, past its
+  limit, ran PN once and stopped again on every watchdog restart, for ever. Each such stop now
+  counts as one ladder against `MaxHandoverLadders`, and a retry-only batch is judged at the
+  first.
 
 **Upgrading to 2.48.0.** Nothing to do, and no new required keys. One addition:
 

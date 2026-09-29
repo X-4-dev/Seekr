@@ -109,6 +109,8 @@ function Get-PnConfig {
         # many ladders (counted across watcher restarts) the batch may cost before its albums
         # are quarantined and it moves on. A batch made only of retried albums is judged on
         # its first. Below this the watcher stops 'systemic', which is the outage answer.
+        # The same count applies to a Platinum Notes that dies on every relaunch: each stop
+        # after MaxTransientAttempts relaunches counts as one ladder.
         MaxHandoverLadders   = 3
         DrainWaitMinutes     = 60
         PnBatchCeilingHours  = 12

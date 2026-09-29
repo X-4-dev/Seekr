@@ -273,7 +273,9 @@
     # (spending one of each album's MaxQuarantineAttempts) and the pipeline moves on. A batch
     # made only of albums retried from failed\ is quarantined on its first spent ladder: each
     # was already quarantined once, and Platinum Notes refusing it again is the album, not an
-    # outage (2026-09-29). Either retry setting at 0 means one attempt, no waiting.
+    # outage (2026-09-29). A Platinum Notes that dies on every relaunch without mastering
+    # anything is counted the same way: each stop after MaxTransientAttempts relaunches is one
+    # ladder. Either retry setting at 0 means one attempt, no waiting.
     # HandoverRetrySeconds = 60
     # HandoverRetryMinutes = 15
     # MaxHandoverLadders   = 3

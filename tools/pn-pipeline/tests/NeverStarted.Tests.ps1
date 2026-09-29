@@ -74,15 +74,20 @@ BeforeAll {
         })
     }
 
-    # One Process phase against a Platinum Notes that never produces anything.
+    # One Process phase against a Platinum Notes that never produces anything. -Lost makes
+    # it one that starts and then dies every time instead (AppLost), still mastering nothing.
     function Invoke-NsProcess {
-        param([hashtable]$Config, [object]$Manifest)
-        return (InModuleScope PnPipeline -Parameters @{ c = $Config; m = $Manifest } {
-            param($c, $m)
+        param([hashtable]$Config, [object]$Manifest, [switch]$Lost)
+        return (InModuleScope PnPipeline -Parameters @{ c = $Config; m = $Manifest; lost = [bool]$Lost } {
+            param($c, $m, $lost)
             Mock Invoke-RestMethod { }
-            $w = [PSCustomObject]@{}
+            $w = [PSCustomObject]@{ Lost = $lost }
             $w | Add-Member -MemberType ScriptMethod -Name ProcessBatch -Value {
                 param([string]$InputRoot, [string]$OutputRoot, [string[]]$AudioPaths)
+                if ($this.Lost) {
+                    return [PSCustomObject]@{ Success = $false; Started = $true; AppLost = $true
+                                              Reason = 'Platinum Notes was absent when the batch stalled' }
+                }
                 return [PSCustomObject]@{ Success = $false; Started = $false; Reason = 'processing never started' }
             }
             $m.Phase = 'staged'
@@ -93,6 +98,7 @@ BeforeAll {
                 Phase    = $m.Phase
                 Statuses = @(@($m.Albums) | ForEach-Object { [string]$_.Status })
                 Ladders  = (Get-PnAttempt -Config $c -Key "$($m.BatchId)|process" -Phase 'handover' -Kind 'fault')
+                Lost     = (Get-PnAttempt -Config $c -Key "$($m.BatchId)|process" -Phase 'applost' -Kind 'fault')
             }
         })
     }
@@ -225,6 +231,51 @@ Describe 'A fresh batch Platinum Notes never starts on' {
 
         $r.Outcome | Should -Be 'systemic'
         $r.Ladders | Should -Be 3
+    }
+}
+
+Describe 'A batch Platinum Notes keeps dying on, having mastered nothing' {
+    <#
+        The same loop through the AppLost door. Each tick relaunches Platinum Notes; once
+        MaxTransientAttempts relaunches are spent with nothing mastered, the phase stops
+        'systemic' and the watchdog restarts into the same batch. The applost counter is
+        already past its limit by then, so EVERY restart is one PN run and another stop, for
+        ever. A file that crashes Platinum Notes outright is the same shape of album fault as
+        one it refuses.
+
+        Bounded the same way: each such STOP counts as one ladder against
+        MaxHandoverLadders, and a retry-only batch is judged at its first.
+    #>
+
+    It 'holds a fresh batch through its relaunches and first stops, then quarantines it' {
+        $cfg = New-NsConfig
+        $cfg.MaxTransientAttempts = 2
+        $m = New-NsBatch -Config $cfg -BatchId 'A1' -Albums @(@{ RelPath = 'Artist\Album'; Source = 'stack1' })
+
+        $seen = foreach ($i in 1..4) { Invoke-NsProcess -Config $cfg -Manifest $m -Lost }
+
+        @($seen | ForEach-Object { $_.Outcome }) | Should -Be @('transient', 'systemic', 'systemic', 'ok') `
+            -Because 'relaunch, stop 1 of 3, stop 2 of 3 after the watchdog restart, then judged'
+        $seen[2].Statuses | Should -Be @('pending')
+        $seen[3].Statuses | Should -Be @('quarantined')
+        $seen[3].Phase    | Should -Be 'processed'
+        $seen[3].Lost     | Should -Be 0 -Because 'the batch left the phase, so its counters are spent'
+        Get-NsQuarantineCount -Config $cfg -RelPath 'Artist\Album' | Should -Be 1
+        Get-NsLog -Config $cfg | Should -Match 'stop 2 of 3'
+    }
+
+    It 'quarantines a retry-only batch at its first stop' {
+        $cfg = New-NsConfig
+        $cfg.MaxTransientAttempts = 2
+        $m = New-NsBatch -Config $cfg -BatchId 'A2' -Albums @(@{ RelPath = 'Johnny Dodds\Great'; Source = 'retry' })
+
+        $one = Invoke-NsProcess -Config $cfg -Manifest $m -Lost
+        $two = Invoke-NsProcess -Config $cfg -Manifest $m -Lost
+
+        $one.Outcome  | Should -Be 'transient' -Because 'a relaunch is still owed before anything is judged'
+        $two.Outcome  | Should -Be 'ok'
+        $two.Statuses | Should -Be @('quarantined')
+        Get-NsQuarantineCount -Config $cfg -RelPath 'Johnny Dodds\Great' | Should -Be 2
     }
 }
 

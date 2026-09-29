@@ -1177,22 +1177,40 @@ function Invoke-PnProcessPhase {
         #   * EVERY album already quarantined once (all from the retry source): that is
         #     evidence against the albums that a fresh batch does not have, so they are
         #     judged on the first spent ladder. The quarantine budget does the rest.
-        #   * Otherwise after MaxHandoverLadders ladders, counted across restarts. Below
+        #   * Otherwise after MaxHandoverLadders STOPS, counted across restarts. Below
         #     that it is 'systemic' and deliberately NOT 'terminal': a fresh batch Platinum
         #     Notes never starts on is far more likely an outage -- PN down, the desktop not
         #     rendering -- than a batch of bad albums, and every album quarantined here
         #     spends one of its MaxQuarantineAttempts.
+        #
+        # A STOP IS WHAT IS COUNTED, and for the two counters it is not the same number.
+        #   handover : every spent ladder stops, so the ladder count $n IS the stop count.
+        #   applost  : a stop comes after MaxTransientAttempts relaunches, and from then on
+        #              $n is past its limit, so every watchdog restart is one more PN run and
+        #              one more stop -- the same unbounded loop through the other door. A
+        #              file that crashes Platinum Notes is as much the album's fault as one
+        #              it refuses. Its stops get their own tally in the same counter file,
+        #              so Clear-PnAttempt and `retry -Batch` still sweep them.
         $pending  = @(@($Manifest.Albums) | Where-Object { $_.Status -eq 'pending' })
         $ladders  = Get-PnMaxHandoverLadders -Config $Config
         $allRetry = ($pending.Count -gt 0 -and
                      @($pending | Where-Object { (Get-PnAlbumSource -Album $_) -ne $script:PnRetrySource }).Count -eq 0)
-        # HANDOVER ONLY. An applost $n counts watcher ticks, not ladders, and a Platinum Notes
-        # that keeps dying is not a click away from being told apart from an outage.
-        if ($retry.Counter -eq 'handover' -and $pending.Count -gt 0 -and ($allRetry -or $n -ge $ladders)) {
+        if ($retry.Counter -eq 'handover') {
+            $stops    = $n
+            $stopWord = 'handover ladder'
+        }
+        else {
+            # AN IDENTIFIER, not 'applost-stops': Save-PnAttemptTable writes bare .psd1 keys,
+            # a hyphenated one does not parse back, and an unreadable counter reads as 0 --
+            # which would reopen exactly the loop this counts its way out of.
+            $stops    = Add-PnAttempt -Config $Config -Key $key -Phase "$($retry.Counter)Stops" -Kind 'fault'
+            $stopWord = 'stop'
+        }
+        if ($pending.Count -gt 0 -and ($allRetry -or $stops -ge $ladders)) {
             $why = if ($allRetry) {
                 "every album in it was already quarantined once, so they are judged now"
             } else {
-                "that is $n handover ladder(s), the MaxHandoverLadders limit"
+                "that is $stops $stopWord(s), the MaxHandoverLadders limit"
             }
             Write-PnLog -Config $Config -Level 'WARN' -Event 'process' -Batch $Manifest.BatchId `
                 -Message ("$($retry.Spent) $spentCount time(s) and nothing has ever been mastered for this " +
@@ -1200,20 +1218,24 @@ function Invoke-PnProcessPhase {
             # ONE reason for every album, and no counts in it: an album that fails this way
             # again should read as the same failure, which is what Move-PnAlbumToFailed's
             # repeated-reason rule looks for.
+            $qReason = if ($retry.Counter -eq 'handover') {
+                'Platinum Notes never produced any output for this batch'
+            } else {
+                'Platinum Notes died on every attempt at this batch and never produced any output for it'
+            }
             foreach ($a in $pending) {
                 Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
-                    -Source (Get-PnAlbumSource -Album $a) `
-                    -Reason 'Platinum Notes never produced any output for this batch'
+                    -Source (Get-PnAlbumSource -Album $a) -Reason $qReason
             }
             Clear-PnAttempt -Config $Config -Key $key -Kind 'fault'
             Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'processed'
             return (New-PnPhaseResult -Success $true -Outcome 'ok' -Manifest $Manifest `
-                -Message "handover exhausted with nothing mastered; quarantined $($pending.Count) album(s)")
+                -Message "$($retry.Counter) exhausted with nothing mastered; quarantined $($pending.Count) album(s)")
         }
 
         Write-PnLog -Config $Config -Level 'ERROR' -Event 'process' -Batch $Manifest.BatchId `
             -Message ("$($retry.Spent) $spentCount time(s) and nothing has ever been mastered for this " +
-                      "batch; stopping (ladder $n of $ladders -- at $ladders its albums are quarantined " +
+                      "batch; stopping ($stopWord $stops of $ladders -- at $ladders its albums are quarantined " +
                       "and the batch moves on). If Platinum Notes is broken, fix it; the watcher " +
                       "resumes this batch when it restarts, or revive it at once with: " +
                       "pn-pipeline.ps1 retry -Batch '$($Manifest.BatchId)'")
