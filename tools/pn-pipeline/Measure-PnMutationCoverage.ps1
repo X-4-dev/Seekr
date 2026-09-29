@@ -423,8 +423,8 @@ $mutations = @(
        From='        if ($k.StartsWith($prefix)) {'
        To  ='        if ($true) {'; Tests=$tNew }
     @{ F=$PE; N='DirectShow COMException treated as a permanent file fault'
-       From="        if (`$t -match 'CorruptFileException') {"
-       To  ="        if (`$t -match 'CorruptFileException|COMException') {"; Tests=$tNew }
+       From="        `$d = [regex]::Match(`$t, 'Unable to decode audio file:\s*([^&<\r\n]+)')"
+       To  ="        `$d = [regex]::Match(`$t, '(?:Unable to decode audio file:|COMException: cannot render)\s*([^&<\r\n]+)')"; Tests=$tNew }
 
     # The caller-side half of the same defect: Collect passing a $null window, which means
     # no window at all, so an event of any age could condemn.

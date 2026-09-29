@@ -13,7 +13,7 @@
 
         898  FileNotFoundException @ AnalysisStep.AddFilePropertiesToState   (MAX_PATH -- guarded)
         156  MixedInKeyException "Unable to decode audio file: <path>"       (permanent, WAS retried)
-         23  TagLib.CorruptFileException                                     (permanent, WAS retried)
+         23  TagLib.CorruptFileException                                     (permanent, but names no file -- not indexed)
         272  COMException in the DirectShow graph                            (transient -- NOT claimed permanent)
           3  LicensingService / CheckLicense                                 (whole-batch, see below)
 
@@ -146,8 +146,9 @@ function Get-PnAppFailureIndex {
         the batch's start time -- the same rule Invoke-PnAppTempSweep states as "no batch
         start time, so nothing is provably stale".
 
-        ONLY THE CLASSES THAT REPRODUCE. MixedInKey "unable to decode" and TagLib's corrupt
-        file are properties of the file. DirectShow COMExceptions are NOT included: graph
+        ONLY A CLASS THAT REPRODUCES AND NAMES ITS FILE: MixedInKey "unable to decode". TagLib's
+        corrupt file reproduces too, but its events carry no path (see the note in the loop),
+        so it cannot be attributed. DirectShow COMExceptions are NOT included either: graph
         construction genuinely fails transiently, and this index's output marks albums
         permanent, which deletes them.
     #>
@@ -211,25 +212,13 @@ function Get-PnAppFailureIndex {
         if ($d.Success) {
             $index.Files[$d.Groups[1].Value.Trim().ToLowerInvariant()] =
                 'Platinum Notes cannot decode this file'
-            continue
         }
-        if ($t -match 'CorruptFileException') {
-            # AN AUDIO EXTENSION, NOT "the first drive-letter path in the event". A TagLib
-            # CorruptFileException arrives with a .NET stack trace, and a trace built from a
-            # PDB carries the SOURCE file of every frame -- `c:\...\TagLib\File.cs:line 214`
-            # sorts ahead of the audio path in the XML and matched the old pattern, so the
-            # index was keyed on a path no staged album could ever prefix-match and this
-            # whole class quietly never fired. Matching the extensions the pipeline actually
-            # stages makes the key the track, and anything else is simply not indexed --
-            # which is this file's contract: it only ever ADDS a permanent verdict.
-            $c = [regex]::Match($t,
-                '([A-Za-z]:\\[^&<\r\n"]+\.(?:flac|mp3|m4a|aac|ogg|opus|wma|wav|aif|aiff|alac|ape))(?![A-Za-z0-9])',
-                'IgnoreCase')
-            if ($c.Success) {
-                $index.Files[$c.Groups[1].Value.Trim().ToLowerInvariant()] =
-                    'its tags are unreadable (corrupt file)'
-            }
-        }
+        # NO TagLib CorruptFileException BRANCH, and not by oversight. There was one, keyed on
+        # an audio path in the event -- and MEASURED 2026-09-29 over the production log (4,321
+        # events, 2026-03-24 to 2026-09-28) not one of its 28 CorruptFileException events names
+        # a file: the event is PN's stack trace and nothing else. The same holds for every
+        # DirectShow COMException (0 of 630). Only an event that names the file can be joined
+        # to an album, so those classes cannot mark one permanent however they are parsed.
     }
     return $index
 }

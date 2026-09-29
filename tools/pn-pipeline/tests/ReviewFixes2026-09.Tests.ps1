@@ -613,10 +613,10 @@ Describe "A5: Platinum Notes' own error log names the file and the reason" {
             -Body 'Platinum_Notes.Audio.MixedInKeyException: Unable to decode audio file: C:\pn\in\_src_s\Artist\Album\01 - Ancient.flac'
         $script:lic = New-Event -When '2026-09-21T10:05:00.0000000Z' `
             -Body 'System.ServiceModel.EndpointNotFoundException: no endpoint at Platinum_Notes.Online.ILicenseServiceAsync.CheckLicense'
-        # CARRIES A REAL PATH, deliberately. The first version of this fixture had none, so
-        # a mutation that added COMException to the corrupt-file branch changed nothing --
-        # the branch needs a path to record, and found none. The test passed for the wrong
-        # reason, and the mutation SURVIVED. A fixture must be able to prove the negative.
+        # CARRIES A REAL PATH, deliberately, though real DirectShow events carry none (0 of
+        # 630 in the production log, 2026-09-29). A path-less fixture would pass for the wrong
+        # reason: nothing to index, whatever the classifier thinks of COMException. With a
+        # path, a classifier that took COMException as permanent would index it and fail here.
         $script:dshow = New-Event -When '2026-09-21T10:06:00.0000000Z' `
             -Body ('System.Runtime.InteropServices.COMException: cannot render C:\pn\in\_src_s\Artist\Album\03 - Graph.flac ' +
                    'at Platinum_Notes.Audio.AudioJob.ChainFiltersTogether')
