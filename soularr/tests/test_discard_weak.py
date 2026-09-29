@@ -328,7 +328,7 @@ class TestAlbumSimilarity:
 
 class TestPathAgreement:
     def _agreement(self, *candidates):
-        text = discard_weak.fold("8412/Boards of Canada - Geogaddi (2002)")
+        text = "8412/Boards of Canada - Geogaddi (2002)"
         return discard_weak.path_agreement(
             _task(candidates=list(candidates)), text, 0.8)
 
@@ -356,7 +356,7 @@ class TestPathAgreement:
             _named(artist="Aphex Twin"), _named(album="")) == "unknown"
 
     def test_a_near_spelling_of_the_artist_agrees(self):
-        text = discard_weak.fold("8412/Pink - Funhouse (2008)")
+        text = "8412/Pink - Funhouse (2008)"
         task = _task(candidates=[_named(artist="P!nk", album="Funhouse")])
         assert discard_weak.path_agreement(task, text, 0.8) == "agrees"
 
@@ -369,22 +369,55 @@ class TestPathAgreement:
         for folder, artist, album in cases:
             task = _task(candidates=[_named(artist=artist, album=album)])
             assert discard_weak.path_agreement(
-                task, discard_weak.fold(folder), 0.8) == "disagrees", folder
+                task, folder, 0.8) == "disagrees", folder
 
     def test_the_self_titled_album_itself_still_agrees(self):
-        text = discard_weak.fold("8412/Webb Pierce - Webb Pierce (1955)")
+        text = "8412/Webb Pierce - Webb Pierce (1955)"
         task = _task(candidates=[_named(artist="Webb Pierce", album="Webb Pierce")])
         assert discard_weak.path_agreement(task, text, 0.8) == "agrees"
 
     def test_an_artist_name_inside_the_title_is_not_cut_from_it(self):
         # "air" recurs in "safari"; only the credit's copy may be removed.
-        text = discard_weak.fold("8412/Air - Moon Safari (1998)")
+        text = "8412/Air - Moon Safari (1998)"
         task = _task(candidates=[_named(artist="Air", album="Moon Safari")])
         assert discard_weak.path_agreement(task, text, 0.8) == "agrees"
 
+    def test_self_titled_agrees_when_artist_and_title_parts_both_match(self):
+        task = _task(candidates=[_named(artist="Weezer", album="Weezer")])
+        for folder in ("Weezer/Weezer (1994)", "8412/Weezer - Weezer (1994)",
+                       "Weezer/Weezer", "Weezer - Weezer"):
+            assert discard_weak.path_agreement(task, folder, 0.8) == "agrees", folder
+
+    def test_self_titled_disagrees_when_the_title_part_is_another_album(self):
+        task = _task(candidates=[_named(artist="Weezer", album="Weezer")])
+        for folder in ("Weezer/Pinkerton (1996)", "8412/Weezer - Pinkerton (1996)"):
+            assert discard_weak.path_agreement(
+                task, folder, 0.8) == "disagrees", folder
+
+    def test_an_artist_named_only_inside_the_title_is_not_cut_from_it(self):
+        """Uploaded folders need not credit the artist separately; cutting the
+        name out of the title made the right album a disagreement."""
+        cases = (("Weezer (Blue Album)", "Weezer", "Weezer"),
+                 ("Beatles for Sale", "The Beatles", "Beatles for Sale"))
+        for folder, artist, album in cases:
+            task = _task(candidates=[_named(artist=artist, album=album)])
+            assert discard_weak.path_agreement(
+                task, folder, 0.8) == "agrees", folder
+
+    def test_a_dash_inside_a_name_divides_nothing(self):
+        task = _task(candidates=[_named(artist="Jay-Z", album="The Blueprint")])
+        assert discard_weak.path_agreement(
+            task, "Jay-Z - The Blueprint (2001)", 0.8) == "agrees"
+
+    def test_path_parts(self):
+        assert discard_weak.path_parts("Weezer/Weezer - Weezer (1994)") == [
+            "weezer", "weezer", "weezer1994"]
+        assert discard_weak.path_parts("a\\b – c") == ["a", "b", "c"]
+        assert discard_weak.path_parts(None) == []
+
     def test_a_folder_naming_only_the_artist_cannot_judge_a_self_titled_album(self):
         # Nothing is left to score the title against: no opinion, not a no.
-        text = discard_weak.fold("Webb Pierce")
+        text = "Webb Pierce"
         task = _task(candidates=[_named(artist="Webb Pierce", album="Webb Pierce")])
         assert discard_weak.path_agreement(task, text, 0.8) == "unknown"
 
@@ -392,7 +425,7 @@ class TestPathAgreement:
         """Relay 2026-09-29, Entrance - Wandering Stranger: 7 of 9 files
         unreadable; the only candidate naming the album was missing 7 tracks,
         and the best one was a Lionel Richie single at 0.587."""
-        text = discard_weak.fold("17777371/Entrance - Wandering Stranger (2004)")
+        text = "17777371/Entrance - Wandering Stranger (2004)"
         task = _task(candidates=[
             _named(artist="Lionel Richie", distance=0.5873,
                    album="All Night Long (All Night) / Wandering Stranger"),
@@ -462,6 +495,13 @@ class TestPathVerdict:
     def test_an_incomplete_match_parks_under_track_count_park(self):
         policy = dict(_POLICY, track_count="park")
         assert self._verdict("agrees_incomplete", _named(distance=0.4),
+                             policy=policy) is None
+
+    def test_an_incomplete_match_is_not_spared_under_track_count_park(self):
+        """The best candidate is complete but wrong, the right release is
+        missing tracks: parking it would only park the album for nothing."""
+        policy = dict(_POLICY, track_count="park")
+        assert self._verdict("agrees_incomplete", _named(distance=0.9),
                              policy=policy) is None
 
     def test_an_incomplete_match_is_never_spared(self):

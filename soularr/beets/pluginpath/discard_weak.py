@@ -375,41 +375,60 @@ def album_similarity(title, text):
     return max(_partial_ratio(variant, text) for variant in variants)
 
 
-def _title_texts(info, text):
-    """The stretches of `text` the album title may be scored against: `text`
-    with one exact occurrence of the candidate's artist cut out, for every
-    occurrence, or `text` itself when the artist is not in it verbatim.
+# Where a path divides into parts: a folder boundary, or a dash with blanks
+# around it ("Artist - Title"). A dash inside a word ("Jay-Z") divides nothing.
+_PART_BREAK = re.compile(r"[\\/]|\s+[-–—]\s+")
 
-    The artist and the title must be found in different parts of the path.
-    Scored against the whole path, a self-titled candidate agrees with every
-    album by its artist: "Webb Pierce - Webb Pierce" matched the folder
+
+def path_parts(rel):
+    """`rel` split into its folded parts, empty ones dropped: "Weezer/Weezer -
+    Weezer (1994)" gives ["weezer", "weezer", "weezer1994"]."""
+    if not isinstance(rel, str):
+        return []
+    return [part for part in (fold(piece) for piece in _PART_BREAK.split(rel))
+            if part]
+
+
+def _is_artist_part(part, names, min_similarity):
+    """True when `part` is the artist's name and nothing else."""
+    return any(part == name or difflib.SequenceMatcher(
+        None, name, part, autojunk=False).ratio() >= min_similarity
+        for name in names)
+
+
+def _title_texts(info, parts, min_similarity):
+    """What the album title may be scored against: the path with one part that
+    is the candidate's artist left out, for every such part, or the whole path
+    when no part is the artist alone.
+
+    The artist is checked against the artist part and the title against the
+    rest. Scored against the whole path, a self-titled candidate agrees with
+    every album by its artist: "Webb Pierce - Webb Pierce" matched the folder
     "Webb Pierce - Webb! (1959)" at 1.0 on the artist part alone, and parked
     an album whose only candidate was the wrong release. Found 2026-09-29.
 
-    Every occurrence is tried and the caller keeps the best score, so an
-    artist whose name recurs inside the title ("Air - Moon Safari") loses only
-    the copy that is the credit. A fuzzy-only artist match cuts nothing: which
-    stretch it matched is not known, and scoring the whole path can only err
-    towards agreement, which keeps.
+    Whole parts are left out, never a name cut from inside one: "Weezer
+    (Blue Album)" and "Beatles for Sale" name the artist only inside the
+    title, and cutting it there turned the right album into a disagreement,
+    which deletes. Only one part is left out at a time and the caller keeps
+    the best score, so "Weezer - Weezer" still agrees with Weezer's "Weezer".
     """
-    texts = []
-    for name in _artist_names(info):
-        start = text.find(name)
-        while start != -1:
-            texts.append(text[:start] + text[start + len(name):])
-            start = text.find(name, start + 1)
-    return texts or [text]
+    names = _artist_names(info)
+    texts = ["".join(parts[:i] + parts[i + 1:]) for i, part in enumerate(parts)
+             if names and _is_artist_part(part, names, min_similarity)]
+    return texts or ["".join(parts)]
 
 
-def candidate_agrees(info, text, min_similarity):
-    """True, False, or None (cannot tell) for one candidate.
+def candidate_agrees(info, parts, min_similarity):
+    """True, False, or None (cannot tell) for one candidate, against the
+    folded `parts` of its path.
 
     Agreement needs both names. Either one definitely failing is a
     disagreement, even when the other could not be read.
     """
-    artist = artist_in_path(info, text, min_similarity)
+    artist = artist_in_path(info, "".join(parts), min_similarity)
     scores = [album_similarity(getattr(info, "album", None), rest)
-              for rest in _title_texts(info, text)]
+              for rest in _title_texts(info, parts, min_similarity)]
     scores = [score for score in scores if score is not None]
     similarity = max(scores) if scores else None
     if artist is False:
@@ -426,7 +445,7 @@ def _missing_tracks(match):
     return bool(getattr(match, "extra_tracks", None))
 
 
-def path_agreement(task, text, min_similarity):
+def path_agreement(task, rel, min_similarity):
     """AGREES when a candidate matches the folder and holds every track,
     AGREES_INCOMPLETE when candidates match but every one of them is missing
     tracks, DISAGREES when every candidate definitely does not match, UNKNOWN
@@ -440,9 +459,10 @@ def path_agreement(task, text, min_similarity):
     the complete release: it can keep an album, never discard one.
     """
     candidates = list(getattr(task, "candidates", None) or [])
-    if not text or not candidates:
+    parts = path_parts(rel)
+    if not parts or not candidates:
         return UNKNOWN
-    answers = [candidate_agrees(getattr(match, "info", None), text, min_similarity)
+    answers = [candidate_agrees(getattr(match, "info", None), parts, min_similarity)
                for match in candidates]
     agreeing = [match for match, answer in zip(candidates, answers) if answer is True]
     if agreeing:
@@ -941,14 +961,14 @@ class DiscardWeakPlugin(BeetsPlugin):
             path_dry = False
             if self.config["path_check"].get(bool):
                 path_dry = self.config["path_check_dry_run"].get(bool)
-                text = fold(path_text(path, sources) or "")
+                rel = path_text(path, sources)
                 # Clamped here as well as in Soularr's config loader, because the
                 # music server configures the plugin directly: above 1.0 no
                 # title could agree, and every parked album would be discarded.
                 min_similarity = min(1.0, max(
                     0.0, self.config["path_min_similarity"].get(float)))
                 verdict = path_verdict(task, policy, path_agreement(
-                    task, text, min_similarity))
+                    task, rel, min_similarity))
             for tag, dry in decide(task, policy, verdict, path_dry):
                 self._pending.append((tag, path, dry))
         except Exception:
