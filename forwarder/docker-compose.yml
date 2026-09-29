@@ -41,6 +41,9 @@ services:
       # clients, which this service cannot see. Raise against mbf_rate_limit_hits.
       MBF_GLOBAL_RATE: "3.0"
       MBF_CACHE_PATH: "/data/search_cache.db"
+      # Searches the mirror's own Solr answers (tools/mb-search-refresh/ loads
+      # exactly these indexes). Zero results or an error still go upstream.
+      MBF_LOCAL_SEARCH: "release,release-group,artist"
       MBF_USER_AGENT: "seekr-mb-forwarder/1.0 ( you@example.com )"
 
 networks:

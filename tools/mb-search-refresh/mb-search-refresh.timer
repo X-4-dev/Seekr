@@ -1,0 +1,14 @@
+# /etc/systemd/system/mb-search-refresh.timer
+# data.metabrainz.org publishes a new backup every ~3 days (~04:10-05:30 UTC). The
+# script does nothing until one appears, so checking twice a day is cheap. Clear of
+# the mirror's replication (03:00 UTC). The box has no cron; it uses timers.
+[Unit]
+Description=Check twice a day for newer MusicBrainz Solr search index backups
+
+[Timer]
+OnCalendar=*-*-* 07,19:40:00 UTC
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

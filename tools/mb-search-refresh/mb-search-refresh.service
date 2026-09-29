@@ -1,0 +1,14 @@
+# /etc/systemd/system/mb-search-refresh.service -- run by mb-search-refresh.timer.
+# Output goes to the journal: journalctl -u mb-search-refresh
+[Unit]
+Description=Refresh the MusicBrainz mirror's Solr search indexes (artist, release-group, release)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/mb-search-refresh/refresh-search-indexes.sh
+# A full reload streams ~10 GB and restores three collections: ~7 min measured.
+TimeoutStartSec=2h
+Nice=10
+IOSchedulingClass=idle

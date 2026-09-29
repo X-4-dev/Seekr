@@ -3,7 +3,8 @@
 Routes by request SHAPE (see forwarder/router.py):
 
   lookup / browse  -> the local mirror
-  search           -> cache, then the metered upstream leg
+  search           -> the mirror's own Solr, for MBF_LOCAL_SEARCH entities;
+                      then cache, then the metered upstream leg
   anything else    -> the mirror, and counted
 
 Control endpoints (/metrics, /health) live outside /ws/2/ so they can never
@@ -16,6 +17,7 @@ forwarder keeps it open, so a stall there used to stall the whole import.
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 import threading
@@ -32,7 +34,7 @@ from forwarder.cache import SearchCache, count_hits
 from forwarder.config import Config
 from forwarder.lookup_cache import LookupCache, lookup_key
 from forwarder.metrics import Metrics
-from forwarder.router import Shape, cache_key, classify
+from forwarder.router import Shape, cache_key, classify, entity
 from forwarder.upstream import Upstream
 
 log = logging.getLogger("forwarder")
@@ -58,6 +60,9 @@ class Forwarder:
         self._upstream = upstream
         self._metrics = metrics
         self._mirror = mirror_session or self._build_mirror_session()
+        # No retries: a failed local search goes upstream, and a retry would
+        # spend the deadline that fallback needs.
+        self._local = mirror_session or self._build_session(None)
         self._lookups = LookupCache(cfg.lookup_cache_mb * 2 ** 20, cfg.lookup_cache_ttl)
 
     def _build_mirror_session(self) -> requests.Session:
@@ -66,14 +71,18 @@ class Forwarder:
         # them a momentary blip sends every lookup upstream, and a mirror outage
         # multiplies upstream traffic ~11x (see _mirror_get). Cheap insurance
         # against the loudest failure mode this service has.
-        s = requests.Session()
-        s.headers["User-Agent"] = self._cfg.user_agent
-        retry = Retry(
+        return self._build_session(Retry(
             total=2, connect=2, read=1, backoff_factor=0.2,
             status_forcelist=(502, 503, 504),
             allowed_methods=frozenset(["GET"]), raise_on_status=False,
-        )
-        s.mount("http://", HTTPAdapter(pool_maxsize=16, max_retries=retry))
+        ))
+
+    def _build_session(self, retry) -> requests.Session:
+        s = requests.Session()
+        s.headers["User-Agent"] = self._cfg.user_agent
+        s.mount("http://", HTTPAdapter(
+            pool_maxsize=16, max_retries=retry if retry is not None else 0,
+        ))
         return s
 
     def __call__(self, environ, start_response):
@@ -193,6 +202,45 @@ class Forwarder:
         return status, body, route
 
     def _search(self, path, query_string, params, budget):
+        fallback = ""
+        if entity(path) in self._cfg.local_search_entities:
+            outcome, body = self._local_search(path, query_string)
+            self._metrics.incr("local_search", outcome=outcome)
+            if outcome == "hit":
+                return 200, body, "local"
+            # The route says WHY this search left the mirror. A deployment that
+            # quietly sends most of its searches upstream must be visible.
+            fallback = f"_after_local_{outcome}"
+
+        status, body, route = self._search_upstream(path, query_string, params, budget)
+        return status, body, route + fallback
+
+    def _local_search(self, path, query_string):
+        """Ask the mirror, whose Solr holds a few-days-old copy of the indexes.
+
+        Returns (outcome, body): "hit", "empty" (zero results -- possibly
+        added since the indexes were built) or "error". Only a JSON body with an
+        integer count above zero is a hit. Local answers are never cached: they
+        are free, and every index refresh would make a cached one stale.
+        """
+        try:
+            resp = self._local.get(
+                f"{self._cfg.mirror_url}{path}", params=query_string,
+                timeout=(MIRROR_CONNECT_TIMEOUT, self._cfg.local_search_timeout),
+            )
+        except requests.RequestException:
+            return "error", None
+        if resp.status_code != 200:
+            return "error", None
+        try:
+            count = json.loads(resp.content).get("count")
+        except Exception:
+            return "error", None
+        if type(count) is not int:
+            return "error", None
+        return ("hit" if count > 0 else "empty"), resp.content
+
+    def _search_upstream(self, path, query_string, params, budget):
         key = cache_key(path, params)
         try:
             cached = self._cache.get(key)

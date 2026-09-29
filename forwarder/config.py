@@ -54,6 +54,8 @@ class Config:
     patient_read_timeout: float
     lookup_cache_mb: int
     lookup_cache_ttl: int
+    local_search_entities: frozenset
+    local_search_timeout: float
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "Config":
@@ -142,4 +144,16 @@ class Config:
             # ~50 min apart as well as the ~22s ones. 0 disables it.
             lookup_cache_mb=_int(e, "MBF_LOOKUP_CACHE_MB", 64),
             lookup_cache_ttl=_int(e, "MBF_LOOKUP_CACHE_TTL", 3600),
+            # Search entities the mirror's own Solr has indexes for (comma
+            # list, e.g. "release,release-group,artist"). Those searches try the
+            # mirror first and go upstream only on an error or zero results.
+            # Empty -- the default -- sends every search upstream, as before.
+            local_search_entities=frozenset(
+                p.strip().lower()
+                for p in (e.get("MBF_LOCAL_SEARCH") or "").split(",")
+                if p.strip()
+            ),
+            # Per socket operation, NOT retried: a slow local answer must leave
+            # the upstream fallback room inside the 9s request deadline.
+            local_search_timeout=_float(e, "MBF_LOCAL_SEARCH_TIMEOUT", 3.0),
         )

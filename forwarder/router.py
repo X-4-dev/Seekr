@@ -69,15 +69,19 @@ def classify(path: str, params: Mapping[str, Sequence[str]]) -> Shape:
     return Shape.UNKNOWN
 
 
+def entity(path: str) -> str:
+    """The lower-cased entity of a /ws/2/ path ("" if none)."""
+    segs = _segments(path)
+    return segs[0].lower() if segs else ""
+
+
 def cache_key(path: str, params: Mapping[str, Sequence[str]]) -> str:
     """Stable key for a search request: param order and `fmt` must not matter."""
-    segs = _segments(path)
-    entity = segs[0].lower() if segs else ""
     flat = sorted(
         (k, v)
         for k, values in params.items()
         if k not in _CACHE_IGNORED_PARAMS
         for v in values
     )
-    raw = entity + "?" + urlencode(flat)
+    raw = entity(path) + "?" + urlencode(flat)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
