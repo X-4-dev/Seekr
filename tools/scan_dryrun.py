@@ -146,15 +146,17 @@ def main(argv=None) -> int:
             def list_artist_dirs(self):
                 return list(self._names)
 
-            # Both switches forwarded, and they are two switches on purpose:
+            # Every switch forwarded, and they are separate on purpose:
             # each gates its own full parse of every audio file, so a
-            # wrapper that collapsed them would double the cost of the very
-            # thing this tool exists to measure.
+            # wrapper that collapsed them -- or dropped the known
+            # signatures -- would inflate the cost of the very thing this
+            # tool exists to measure.
             def inventory(self, reldir, *, with_track_signal=True,
-                          with_track_tags=False):
+                          with_track_tags=False, known_signatures=None):
                 return self._inner.inventory(
                     reldir, with_track_signal=with_track_signal,
-                    with_track_tags=with_track_tags)
+                    with_track_tags=with_track_tags,
+                    known_signatures=known_signatures)
 
         backend = _Scoped(backend, dirs)
 

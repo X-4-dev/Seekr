@@ -10538,18 +10538,11 @@ class ScanPageTest(_RouteFixture):
                       "diagnose", "monitor_mode", "workers"):
             self.assertIn(f'name="{field}"', r.text)
 
-    def test_the_form_ticks_the_three_boxes_a_normal_scan_wants(self):
-        """Incremental, Add missing artists and Index tracks are what an
-        operator wants almost every time, so the form arrives with them on.
-
-        Index tracks belongs with the other two *because* it is incremental:
-        with Incremental also on, only albums whose files changed are re-read,
-        which is the cheap case. Leaving it off is what lets the index fall
-        behind the collection silently -- a scan never erases an index, it
-        just stops extending it.
-        """
+    def test_the_form_ticks_the_two_boxes_a_normal_scan_wants(self):
+        """Incremental and Add missing artists are what an operator wants
+        almost every time, so the form arrives with them on."""
         r = self.client.get("/ui/scan", headers=_HEADERS)
-        for field in ("incremental", "add_artists", "index_tracks"):
+        for field in ("incremental", "add_artists"):
             with self.subTest(field=field):
                 self.assertIn(f'name="{field}" checked', r.text)
         # And the expensive/rare ones are NOT pre-ticked.
@@ -10598,21 +10591,20 @@ class ScanPageTest(_RouteFixture):
         self.assertEqual(kwargs["workers"], 4)
         self.assertEqual(kwargs["monitor_mode"], "none")
 
-    def test_the_index_tracks_checkbox_reaches_the_runner(self):
+    def test_there_is_no_index_tracks_box_to_forget(self):
+        """Every scan maintains the track index. The box existed, and a
+        scan run with it unticked left the albums it imported unindexed for
+        good."""
+        r = self.client.get("/ui/scan", headers=_HEADERS)
+        self.assertNotIn('name="index_tracks"', r.text)
+
+    def test_a_stale_page_posting_index_tracks_still_scans(self):
+        # A tab opened before the deploy still has the box.
         with self._no_csrf(), self._ran() as run:
             self.client.post("/ui/scan", headers=_HEADERS,
                              data={"csrf": "x", "index_tracks": "on"})
-        self.assertTrue(run.call_args.kwargs["index_tracks"])
-
-    def test_index_tracks_is_off_when_the_box_is_unticked(self):
-        """The FORM ticks this box by default, but the handler must still read
-        an absent field as off -- that is how an operator turns it off, and
-        `run_scan(index_tracks=...)` keeps its own False default so no
-        non-UI caller silently starts paying for the full read."""
-        with self._no_csrf(), self._ran() as run:
-            self.client.post("/ui/scan", headers=_HEADERS,
-                             data={"csrf": "x"})
-        self.assertFalse(run.call_args.kwargs["index_tracks"])
+        self.assertTrue(run.called)
+        self.assertNotIn("index_tracks", run.call_args.kwargs)
 
     def test_workers_are_clamped_rather_than_rejected(self):
         """The form is not the API. A page posting a silly number should get a

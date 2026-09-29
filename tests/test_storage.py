@@ -50,6 +50,16 @@ class _FakeSession:
             raise self.raise_exc
         return self.next_response
 
+    def post(self, url, json=None, headers=None, timeout=None):
+        self.calls.append({"method": "POST", "url": url, "json": json,
+                           "headers": headers, "timeout": timeout})
+        if self.raise_exc is not None:
+            raise self.raise_exc
+        queued = getattr(self, "post_responses", None)
+        if queued:
+            return queued.pop(0)
+        return self.next_response
+
 
 class _DBBase(unittest.TestCase):
     def setUp(self):
@@ -278,6 +288,15 @@ class LocalInventoryTest(unittest.TestCase):
         self.assertTrue((self.root / ".." / outside.name).resolve().is_dir())
         with self.assertRaises(OSError):
             self.storage.inventory(f"../{outside.name}")
+
+    def test_known_signatures_reach_the_parse(self):
+        self._album("Artist/Album (1997)")
+        with patch.object(storage.collectioninv, "inventory_for_artist_dir",
+                          wraps=collectioninv.inventory_for_artist_dir) as spy:
+            self.storage.inventory("Artist", with_track_tags=True,
+                                   known_signatures={"Artist/x": (1, 2, 3)})
+        self.assertEqual(spy.call_args.kwargs["known_signatures"],
+                         {"Artist/x": (1, 2, 3)})
 
     def test_an_artist_dir_with_no_albums_is_an_empty_inventory_not_an_error(self):
         """An artist folder holding only scans or a stray text file is a real,
@@ -661,6 +680,60 @@ class RemoteInventoryTest(unittest.TestCase):
         self._serve(payload)
         with self.assertRaises(OSError):
             self.storage.inventory("Artist")
+
+    # --- known signatures (the incremental scan's cache) -------------------
+
+    _KNOWN = {"Artist/Album (1997)": (1, 4, 100)}
+
+    def test_known_signatures_are_posted_in_the_body(self):
+        """A body, not a query string: one entry per album, and a
+        mega-folder is thousands of albums."""
+        self._serve(self._inv_payload())
+        self.storage.inventory("Artist", with_track_signal=False,
+                               with_track_tags=True,
+                               known_signatures=self._KNOWN)
+        call = self.session.calls[-1]
+        self.assertEqual(call["method"], "POST")
+        self.assertEqual(call["url"], "http://agent:8266/inventory")
+        self.assertEqual(call["json"], {
+            "path": "Artist", "track_signal": False, "track_tags": True,
+            "known_signatures": {"Artist/Album (1997)": [1, 4, 100]}})
+        self.assertEqual(call["headers"], {"X-API-Key": "k"})
+
+    def test_a_post_gets_the_indexing_read_budget_too(self):
+        self._serve(self._inv_payload())
+        self.storage.inventory("Artist", with_track_tags=True,
+                               known_signatures=self._KNOWN)
+        self.assertEqual(self.session.calls[-1]["timeout"],
+                         (storage.CONNECT_TIMEOUT_S,
+                          storage.INDEXING_READ_TIMEOUT_S))
+
+    def test_no_known_signatures_is_still_a_get(self):
+        # Nothing to send, so the request any agent version understands.
+        self._serve(self._inv_payload())
+        self.storage.inventory("Artist", with_track_tags=True,
+                               known_signatures={})
+        self.assertNotIn("method", self.session.calls[-1])
+
+    def test_an_agent_without_post_falls_back_to_get(self):
+        """The two containers deploy separately. An older agent 405s the
+        POST; the GET it does understand is correct -- it re-reads the
+        known albums' tags -- and merely slow."""
+        self.session.post_responses = [_JsonResponse({}, 405)]
+        self._serve(self._inv_payload())
+        inv = self.storage.inventory("Artist", with_track_tags=True,
+                                     known_signatures=self._KNOWN)
+        self.assertEqual(inv.albums[0].title, "Album")
+        self.assertEqual([c.get("method", "GET")
+                          for c in self.session.calls], ["POST", "GET"])
+        self.assertEqual(self.session.calls[-1]["params"]["track_tags"], "1")
+
+    def test_a_post_refused_for_another_reason_is_not_retried(self):
+        self._serve({}, status_code=404)
+        with self.assertRaises(OSError):
+            self.storage.inventory("Nobody", with_track_tags=True,
+                                   known_signatures=self._KNOWN)
+        self.assertEqual(len(self.session.calls), 1)
 
     def test_one_request_per_artist_directory(self):
         """The whole point of the inventory shape: not one per album, and not

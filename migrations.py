@@ -2072,6 +2072,41 @@ def _m046_worker_overflow(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m047_forget_unindexed_scan_signatures(conn: sqlite3.Connection) -> None:
+    """Forget cached scan signatures whose album has no track index.
+
+    Every scan now maintains the track index (m041), and an incremental scan
+    skips the tag read for any album still at its cached signature -- that
+    skip is what makes indexing on every scan affordable. But until now
+    indexing was the opt-in `--index-tracks`, so the cache holds signatures
+    recorded by scans that never read tags. Left in place, each would keep
+    its album unindexed for good: its files never change, so it is never
+    re-read.
+
+    Forgetting a signature costs one re-read of that album on the next
+    incremental scan and nothing else -- the scan only ever adds ownership.
+    An album that already has index rows keeps its signature. Kept even
+    though its index might be stale (changed between an indexing scan and a
+    non-indexing one): that needs a scan without the flag after a change,
+    and a non-incremental scan rebuilds the whole index if it ever matters.
+    """
+    # Uncorrelated on purpose: albums.path has no index, so a correlated
+    # EXISTS would scan every album once per cached signature (~70k). This
+    # builds the indexed-path set once. `path IS NOT NULL` is load-bearing:
+    # a single NULL in a NOT IN list makes the test NULL for every row, and
+    # the DELETE would silently remove nothing.
+    conn.execute(
+        """
+        DELETE FROM album_scan_signatures
+         WHERE album_relpath NOT IN (
+            SELECT a.path FROM albums a
+             WHERE a.path IS NOT NULL
+               AND EXISTS (SELECT 1 FROM album_track_tags t
+                            WHERE t.album_id = a.id))
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -2122,6 +2157,8 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("044_player_state", _m044_player_state, False),
     ("045_symbol_album_keys", _m045_symbol_album_keys, False),
     ("046_worker_overflow", _m046_worker_overflow, False),
+    ("047_forget_unindexed_scan_signatures",
+     _m047_forget_unindexed_scan_signatures, False),
 ]
 
 

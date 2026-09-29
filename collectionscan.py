@@ -1679,11 +1679,12 @@ def _with_track_signal(ctx: "_ScanContext", report: "_ScanReport",
         fresh = _with_agent_retry(
             lambda: ctx.storage.inventory(
                 reldir, with_track_signal=True,
-                # This re-read REPLACES the main pass's inventory, so on an
-                # indexing run it has to carry the tags too or a
-                # newly-added artist's albums would be the only unindexed
-                # ones. Off otherwise: nothing here reads them.
-                with_track_tags=ctx.index_tracks),
+                # This re-read REPLACES the main pass's inventory, so it has
+                # to carry the tags too or a newly-added artist's albums
+                # would be the only unindexed ones. The cache rides along
+                # for the same reason it does on the main pass.
+                with_track_tags=True,
+                known_signatures=ctx.cached_by_dir.get(reldir)),
             what=f"track-signal re-read of {reldir}",
             should_stop=ctx.should_stop,
         )
@@ -2043,13 +2044,14 @@ class _ScanContext:
     #: album reldir -> signature, from the last successful run. Empty unless
     #: `incremental`.
     cached: dict
+    #: `cached` grouped by artist reldir, so each inventory read can be
+    #: handed ITS folder's albums without scanning 70k keys per folder.
+    #: The storage backend skips the track-tag parse for every album still
+    #: at its cached signature -- which is what makes indexing on every
+    #: scan affordable. Empty unless `incremental`.
+    cached_by_dir: dict
     dry_run: bool
     incremental: bool
-    #: Read and store the per-file track index (m041). OFF by default: it
-    #: turns the main pass's lean folder read back into a full one, which is
-    #: 87% of per-folder work -- 0.215s -> 1.523s per folder, ~89min ->
-    #: ~10.5h over 24,916 production folders. See _with_track_signal.
-    index_tracks: bool
     add_artists: bool
     monitor_mode: str
     diagnose: bool
@@ -2130,10 +2132,17 @@ def _scan_one_dir(ctx: _ScanContext, report: _ScanReport,
         # re-asks for it below. Measured 2026-09-10 on the production
         # collection: it was 87% of all per-folder work, 1.523s -> 0.215s
         # per folder, ~10.5h -> ~89min for 24,916 folders.
+        #
+        # WITH the track tags, always: the index (m041) is maintained by
+        # every scan. That is the same full parse the signal is, and it is
+        # affordable only because of `known_signatures` -- the backend
+        # skips it for every album still at its cached signature, so an
+        # incremental scan parses only the albums that changed.
         inv = _with_agent_retry(
             lambda: ctx.storage.inventory(
                 reldir, with_track_signal=False,
-                with_track_tags=ctx.index_tracks),
+                with_track_tags=True,
+                known_signatures=ctx.cached_by_dir.get(reldir)),
             what=f"inventory of {reldir}",
             # Also give up the moment a SIBLING worker declares the agent
             # gone. Without that, every worker already inside a wait serves
@@ -2311,11 +2320,24 @@ def _scan_one_dir(ctx: _ScanContext, report: _ScanReport,
                      diag.closest, round(diag.ratio, 3)))
                 _bump(report.stats, f"no_match__{diag.reason}")
 
+def _group_by_artist_dir(cached: dict) -> dict:
+    """`{album reldir: signature}` -> `{artist reldir: {album reldir: sig}}`.
+
+    An album folder is a direct child of its artist folder -- that is what
+    `inventory_for_artist_dir` enumerates -- so the artist is everything
+    before the last slash.
+    """
+    grouped: dict = {}
+    for album_rel, sig in cached.items():
+        artist_rel = album_rel.rsplit("/", 1)[0]
+        grouped.setdefault(artist_rel, {})[album_rel] = sig
+    return grouped
+
+
 def run_scan(
     sources_registry, db, storage_backend, *,
     dry_run: bool = False,
     incremental: bool = False,
-    index_tracks: bool = False,
     add_artists: bool = True,
     monitor_mode: str = "all",
     workers: int = 1,
@@ -2343,19 +2365,16 @@ def run_scan(
     otherwise the next `--incremental` run would skip folders this one never
     looked at, and that miss would be permanent.
 
-    `index_tracks` reads and stores the per-file track index (m041). It is
-    OFF by default and must stay that way: it turns the main pass's lean
-    folder read back into a full one, measured at 87% of per-folder work
-    (0.215s -> 1.523s per folder, ~89min -> ~10.5h over 24,916 production
-    folders). Combined with `incremental` it indexes only CHANGED albums, so
-    an existing collection needs one non-incremental indexing run before the
-    index is complete.
-
-    The SCAN FORM ticks its box by default, and that is not a contradiction:
-    the form also ticks `incremental`, and it is the pair that is cheap. This
-    default stays False so that a caller which passes neither -- a script, a
-    test, an API client posting a partial body -- cannot silently sign itself
-    up for the full read.
+    **Every run maintains the per-file track index (m041).** It was the
+    `index_tracks` option, off by default, and forgetting it on a scan that
+    imported albums left them unindexed for good: that scan cached their
+    signatures, so later indexing runs skipped them. Reading every file's
+    tags is 87% of a folder's read cost (0.215s -> 1.523s per folder), so
+    it is affordable on every run only under `incremental`, where each
+    folder's cached signatures go to the backend and only CHANGED albums
+    are tag-read. A run WITHOUT `incremental` re-reads every file in the
+    collection -- ~10.5h on production -- and that is the way to rebuild
+    the whole index.
 
     `lookups` DEFAULTS TO ONE BUILT FROM `sources_registry`, and that default
     is load-bearing rather than a convenience. When it was `None`, every caller
@@ -2514,9 +2533,9 @@ def run_scan(
         album_tag_resolver=album_tag_resolver,
         global_lookup=global_lookup,
         cached=cached,
+        cached_by_dir=_group_by_artist_dir(cached),
         dry_run=dry_run,
         incremental=incremental,
-        index_tracks=index_tracks,
         add_artists=add_artists,
         monitor_mode=monitor_mode,
         diagnose=diagnose,

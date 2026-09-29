@@ -368,5 +368,52 @@ class M045SymbolAlbumKeysTest(unittest.TestCase):
         self.assertEqual(keys, {"-": "-", "Dummy": "dummy"})
 
 
+class M047UnindexedScanSignaturesTest(unittest.TestCase):
+    """Indexing is now part of every scan, and an incremental scan skips the
+    tag read for any album at its cached signature. A signature cached by a
+    scan run WITHOUT the old --index-tracks flag would therefore keep its
+    album unindexed forever. m047 forgets exactly those, so the next
+    incremental scan reads them once; an album that has an index keeps its
+    signature and costs nothing."""
+
+    def test_only_signatures_of_indexed_albums_survive(self):
+        conn = _conn()
+        before = [m for m in migrations.MIGRATIONS
+                  if m[0] != "047_forget_unindexed_scan_signatures"]
+        with patch.object(migrations, "MIGRATIONS", before):
+            migrations.run(conn)
+        with conn:
+            conn.execute(
+                "INSERT INTO artists (source, source_artist_id, name, "
+                "added_at) VALUES ('deezer', '1', 'Radiohead', 't')")
+            conn.executemany(
+                "INSERT INTO albums (artist_id, title, normalized_title, "
+                "release_type, source, source_priority, added_at, owned, "
+                "path) VALUES (1, ?, ?, 'Album', 'deezer', 0, 't', 1, ?)",
+                [("Kid A", "kid a", "Radiohead/Kid A"),
+                 ("Amnesiac", "amnesiac", "Radiohead/Amnesiac")])
+            # A wanted album: no path. Must not poison the comparison.
+            conn.execute(
+                "INSERT INTO albums (artist_id, title, normalized_title, "
+                "release_type, source, source_priority, added_at) "
+                "VALUES (1, 'OK Computer', 'ok computer', 'Album', 'deezer', "
+                "0, 't')")
+            kid_a = conn.execute(
+                "SELECT id FROM albums WHERE title = 'Kid A'").fetchone()[0]
+            conn.execute(
+                "INSERT INTO album_track_tags (album_id, relpath, title) "
+                "VALUES (?, '01.flac', 'Everything')", (kid_a,))
+            conn.executemany(
+                "INSERT INTO album_scan_signatures (root_key, album_relpath, "
+                "file_count, total_size, newest_mtime) VALUES "
+                "('default', ?, 1, 1, 1)",
+                [("Radiohead/Kid A",), ("Radiohead/Amnesiac",),
+                 ("Radiohead/Gone",)])
+        migrations.run(conn)
+        left = {r[0] for r in conn.execute(
+            "SELECT album_relpath FROM album_scan_signatures")}
+        self.assertEqual(left, {"Radiohead/Kid A"})
+
+
 if __name__ == "__main__":
     unittest.main()
