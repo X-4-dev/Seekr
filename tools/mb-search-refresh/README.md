@@ -25,10 +25,15 @@ are ~10 GB compressed, ~14 GB unpacked.
 ## Install (mirror box)
 
     install -m 755 refresh-search-indexes.sh /opt/mb-search-refresh/
-    install -m 644 mb-search-refresh.cron /etc/cron.d/mb-search-refresh
+    install -m 644 mb-search-refresh.service mb-search-refresh.timer /etc/systemd/system/
+    systemctl daemon-reload && systemctl enable --now mb-search-refresh.timer
     (strip CRLF first if copied from Windows)
 
-The `search` service must be running: `docker compose up -d --no-deps search` in
-`/opt/musicbrainz-docker` (`--no-deps`, so compose does not start the indexer or
-RabbitMQ). Log: `/var/log/mb-search-refresh.log`. State: `/var/lib/mb-search-refresh/`.
-Force a reload: `refresh-search-indexes.sh --force`.
+The box has **no cron** — it schedules with systemd timers. The `search` service must
+be running: `docker compose up -d --no-deps search` in `/opt/musicbrainz-docker`
+(`--no-deps`, so compose does not start the indexer or RabbitMQ).
+
+Log: `journalctl -u mb-search-refresh` (the first load, run by hand, is in
+`/var/log/mb-search-refresh.log`). State: `/var/lib/mb-search-refresh/`.
+Force a reload now: `systemctl start mb-search-refresh` after deleting
+`/var/lib/mb-search-refresh/loaded`, or run the script with `--force`.
