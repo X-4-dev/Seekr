@@ -572,7 +572,7 @@ if (( PRUNE_EMPTY_DIRS && !DRY_RUN )); then
 fi
 
 if (( imported > 0 || DRY_RUN )); then
-    scan "$SEEKR_CONTAINER" seekr-agent scan --incremental --workers 8
+    scan "$SEEKR_CONTAINER" seekr-agent scan --incremental --index-tracks --workers 8
     scan "$NAVIDROME_CONTAINER" navidrome scan
 else
     log "Nothing new landed in the library - skipping both scans"
