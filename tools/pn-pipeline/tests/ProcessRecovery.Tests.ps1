@@ -383,6 +383,11 @@ Describe 'The handover retry ladder' {
         # burned MaxTransientAttempts of them, Platinum Notes is broken rather than busy, and
         # a watchdog restart every 5 minutes would otherwise spend a quarter of an hour each
         # time clicking at it. The first ladders keep the operator's full 15 minutes.
+        #
+        # Since 2.49.0 a batch that reaches MaxHandoverLadders (default 3) is quarantined
+        # instead, so the cap only applies while MaxHandoverLadders is ABOVE
+        # MaxTransientAttempts. That is the configuration this pins.
+        $script:lcfg.MaxHandoverLadders = 10
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:lcfg; id = 'L6' } {
             param($c, $id)
             Mock Invoke-RestMethod { }

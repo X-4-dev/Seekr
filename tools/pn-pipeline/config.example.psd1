@@ -267,11 +267,16 @@
     # batch for 15 minutes when the cause (an unrendered desktop) had already cleared.
     #
     # When the fifteen minutes are up: if Platinum Notes has produced ANY output for the batch
-    # it advances to Collect, which ships what is complete and quarantines the rest; if it has
-    # produced nothing, the watcher stops loudly and the batch waits for
-    # `pn-pipeline.ps1 retry -Batch <id>`. Either setting at 0 means one attempt, no waiting.
+    # it advances to Collect, which ships what is complete and quarantines the rest. If it has
+    # produced nothing, the watcher stops loudly and resumes the batch when it restarts, until
+    # the batch has spent MaxHandoverLadders such ladders; then its albums are quarantined
+    # (spending one of each album's MaxQuarantineAttempts) and the pipeline moves on. A batch
+    # made only of albums retried from failed\ is quarantined on its first spent ladder: each
+    # was already quarantined once, and Platinum Notes refusing it again is the album, not an
+    # outage (2026-09-29). Either retry setting at 0 means one attempt, no waiting.
     # HandoverRetrySeconds = 60
     # HandoverRetryMinutes = 15
+    # MaxHandoverLadders   = 3
 
     # Last resort for Pull and Ship: how long the transfer pool may run before it gives up
     # on workers that have not returned, records their albums as failed and lets the phase

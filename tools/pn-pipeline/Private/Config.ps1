@@ -105,6 +105,11 @@ function Get-PnConfig {
         # Either at 0 means one attempt and no waiting.
         HandoverRetrySeconds = 60
         HandoverRetryMinutes = 15
+        # When a ladder is spent and Platinum Notes has mastered NOTHING for the batch, how
+        # many ladders (counted across watcher restarts) the batch may cost before its albums
+        # are quarantined and it moves on. A batch made only of retried albums is judged on
+        # its first. Below this the watcher stops 'systemic', which is the outage answer.
+        MaxHandoverLadders   = 3
         DrainWaitMinutes     = 60
         PnBatchCeilingHours  = 12
         LogRetentionDays     = 30
