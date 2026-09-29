@@ -710,6 +710,56 @@ function Reset-PnApplicationQueue {
     return $stopped
 }
 
+function Stop-PnApplicationHoldingStaging {
+    <#
+        Stop Platinum Notes because Housekeep could not empty the staging trees.
+
+        Unlike Reset-PnApplicationQueue, there is no output-activity veto and no
+        PnRestartEachBatch opt-out: this runs only after the batch has shipped or
+        quarantined every album, so whatever PN is still doing in the staging trees is
+        discarded anyway -- and leaving it running is what deadlocked Housekeep on
+        2026-09-29 (see Invoke-PnHousekeepPhase). The next handover launches a fresh one.
+
+        Returns $true only when a process was actually stopped. A kill that fails is
+        logged and swallowed; Housekeep then reports systemic, naming the file.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [string]$BatchId = '',
+        [string[]]$Held = @()
+    )
+
+    $procs = @(Get-Process -Name 'Platinum Notes' -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { return $false }
+
+    $first = ''
+    if ($Held.Count -gt 0) { $first = $Held[0] }
+    $stopped = $false
+    foreach ($p in $procs) {
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'housekeep' -Batch $BatchId -Message (
+            "$($Held.Count) staged file(s) could not be deleted, first '$first'; stopping Platinum " +
+            "Notes (pid $($p.Id)), which is most likely still holding it: the batch is over, so " +
+            "nothing it is doing is needed. The next handover launches a fresh one")
+        try {
+            Stop-Process -Id $p.Id -Force -ErrorAction Stop
+            $stopped = $true
+        }
+        catch {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'housekeep' -Batch $BatchId -Message (
+                "could not stop Platinum Notes (pid $($p.Id)): $($_.Exception.Message)")
+            continue
+        }
+        # Its handles close only when it has finished dying.
+        try {
+            $dying = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
+            if ($dying) { [void]$dying.WaitForExit(30000) }
+        }
+        catch { }
+    }
+    return $stopped
+}
+
 function Start-PnApplication {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
