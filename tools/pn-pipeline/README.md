@@ -735,6 +735,7 @@ No Platinum Notes, no desktop and no network required: both seams have mocks. Ex
 | `verify-fleet-gather.ps1` | the Seekr registry drives which stacks are gathered from |
 | `verify-ship-rename.ps1` | Ship's temp-then-rename lands albums atomically at the destination |
 | `verify-dead-stack.ps1` | the REAL WinSCP seam on a stack that never answers (192.0.2.1) or refuses (127.0.0.1:1): Pull records the outage, charges nothing and cedes past `SourceDownCedeMinutes`. Needs no server. Measured 2026-09-30, `SshTimeoutSeconds` 30: each claim call costs ~24 s on a silent box and ~2.6 s on a refusing one, so a Pull pass on a silent box takes ~48 s (~96 s for the pass that cedes) |
+| `verify-midtransfer-death.ps1` | a REAL stack dying with Pull transfers in flight: PN reaches it through a local relay that goes silent after a set number of bytes, and back. Checks: nothing charged, outage recorded; revived inside the budget, every album commits whole; dead past it, the batch cedes and the releases land on revival. Works only in a `<home>/pn-deadtest-*` scratch root it removes. Run on box1 2026-09-30, all checks passed: the pass the box dies in takes ~5.7 min (the stalled transfer waits out WinSCP's timeouts), and a claim call to a box that accepts TCP but never answers ~3 min, so the ceding pass took ~6.2 min |
 
 ### Mutation coverage
 
