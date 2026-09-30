@@ -1264,11 +1264,25 @@ function Invoke-PnPullCleanup {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][object]$TransferSet,
-        [Parameter(Mandatory)][object]$Manifest, [Parameter(Mandatory)][hashtable]$Cache
+        [Parameter(Mandatory)][object]$Manifest, [Parameter(Mandatory)][hashtable]$Cache,
+        # Sources the Pull pass that ends here found DOWN (name -> why). NOT ASKED: a call to a
+        # stack that did not answer minutes ago cannot land, and it is not free -- MEASURED
+        # 2026-09-30 on box1 (verify-midtransfer-death.ps1), a claim call to a box that
+        # accepts TCP and never answers costs ~3 min, half of the ~6 min pass that cedes.
+        # Its claims are the next Assemble's reconcile; ReleasePending stays set until then.
+        [hashtable]$Down = @{}
     )
     $identity = $null
     foreach ($grp in @(@($Manifest.Albums) | Where-Object { $_.ClaimSlot } | Group-Object -Property { Get-PnAlbumSource -Album $_ })) {
         $src = [string]$grp.Name
+        if ($Down.ContainsKey($src)) {
+            $held = @($grp.Group | Where-Object { -not $_.Committed }).Count
+            Write-PnDecision -Config $Config -Level 'WARN' -Event 'release' -Batch $Manifest.BatchId `
+                -What "claim cleanup on '$src' skipped at the end of Pull ($held uncommitted claim(s) still held there)" `
+                -Cause "it is down in this pass: $($Down[$src])" `
+                -Next "the next Assemble's reconcile returns them once '$src' answers; another pipeline's reaper takes an idle one after ClaimReleaseMinutes"
+            continue
+        }
         # PER STACK: one stack that throws must not stop the others being cleaned.
         try {
             $t = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $Cache
@@ -1303,7 +1317,7 @@ function Invoke-PnPullCleanup {
 
     # The stacks the loop above never visits: no recorded claim of this batch is on them. The
     # second pass of Invoke-PnReleaseUnrecordedClaims -- the first ran when Pull started.
-    Invoke-PnReleaseUnrecordedClaims -Config $Config -TransferSet $TransferSet -Manifest $Manifest
+    Invoke-PnReleaseUnrecordedClaims -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Down $Down
 }
 
 function Invoke-PnReleaseUnrecordedClaims {
@@ -1326,7 +1340,10 @@ function Invoke-PnReleaseUnrecordedClaims {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][object]$TransferSet,
-        [Parameter(Mandatory)][object]$Manifest
+        [Parameter(Mandatory)][object]$Manifest,
+        # Sources the Pull pass calling this found DOWN (name -> why): not asked. See
+        # Invoke-PnPullCleanup's -Down.
+        [hashtable]$Down = @{}
     )
     $withClaims = @{}
     foreach ($a in @(@($Manifest.Albums) | Where-Object { $_.ClaimSlot })) {
@@ -1335,6 +1352,9 @@ function Invoke-PnReleaseUnrecordedClaims {
     $identity = $null
     foreach ($src in @($TransferSet.SourceNames())) {
         if ($src -eq $script:PnRetrySource -or $withClaims.ContainsKey([string]$src)) { continue }
+        # No line: this check finds nothing on a healthy stack, and the pass already said
+        # the source is down. The next Assemble's reconcile covers what it would have found.
+        if ($Down.ContainsKey([string]$src)) { continue }
         try {
             $t = $TransferSet.Source($src)
             if (-not (Test-PnTransferClaims -Transfer $t)) { continue }

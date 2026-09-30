@@ -147,7 +147,7 @@ Describe 'A dead link inside the budget' {
 }
 
 Describe 'A source down past SourceDownCedeMinutes' {
-    It 'is ceded, uncounted, its claims released, and the batch moves on' {
+    It 'is ceded, uncounted, not asked again at the end of Pull, and its releases land once it answers' {
         $cfg = New-OutageConfig -Root (Join-Path $TestDrive 'o4')
         $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
             param($c)
@@ -157,18 +157,35 @@ Describe 'A source down past SourceDownCedeMinutes' {
                 $null = Set-PnSourceDown -Manifest $m -Source 'stack1' -Why 'earlier' -Now (Get-Date).AddMinutes(-31)
                 Save-PnManifest -Config $c -Manifest $m
                 Set-DeadLink -Set $set
+                # Counts every claim call the end of Pull makes to the dead source; the Local
+                # fake's own cleanup would otherwise answer where a dead box cannot.
+                $calls = @{ Clean = 0 }
+                $set.Source('stack1') | Add-Member ScriptMethod CleanClaimBatch { param($n, $b, $d, $k, $cap) $calls.Clean++; throw 'must not be asked' } -Force
                 $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
-                [PSCustomObject]@{ Pull = $p; Manifest = $m; Attempts = (Get-Attempts -Cfg $c -Manifest $m) }
+                $after = @($m.Albums | ForEach-Object { [PSCustomObject]@{ RelPath = $_.RelPath; Pending = [bool]$_.ReleasePending
+                    OnStack = (Test-Path -LiteralPath (Join-Path $c.Sources[0].LocalCompletedRoot "$($_.RelPath)\01.mp3")) } })
+                # The source answers again: what the next Pull pass does first (a later
+                # Assemble's reconcile does the same for a batch that has left Pull).
+                $landed = Invoke-PnRetryPendingRelease -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m; Attempts = (Get-Attempts -Cfg $c -Manifest $m)
+                                   Clean = $calls.Clean; After = $after; Landed = $landed
+                                   Skip = @(Get-PnDecisionLine -Config $c -Event 'release' | Where-Object { $_.Message -like 'claim cleanup*' }) }
             } finally { $set.Dispose() }
         }
         $r.Pull.Outcome | Should -Be 'ok' -Because 'nothing retryable is left once the dead source is ceded'
+        $r.Clean | Should -Be 0 -Because 'a source down in this pass is not asked again at its end'
+        $r.Skip.Count | Should -Be 1
+        $r.Skip[0].Message | Should -Match "^claim cleanup on 'stack1' skipped at the end of Pull \(2 uncommitted claim\(s\) still held there\); cause: it is down in this pass: .+; next: the next Assemble's reconcile returns them"
         foreach ($n in 'Down1', 'Down2') {
             $a = @($r.Manifest.Albums | Where-Object { $_.RelPath -like "$n*" })[0]
             $a.Status | Should -Be 'ceded'
             $r.Attempts[$n] | Should -Be 0
-            $a.ReleasePending | Should -Not -BeTrue -Because 'Pull''s cleanup released the slot and cleared the flag'
-            Test-Path -LiteralPath (Join-Path $cfg.Sources[0].LocalCompletedRoot "$n\Album\01.mp3") | Should -BeTrue -Because 'back on the stack for anyone'
+            $was = @($r.After | Where-Object { $_.RelPath -like "$n*" })[0]
+            $was.Pending | Should -BeTrue -Because 'the release has not landed while the source is down'
+            $was.OnStack | Should -BeFalse -Because 'still in its claim slot until the source answers'
+            Test-Path -LiteralPath (Join-Path $cfg.Sources[0].LocalCompletedRoot "$n\Album\01.mp3") | Should -BeTrue -Because 'back on the stack for anyone once it answered'
         }
+        $r.Landed | Should -Be 2
         $log = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
             param($c) [PSCustomObject]@{ Cede = @(Get-PnDecisionLine -Config $c -Event 'cede'); Summary = @(Get-PnDecisionLine -Config $c -Event 'pull' | Where-Object { $_.Message -like 'pass summary:*' }) }
         }
@@ -363,6 +380,31 @@ Describe 'An unclaimed album while its source''s claim probe gets no answer' {
         $r.Attempts['Extra'] | Should -Be 0
         $r.Since | Should -Not -BeNullOrEmpty
         $r.Pull.Outcome | Should -Be 'transient'
+    }
+}
+
+Describe 'The unrecorded-claims check at the end of Pull' {
+    It 'does not ask a source found down in the pass, and still asks the others' {
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 'uc1')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                # No recorded claim on either stack, so both are this check's to visit.
+                $m = [PSCustomObject]@{ BatchId = '2026-09-30T2330'; Albums = @() }
+                $calls = @{ stack1 = 0; stack2 = 0 }
+                foreach ($s in 'stack1', 'stack2') {
+                    $t = $set.Source($s)
+                    $t | Add-Member NoteProperty PnName $s -Force
+                    $t | Add-Member ScriptMethod CleanClaimBatch { param($n, $b, $d, $k, $cap) $calls[$this.PnName]++
+                        [PSCustomObject]@{ Status = 'ok'; Released = @(); Left = @() } } -Force
+                }
+                Invoke-PnReleaseUnrecordedClaims -Config $c -TransferSet $set -Manifest $m -Down @{ stack1 = 'its claim touch went unanswered' }
+                $calls
+            } finally { $set.Dispose() }
+        }
+        $r.stack1 | Should -Be 0
+        $r.stack2 | Should -Be 1
     }
 }
 

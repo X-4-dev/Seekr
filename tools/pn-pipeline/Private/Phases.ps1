@@ -842,7 +842,8 @@ function Invoke-PnPullPhase {
         return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message $transient)
     }
 
-    try { Invoke-PnPullCleanup -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Cache $claimCache }
+    # $stackDown: a source this pass found down is not asked again (see -Down there).
+    try { Invoke-PnPullCleanup -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Cache $claimCache -Down $stackDown }
     catch {
         Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $Manifest.BatchId `
             -Message "claim cleanup failed: $($_.Exception.Message)"
