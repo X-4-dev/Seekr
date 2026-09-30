@@ -255,8 +255,13 @@ Describe 'Chunked, committed Pull' {
         }
     }
 
-    It 'sends an exhausted album to .pn-failed when another album from its source committed' {
+    It 'moves an album to .pn-failed on the give-up past the last cool-off' {
+        # 2.51.0: the LADDER decides the move. It used to be the "evidence" that another
+        # album from this source committed; a first give-up is now always a cool-off, and
+        # only the give-up past the last step moves the album. One step here, so batch 1
+        # cools it off and batch 2 moves it.
         $script:cfg.MaxTransientAttempts = 1
+        $script:cfg['PullCoolOffHours'] = @(1)
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)
             $set = New-PnTransferSet -Config $c -Kind 'Local'
@@ -276,15 +281,31 @@ Describe 'Chunked, committed Pull' {
                     })
                 } -Force
                 $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
-                [PSCustomObject]@{ Pull = $p; Manifest = $m }
+                $a4 = @($m.Albums | Where-Object { $_.RelPath -like 'Artist4*' })[0]
+                $k4 = Get-PnPullAttemptKey -Source 'stack1' -RelPath $a4.RelPath
+                $first = [PSCustomObject]@{
+                    Outcome = $p.Outcome; Status = $a4.Status
+                    GiveUps = (Resolve-PnAttemptTable -Config $c -Key $k4 -Release (Get-PnAlbumRelease -TrackCount ([int]$a4.TrackCount) -Bytes ([long]$a4.Bytes)))['GiveUps']
+                    Back    = (Test-Path -LiteralPath (Join-Path $c.Sources[0].LocalCompletedRoot "$($a4.RelPath)\01.mp3")) }
+                # The next batch that takes it: claimed again, and failing again.
+                $a4.Status = 'pending'
+                Add-PnManifestProperty -Manifest $a4 -Name 'ClaimSlot' -Value $null
+                Add-PnManifestProperty -Manifest $a4 -Name 'ClaimRelPath' -Value $null
+                Save-PnManifest -Config $c -Manifest $m
+                $p2 = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ First = $first; Pull = $p2; Manifest = $m }
             } finally { $set.Dispose() }
         }
+        $r.First.Outcome | Should -Be 'ok'
+        $r.First.Status | Should -Be 'quarantined'
+        $r.First.GiveUps | Should -Be 1
+        $r.First.Back | Should -BeTrue -Because 'give-up 1 releases the claim back to the stack at once'
         $r.Pull.Outcome | Should -Be 'ok'
         @($r.Manifest.Albums | Where-Object { $_.RelPath -like 'Artist4*' })[0].Status | Should -Be 'quarantined'
         @(Get-ChildItem -LiteralPath (Join-Path $script:stack '.pn-failed') -Recurse -Filter 'pnA+*.rel').Count | Should -Be 1
     }
 
-    It 'releases an exhausted album back when nothing from its source has committed' {
+    It 'releases an album back on its first give-up (a cool-off on the ladder), even when nothing from its source has committed' {
         $script:cfg.MaxTransientAttempts = 1
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)
