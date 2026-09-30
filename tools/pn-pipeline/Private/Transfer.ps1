@@ -1728,12 +1728,17 @@ function New-PnWinScpTransfer {
             # do the job at all -- a capable server whose reply was merely garbled must not
             # be written off permanently, or one bad tick demotes it to the walk until the
             # watcher restarts. One extra round trip, only on a path that already failed.
-            $capable = $false
+            #
+            # ONLY AN ANSWER IS A VERDICT. A probe that THREW got no answer: the session died,
+            # most likely taking the listing's reply with it. The overflow storagebox closes
+            # live sessions mid-command now and then, and remembering that throw demoted it
+            # for the life of the watcher (2026-09-30). The same rule as the outer catch.
+            $capable = $true
             try {
                 $probe   = $s.ExecuteCommand("find /dev/null -maxdepth 0 -printf 'PN_CAP_OK\n'")
                 $capable = ([string]$probe.Output -match 'PN_CAP_OK')
             }
-            catch { $capable = $false }
+            catch { $capable = $true }
 
             if (-not $capable) { $this.NoRemoteShell = $true }
             return $null
@@ -2164,8 +2169,11 @@ function New-PnWinScpTransfer {
     # Dropped whole, all of those logged the same "got no answer" (2026-09-30).
     $obj | Add-Member -MemberType NoteProperty -Name ClaimProbeFault -Value ''
 
+    # NOT gated on NoRemoteShell. That flag is the LISTING's verdict about find -printf and
+    # awk; claims need other tools and this probe asks for exactly those. Gated, one session
+    # the host dropped during a listing refused every claim route until the watcher restarted
+    # -- both pipelines' Pulls on a storagebox they had just claimed from (2026-09-30).
     $obj | Add-Member -MemberType ScriptMethod -Name SupportsClaims -Value {
-        if ($this.NoRemoteShell) { return $false }
         if ($null -ne $this.ClaimCapable) { return [bool]$this.ClaimCapable }
         try {
             $text = $this.WithClaimSession({ param($s, $root) Invoke-PnRemoteText -Session $s -Command (Get-PnClaimCapabilityCommand) })

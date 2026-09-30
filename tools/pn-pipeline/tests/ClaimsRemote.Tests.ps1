@@ -108,12 +108,26 @@ Describe 'WinSCP claim seam, canned replies' {
         $sess.Commands.Count | Should -Be 1
     }
 
-    It 'answers SupportsClaims false without asking when there is no remote shell' {
-        $sess = New-CannedSession -Reply { param($cmd, $n) 'PN_CLAIM_CAP_OK PN_CAP_DONE' }
+    It 'asks its own probe even when the listing concluded there is no remote shell' {
+        # NoRemoteShell is the LISTING's verdict about find -printf and awk. Claims need a
+        # different tool set and have a probe of their own. Letting the listing's flag
+        # answer for them turned one dropped session during a listing into "cannot be
+        # reached through its claim route" for every Pull until the watcher restarted, on a
+        # storagebox that had just been claimed from (2026-09-30).
+        $sess = New-CannedSession -Reply { param($cmd, $n) "PN_CLAIM_CAP_OK`nPN_CAP_DONE" }
         $t = New-RemoteTransfer -Root '/completed' -Session $sess
         $t.NoRemoteShell = $true
-        $t.SupportsClaims() | Should -BeFalse
-        $sess.Commands.Count | Should -Be 0
+        $t.SupportsClaims() | Should -BeTrue
+        $sess.Commands.Count | Should -Be 1
+    }
+
+    It 'keeps a capability already proven when the listing later sets NoRemoteShell' {
+        $sess = New-CannedSession -Reply { param($cmd, $n) "PN_CLAIM_CAP_OK`nPN_CAP_DONE" }
+        $t = New-RemoteTransfer -Root '/completed' -Session $sess
+        $t.SupportsClaims() | Should -BeTrue
+        $t.NoRemoteShell = $true
+        $t.SupportsClaims() | Should -BeTrue
+        $sess.Commands.Count | Should -Be 1 -Because 'the proven answer is cached'
     }
 
     It 'does not cache a probe that threw' {

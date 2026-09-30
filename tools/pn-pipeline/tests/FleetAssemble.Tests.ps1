@@ -385,6 +385,53 @@ Describe 'Selection is oldest first across every source, and never overshoots' {
         }
         $paths | Should -Be @('Retried\Album', 'Fits\Album')
     }
+
+    It 'Invoke-PnAssembleRefill reports its re-listing through the progress callback it is given' {
+        # MEASURED 2026-09-30: a refill re-listed two storageboxes directory by directory for
+        # 19 minutes with no log line and no heartbeat, because selection was called without
+        # -OnProgress. Every other listing Assemble does reports every 30s and beats.
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            stack1 = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Fits\Album' 30 1GB 30)))
+        })
+        $calls = InModuleScope PnPipeline -Parameters @{ c = $script:Cap100; s = $set } {
+            param($c, $s)
+            Mock Write-PnLog { }
+            Mock Test-PnDiskHeadroom { $true }
+            Mock Invoke-PnAssembleClaims { [PSCustomObject]@{ Units = @($Units); Lost = 0; Nested = 0; Refused = 0; NextSlot = $NextSlot } }
+            $script:progressCalls = 0
+            $ctx = [PSCustomObject]@{ Held = @{}; Refused = @{} }
+            $null = Invoke-PnAssembleRefill -Config $c -TransferSet $s -Won @() -BatchId 'B1' -Context $ctx -NextSlot 1 -FirstLost 1 `
+                        -OnProgress { $script:progressCalls++ }
+            $script:progressCalls
+        }
+        $calls | Should -BeGreaterThan 0
+    }
+
+    It 'Assemble hands the refill the same progress callback as its first listing' {
+        $called = InModuleScope PnPipeline {
+            $cfg = @{ BatchTargetTracks = 100; BatchMaxGB = 60; DiskMarginGB = 0; StateDir = $TestDrive; LogDir = $TestDrive }
+            Mock Write-PnLog { }
+            Mock Invoke-PnClaimMaintenance { [PSCustomObject]@{ Identity = $null; Capable = @{}; Refused = @{}; Held = @{}; Checked = @{}; RefusedClass = @{}; Others = @{} } }
+            Mock Get-PnBatchSelection { [PSCustomObject]@{ Units = @([PSCustomObject]@{ Name = 'A'; TrackCount = 10; Bytes = [long]1MB
+                                                                    Albums = @([PSCustomObject]@{ RelPath = 'A\B'; TrackCount = 10; Bytes = [long]1MB; Source = 's' }) })
+                                                           SkippedSources = @(); Unstageable = @(); Source = 'inventory'; SourcesAnswered = 1 } }
+            Mock Update-PnFleetDisposition { }
+            Mock Test-PnDiskHeadroom { $true }
+            Mock Invoke-PnAssembleClaims { [PSCustomObject]@{ Units = @(); Lost = 1; Nested = 0; Refused = 0; NextSlot = 2 } }
+            Mock Invoke-PnAssembleRefill { @() }
+            Mock Write-PnClaimRefusals { }
+            Mock Remove-PnUnusedClaimBatch { }
+            $script:PnLastShipSweep = Get-Date
+            $set = [PSCustomObject]@{}
+            $set | Add-Member ScriptMethod SourceNames { @('s') }
+            $set | Add-Member ScriptMethod Source { param($n) [PSCustomObject]@{ Name = $n } }
+            $set | Add-Member ScriptMethod Destination { $null }
+            $null = Invoke-PnAssemblePhase -Config $cfg -TransferSet $set -Now (Get-Date)
+            Should -Invoke Invoke-PnAssembleRefill -Times 1 -Exactly -ParameterFilter { $null -ne $OnProgress }
+            $true
+        }
+        $called | Should -BeTrue
+    }
 }
 
 Describe 'Attempt counters stay keyed on the path, not the source' {

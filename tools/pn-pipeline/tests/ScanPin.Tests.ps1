@@ -371,6 +371,29 @@ Describe 'The WinSCP seam honours a pinned scan session' {
         $sess.Tries | Should -Be 3
     }
 
+    It 'does not remember a capability probe that threw after the listing was cut short' {
+        # MEASURED 2026-09-30 on the overflow storagebox: the host closes a live session
+        # mid-command now and then. The listing came back with no sentinel, the find probe
+        # then threw "Session has unexpectedly closed", and that throw was read as "no usable
+        # find" -- NoRemoteShell for the life of the watcher, which also switched claiming off
+        # and left both pipelines' Pulls failing on a box whose listing works.
+        $sess = New-FakeSession
+        $t    = New-CountingWinScpTransfer -Session $sess
+        $sess | Add-Member -MemberType NoteProperty -Name Tries -Value 0
+        $sess | Add-Member -MemberType ScriptMethod -Name ExecuteCommand -Value {
+            param([string]$Cmd)
+            $this.Tries++
+            if ($Cmd -match '/dev/null') { throw 'Session has unexpectedly closed' }
+            return [PSCustomObject]@{ ExitCode = 0; ErrorOutput = ''; Output = "1|10|1755000000|/completed/A/Al" }
+        } -Force
+
+        $t.TryGetSourceInventory() | Should -BeNullOrEmpty
+        $t.NoRemoteShell | Should -BeFalse -Because 'a dropped session says nothing about the server''s find'
+        $before = $sess.Tries
+        $t.TryGetSourceInventory() | Should -BeNullOrEmpty
+        $sess.Tries | Should -BeGreaterThan $before -Because 'the next tick asks again'
+    }
+
     It 'still opens and disposes its own session when nothing is pinned' {
         # Every one of these is also called outside a scan -- PullAlbum's sibling paths,
         # a manual invocation from the console. Unpinned behaviour must not change.

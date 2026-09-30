@@ -379,7 +379,7 @@ function Invoke-PnAssemblePhase {
     if ($claim.Lost -gt 0) {
         $selected = @(Invoke-PnAssembleRefill -Config $Config -TransferSet $TransferSet -Won $selected `
                           -BatchId $batchId -Context $claimCtx -NextSlot $claim.NextSlot `
-                          -RetiredSources $retiredNames -FirstLost $claim.Lost)
+                          -RetiredSources $retiredNames -FirstLost $claim.Lost -OnProgress $onProgress)
     }
     Write-PnClaimRefusals -Config $Config -Context $claimCtx
 

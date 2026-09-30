@@ -1075,6 +1075,23 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.50.3.** Nothing to do. Three fixes, all from 2026-09-30, when both
+pipelines claimed every album on the two overflow storageboxes and then could not pull one:
+
+- **A session the host drops no longer shuts a source out until restart.** The storagebox
+  sometimes closes a live SSH session mid-command. When that cut a listing short, the
+  follow-up `find` check threw, and the throw was taken to mean the server has no usable
+  `find`. That verdict lasted the watcher's lifetime. Now only a check that actually answers
+  can set it. A dropped session costs one listing, which falls back to the walk for that tick.
+- **Claiming no longer depends on the listing's verdict.** It gated the claim probe too, so
+  every Pull logged `holds this album's claim but cannot be reached through its claim route`,
+  failing in under a second, on a box it had claimed from minutes earlier. After 3 attempts
+  those albums were marked quarantined, still sitting in the pipeline's claim slots. The claim
+  probe is now the only judge of claiming.
+- **A refill round reports progress.** Its re-listing ran without a progress line or a
+  heartbeat: 19 silent minutes when it walked both storageboxes. It now reports every 30s,
+  like the first listing.
+
 **Upgrading to 2.50.2.** Nothing to do. One fix:
 
 - **An unanswered claim probe now says what it hit.** On 2026-09-30 the overflow boxes logged

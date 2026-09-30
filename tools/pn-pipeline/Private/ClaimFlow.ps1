@@ -498,7 +498,10 @@ function Invoke-PnAssembleRefill {
         [Parameter(Mandatory)][object]$Context,
         [Parameter(Mandatory)][int]$NextSlot,
         [string[]]$RetiredSources = @(),
-        [int]$FirstLost = 0
+        [int]$FirstLost = 0,
+        # Assemble's own callback: logs every 30s and beats the heartbeat. Without it a
+        # refill that walked two storageboxes ran 19 silent minutes (2026-09-30).
+        [scriptblock]$OnProgress
     )
     $wonTracks = [int](@($Won) | Measure-Object -Property TrackCount -Sum).Sum
     $wonBytes  = [long](@($Won) | Measure-Object -Property Bytes -Sum).Sum
@@ -516,7 +519,8 @@ function Invoke-PnAssembleRefill {
 
     $again = Get-PnBatchSelection -Config $Config -TransferSet $TransferSet -RetiredSources $RetiredSources `
                                   -ClaimHeld $Context.Held -TracksSoFar $wonTracks -BytesSoFar $wonBytes `
-                                  -ClaimRefused @($Context.Refused.Keys) -ExcludeAlbums $taken
+                                  -ClaimRefused @($Context.Refused.Keys) -ExcludeAlbums $taken `
+                                  -OnProgress $OnProgress
     $more = New-Object System.Collections.ArrayList
     foreach ($u in @($again.Units)) {
         $fresh = @(@($u.Albums) | Where-Object { -not $taken.ContainsKey((Get-PnAlbumIdentity -Source (Get-PnAlbumSource -Album $_) -RelPath $_.RelPath)) })
