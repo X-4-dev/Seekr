@@ -1075,6 +1075,31 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.51.0.** Nothing to do. Two optional keys, `SourceDownCedeMinutes`
+(default 30) and `PullCoolOffHours` (default `@(1, 6, 24)`), both reload live. Changes:
+
+- **An outage is no longer charged to albums.** A failure counts against an album only when
+  the stack answered about that album, or when the stack still answers its claim touch. On
+  2026-09-30 a broken claim route quarantined 63 albums that were never attempted.
+- **A source that stays down cannot hold a batch.** After `SourceDownCedeMinutes` its
+  remaining albums are ceded out of the batch, uncounted, and the batch carries on. `0`
+  keeps the old behaviour (the batch waits).
+- **A given-up album goes straight back to its stack and cools off** for 1h, then 6h, then
+  24h before this box selects it again; one more give-up moves it to `.pn-failed`. It used
+  to sit in the claim slot until the end of Pull and then be skipped for 14 days.
+- **Counters from 2.50.x** no longer exclude their albums: an album skipped for a spent
+  retry budget is selectable again at the first Assemble, and its next give-up starts the
+  ladder. `pn-pipeline.ps1 retry -Source <name>` clears one source's counters outright.
+- **Every Assemble poll stays fast** however many albums are cooling: one read of the
+  counters instead of a check per album.
+- `status` shows albums cooling off and sources the batch has found down.
+- **Every decision says what happened, why, and what happens next** — one line shaped
+  `what; cause: ...; next: ...` under its own event (`attempt`, `not-charged`, `outage`,
+  `cede`, `giveup`, `pn-failed`, `release`, `cooloff`, `operator`), and each Pull pass ends
+  with a `pass summary:` line. `pn-pipeline.ps1 trace -Album <path>` or `-Source <name>`
+  prints one album's or source's history across days. Lines that read `(attempt N)` under
+  the `pull` event are now `attempt` lines; anything grepping for the old text needs updating.
+
 **Upgrading to 2.50.6.** Nothing to do. One fix:
 
 - **Platinum Notes is maximised before every click.** The click points are fixed offsets

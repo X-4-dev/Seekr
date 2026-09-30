@@ -655,8 +655,17 @@ on the stacks.
 - **Release.** Any box returns another box's claims once they have been untouched for
   `ClaimReleaseMinutes`. That is safe at any moment, because ownership is decided at commit;
   the setting trades wasted transfer against held space.
-- **Failures.** An album no box can pull goes to `<CompletedPath>/.pn-failed/<date>/` and is
-  deleted after `StackFailedRetentionDays`.
+- **Failures (2.51.0).** A failed pull is charged to an album only when the stack answered
+  about that album, or when the stack still answers its claim touch. A stack that is down
+  (its claim touch unanswered, its claim route unreachable, or its transfer threw) sits out
+  the rest of the pass and costs its albums nothing; if it is still down
+  `SourceDownCedeMinutes` (default 30, `0` = never) after this batch first found it down, its
+  remaining albums are **ceded** out of the batch, uncounted, and the batch carries on. When a
+  batch gives up on an album (`MaxTransientAttempts` charged failures), its claim is released
+  at once and it **cools off** for 1h, then 6h, then 24h (`PullCoolOffHours`) before this box
+  selects it again; one more give-up moves it to `<CompletedPath>/.pn-failed/<date>/`.
+  `.pn-failed` is deleted after `StackFailedRetentionDays`; `0` keeps it for examination.
+  `pn-pipeline.ps1 retry -Source <name>` clears one stack's cool-offs after a known outage.
 - **A stack that refuses claims** is left out of the batch, so the other stacks fill it. It is
   refused when the stack lacks the shell tools claims need, when another box's token owns this
   box's `PipelineName` there, or when a claim on it copied instead of renaming. The first two are
@@ -794,8 +803,38 @@ Two habits the suite depends on, worth keeping when adding tests:
 
 ## Troubleshooting
 
+### Tracing what happened
+
+Since 2.51.0 every decision the Pull failure handling makes is ONE log line shaped
+
+    <what happened>; cause: <the evidence>; next: <consequence, and when it is looked at again>
+
+under its own event, so filtering the log by event shows everything one mechanism did:
+
+| Event | When | Album column |
+| --- | --- | --- |
+| `attempt` | A failure is charged to an album (attempt n of `MaxTransientAttempts`) | yes |
+| `not-charged` | A failure is NOT charged because its stack is down | yes |
+| `outage` | A stack is found DOWN; is still down at the end of a pass; is UP again | no |
+| `cede` | A stack down past `SourceDownCedeMinutes` is ceded out of the batch (a summary line, then one per album) | summary no, per album yes |
+| `giveup` | A batch gives up on an album: which give-up of the ladder, the release outcome, the not-before time | yes |
+| `pn-failed` | A give-up past the ladder moves the album to `.pn-failed` (or could not) | yes |
+| `release` | A claim release that could not land earlier landed, or is still pending (once per album) | yes |
+| `cooloff` | Selection skipped cooling albums on a stack; logged only when the count changes | no |
+| `operator` | `retry -Source`, `-Album` or `-Batch` changed state | as applicable |
+
+One album's or one stack's whole history, oldest first, across the daily logs:
+
+    .\pn-pipeline.ps1 trace -Album 'Artist\Album'
+    .\pn-pipeline.ps1 trace -Source <name> -Days 2
+
+Rule of thumb: the last `pull` line of a pass, `pass summary: ...`, says what the pass did and
+why the batch is or is not still in Pull.
+
 | Symptom                                         | Cause                                           | Fix                                                                 |
 | ----------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------- |
+| `WARN cede ceded N album(s) from '<src>' out of this batch` | That stack was down longer than `SourceDownCedeMinutes` | Nothing to do: its albums are back on the stack, uncounted, for any pipeline. If it stays down, fix the stack |
+| `status` shows `Cooling  N album(s) cooling off after failed pulls` | A batch gave up on those albums; each waits out its cool-off (1h, 6h, 24h) before this box selects it again | Nothing to do. After a known outage, `.\pn-pipeline.ps1 retry -Source <name>` clears that stack's cool-offs at once |
 | "Another PnPipeline watcher is already running" | The mutex is held                               | Check for a second `powershell.exe` running the watcher             |
 | Systemic stop: "no outputs found"               | PN's output folder or mirroring setting changed | Fix PN's settings so they match `PnOutputDir`, then re-enable       |
 | "NOT gathered from: cannot claim: the claim capability probe got no answer (...)" | The session to that source failed before the probe could run, or its reply was cut short | Read the text in brackets: `Authentication failed` = PN's key is not authorised there; a host-key error = the declared fingerprint is wrong; `the reply carried no PN_CAP_DONE` = the server's shell mangled the command. Asked again at every Assemble, never given up on |
