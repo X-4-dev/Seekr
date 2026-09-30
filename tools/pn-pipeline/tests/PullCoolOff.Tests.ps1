@@ -174,3 +174,70 @@ Describe 'Selection skips cooling albums, through the index' {
         $lines[1].Message | Should -Match '^skipped 2 album'
     }
 }
+
+Describe 'The cool-off index stays cheap (spec F)' {
+    <#
+        MEASURED 2026-09-30 through Import-PowerShellDataFile: ~2 ms per counter file (10:
+        27 ms, 60: 123 ms, 300: 604 ms), and it was built once PER SOURCE per poll. The
+        counter files are written by Save-PnAttemptTable in one fixed shape, so they are
+        read as text, and the index is built once per selection.
+    #>
+    BeforeEach {
+        $script:cfg = @{ StateDir = (Join-Path $TestDrive ('f' + [guid]::NewGuid().ToString('n').Substring(0, 6))); PullCoolOffHours = @(1, 6, 24) }
+        New-Item -ItemType Directory -Path $script:cfg.StateDir -Force | Out-Null
+    }
+
+    It 'reads the counter files as text, never through the PowerShell parser' {
+        $n = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            foreach ($i in 1..3) { $null = Set-PnPullGiveUp -Config $c -Key "pull|stack1|A$i\Album" -Release 't2b200' }
+            Mock Import-PowerShellDataFile { throw 'the index must not parse counter files as PowerShell' }
+            (Get-PnPullCoolOffIndex -Config $c).Count
+        }
+        $n | Should -Be 3
+    }
+
+    It 'reads back a key holding an apostrophe and a typographic quote exactly' {
+        # U+2019 closes a '...' string for the tokenizer, so Save-PnAttemptTable escapes it
+        # by doubling, like the ASCII quote (2026-09-25). The text reader must undo both.
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $rel = 'O''Brien\Al' + [char]0x2019 + 'Tarba'
+            $null = Set-PnPullGiveUp -Config $c -Key (Get-PnPullAttemptKey -Source 'stack1' -RelPath $rel) -Release 't2b200'
+            $idx = Get-PnPullCoolOffIndex -Config $c
+            Test-PnPullCoolingOff -Index $idx -Source 'stack1' -RelPath $rel -TrackCount 2 -Bytes 200
+        }
+        $r | Should -BeTrue
+    }
+
+    It 'skips a torn counter file instead of failing the selection' {
+        $n = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $null = Set-PnPullGiveUp -Config $c -Key 'pull|stack1|Good\Album' -Release 't2b200'
+            [IO.File]::WriteAllText((Join-Path $c.StateDir 'attempts-pull_stack1_Torn-00000000.psd1'), "@{`n    Key = 'pull|stack1|Torn`n")
+            (Get-PnPullCoolOffIndex -Config $c).Count
+        }
+        $n | Should -Be 1
+    }
+
+    It 'is built once per selection, not once per source' {
+        $calls = InModuleScope PnPipeline -Parameters @{ d = (Join-Path $TestDrive 'once') } {
+            param($d)
+            . "$PSScriptRoot\ClaimTestHelpers.ps1"
+            $s1 = Join-Path $d 's1'; $s2 = Join-Path $d 's2'; $s3 = Join-Path $d 's3'
+            foreach ($s in $s1, $s2, $s3) { New-PnTestAlbum -Path (Join-Path $s 'A\Album') }
+            $c = @{ StateDir = (Join-Path $d 'state'); LogDir = (Join-Path $d 'logs'); BatchTargetTracks = 500; BatchMaxGB = 60
+                    MaxTransientAttempts = 3; PullCoolOffHours = @(1, 6, 24)
+                    Sources = @(@{ Name = 's1'; CompletedPath = $s1; LocalCompletedRoot = $s1 },
+                                @{ Name = 's2'; CompletedPath = $s2; LocalCompletedRoot = $s2 },
+                                @{ Name = 's3'; CompletedPath = $s3; LocalCompletedRoot = $s3 }) }
+            New-Item -ItemType Directory -Path $c.StateDir, $c.LogDir -Force | Out-Null
+            $script:indexBuilds = 0
+            Mock Get-PnPullCoolOffIndex { $script:indexBuilds++; @{} }
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try { $null = Get-PnBatchSelection -Config $c -TransferSet $set } finally { $set.Dispose() }
+            $script:indexBuilds
+        }
+        $calls | Should -Be 1
+    }
+}

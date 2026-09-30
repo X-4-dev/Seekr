@@ -282,6 +282,53 @@ function Set-PnPullGiveUp {
     return [PSCustomObject]@{ GiveUps = $g; Exhausted = $exhausted; Hours = [double]$hours; NotBeforeUtc = $notBefore }
 }
 
+# The counter-file reader's pieces, built ONCE per session (see ConvertFrom-PnAttemptText).
+# From code points: this file has no BOM, so Windows PowerShell 5.1 reads it as ANSI and a
+# literal curly quote here would arrive as three garbage characters.
+$script:PnQuoteChars = [char[]]@([char]0x27, [char]0x2018, [char]0x2019, [char]0x201A, [char]0x201B)
+$script:PnAttemptLineRx = & {
+    $quotes = -join $script:PnQuoteChars
+    $q = "[$quotes]"
+    [regex]::new("^\s*(\w+)\s*=\s*(?:$q((?:[^$quotes]|$q$q)*)$q|(-?\d+))\s*$", [System.Text.RegularExpressions.RegexOptions]::Compiled)
+}
+$script:PnQuotePairRx = [regex]::new("([$(-join $script:PnQuoteChars)])\1", [System.Text.RegularExpressions.RegexOptions]::Compiled)
+
+function ConvertFrom-PnAttemptText {
+    <#
+        A counter file read as TEXT, in the one shape Save-PnAttemptTable writes: '@{', then
+        one `name = 'string'` or `name = <int>` per line, then '}'. $null for anything else
+        -- a torn write, a hand edit -- which the caller skips.
+
+        WHY NOT Import-PowerShellDataFile. It runs the PowerShell parser, MEASURED 2026-09-30
+        at ~2 ms per file (60 counters: 123 ms; 300: 604 ms), and the cool-off index reads
+        every counter on every Assemble poll and every `status`. A plain function, no
+        pipeline and precompiled regexes, because in 5.1 the per-call overhead of an
+        advanced function and a pipeline cost more than the parse itself (a first text
+        version with both still spent ~1 ms per file). MEASURED after, same box, whole index:
+        60 cooling counters 29 ms, 300 counters 114 ms (was 123 and 604) -- and built once
+        per selection now, not once per source.
+
+        THE QUOTES. Save-PnAttemptTable escapes with EscapeSingleQuotedStringContent, which
+        DOUBLES every character the tokenizer treats as a single quote: the ASCII one and
+        U+2018..U+201B (2026-09-25, an album named Al<U+2019>Tarba). Undone here the same way.
+    #>
+    param([AllowNull()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $null }
+    $body = $Text.Trim([char[]]@([char]0xFEFF, ' ', "`t", "`r", "`n"))
+    if ($body.Length -lt 3 -or -not $body.StartsWith('@{') -or -not $body.EndsWith('}')) { return $null }
+    $t = @{}
+    foreach ($line in $body.Substring(2, $body.Length - 3).Split("`n")) {
+        if ($line.Trim().Length -eq 0) { continue }
+        $m = $script:PnAttemptLineRx.Match($line.TrimEnd("`r"))
+        if (-not $m.Success) { return $null }
+        if ($m.Groups[3].Success) { $t[$m.Groups[1].Value] = [int]$m.Groups[3].Value; continue }
+        $v = $m.Groups[2].Value
+        if ($v.IndexOfAny($script:PnQuoteChars) -ge 0) { $v = $script:PnQuotePairRx.Replace($v, '$1') }
+        $t[$m.Groups[1].Value] = $v
+    }
+    return $t
+}
+
 function Get-PnPullCoolOffIndex {
     <#
         Every album cooling off right now: "<Key>|<Release>" -> NotBefore (UTC). ONE read of
@@ -301,11 +348,19 @@ function Get-PnPullCoolOffIndex {
     if ([string]::IsNullOrWhiteSpace($dir) -or -not (Test-Path -LiteralPath $dir)) { return $idx }
     $nowUtc = $Now.ToUniversalTime()
     foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter 'attempts-*.psd1' -File -ErrorAction SilentlyContinue)) {
-        $t = $null
-        try { $t = Import-PowerShellDataFile -LiteralPath $f.FullName } catch { continue }
+        $text = $null
+        try { $text = [System.IO.File]::ReadAllText($f.FullName) } catch { continue }
+        # Most counters are not cooling (a failure or two, no give-up yet): skip them unparsed.
+        if ($text.IndexOf('NotBefore', [StringComparison]::Ordinal) -lt 0) { continue }
+        $t = ConvertFrom-PnAttemptText -Text $text
         if ($null -eq $t -or -not $t.ContainsKey('NotBefore') -or -not $t.ContainsKey('Key')) { continue }
-        $nb = ConvertFrom-PnManifestTime -Text ([string]$t['NotBefore'])
-        if ($null -eq $nb -or $nb -le $nowUtc) { continue }
+        # Inline, as ConvertFrom-PnManifestTime reads it: a function call per file is most of
+        # the cost in 5.1.
+        $nb = [datetime]::MinValue
+        if (-not [datetime]::TryParse([string]$t['NotBefore'], [Globalization.CultureInfo]::InvariantCulture,
+                                      [Globalization.DateTimeStyles]::RoundtripKind, [ref]$nb)) { continue }
+        $nb = $nb.ToUniversalTime()
+        if ($nb -le $nowUtc) { continue }
         $idx["$([string]$t['Key'])|$([string]$t['Release'])"] = $nb
     }
     return $idx

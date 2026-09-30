@@ -241,6 +241,9 @@ function Get-PnBatchSelection {
     # Every source's candidates, with what the merge sorts on.
     $candidates  = New-Object System.Collections.ArrayList
     $sourceIndex = 0
+    # ONE cool-off index for the whole selection (spec F), not one per source: each build
+    # reads every counter file, and a fleet lists every source on every poll.
+    $coolOff = Get-PnPullCoolOffIndex -Config $Config
 
     foreach ($name in @($TransferSet.SourceNames())) {
         $sourceIndex++
@@ -266,7 +269,7 @@ function Get-PnBatchSelection {
         try {
             $t = $TransferSet.Source($name)
             $picked = Get-PnSourceSelection -Config $Config -Transfer $t -Source $name `
-                                            -OnProgress $OnProgress `
+                                            -OnProgress $OnProgress -CoolOff $coolOff `
                                             -TracksSoFar $TracksSoFar -BytesSoFar $BytesSoFar
         }
         catch {
@@ -509,8 +512,12 @@ function Get-PnSourceSelection {
         # What earlier sources already contributed, so this one fills the REMAINDER of
         # the batch rather than a fresh budget of its own.
         [Parameter()][int]$TracksSoFar = 0,
-        [Parameter()][long]$BytesSoFar = 0
+        [Parameter()][long]$BytesSoFar = 0,
+        # The cool-off index Get-PnBatchSelection built once for every source; built here
+        # when a caller passes none.
+        [AllowNull()][hashtable]$CoolOff = $null
     )
+    if ($null -eq $CoolOff) { $CoolOff = Get-PnPullCoolOffIndex -Config $Config }
 
     # PSObject.Methods rather than a required method: the Local seam does not implement
     # this, and neither does any test fake written before it existed.
@@ -551,7 +558,7 @@ function Get-PnSourceSelection {
         # returned as Listed, and Get-PnBatchSelection's EmptySources reads it to decide
         # whether a departed stack is empty. Reassigning it here would read a stack whose
         # remainder is all unstageable as empty and retire it.
-        $cooling    = Get-PnPullCoolOffIndex -Config $Config
+        $cooling    = $CoolOff
         $beforeCool = @($albums).Count
         if ($cooling.Count -gt 0) {
             $albums = @($albums | Where-Object {
@@ -609,7 +616,7 @@ function Get-PnSourceSelection {
         }
     }
 
-    $walk = Get-PnBoundedBatchUnit -Config $Config -Transfer $Transfer -Source $Source `
+    $walk = Get-PnBoundedBatchUnit -Config $Config -Transfer $Transfer -Source $Source -CoolOff $CoolOff `
                                    -OnProgress $OnProgress `
                                    -TracksSoFar $TracksSoFar -BytesSoFar $BytesSoFar
     return [PSCustomObject]@{
@@ -664,7 +671,9 @@ function Get-PnBoundedBatchUnit {
         # What earlier sources already contributed. The stop conditions below measure the
         # WHOLE batch, not this source's share of it.
         [Parameter()][int]$TracksSoFar = 0,
-        [Parameter()][long]$BytesSoFar = 0
+        [Parameter()][long]$BytesSoFar = 0,
+        # See Get-PnSourceSelection: built here only when a caller passes none.
+        [AllowNull()][hashtable]$CoolOff = $null
     )
 
     $targetTracks = [int]$Config.BatchTargetTracks
@@ -677,7 +686,7 @@ function Get-PnBoundedBatchUnit {
     $scanned = 0
 
     # Built once, not once per album. See Get-PnPullCoolOffIndex.
-    $cooling = Get-PnPullCoolOffIndex -Config $Config
+    $cooling = $(if ($null -ne $CoolOff) { $CoolOff } else { Get-PnPullCoolOffIndex -Config $Config })
     # Cooling albums skipped so far, for the cooloff line. SO FAR: the walk stops once the
     # batch is full, so this is a lower bound -- still the right trigger for the line,
     # which only says that a source's cooling albums changed.
