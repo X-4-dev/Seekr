@@ -1099,6 +1099,22 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   with a `pass summary:` line. `pn-pipeline.ps1 trace -Album <path>` or `-Source <name>`
   prints one album's or source's history across days. Lines that read `(attempt N)` under
   the `pull` event are now `attempt` lines; anything grepping for the old text needs updating.
+- **A stack found down is not asked again before that Pull pass ends.** Its claims stay held,
+  with a `release` line saying how many, until the next Pull pass or the next Assemble finds
+  it answering; another pipeline's reaper takes an idle one after `ClaimReleaseMinutes`.
+  Before, the end of Pull spent another connect timeout on it.
+- **Expect slow Pull passes while a stack is down, not a stuck watcher.** Measured on box1
+  with `SshTimeoutSeconds` 30: the pass in which a box dies mid-transfer took 5-8 min
+  (stalled transfers wait out WinSCP's timeouts); each claim call costs ~24 s to a box that
+  drops connections and ~3 min to one that accepts them and never answers (an overloaded
+  sshd). The batch is still ceded on time, and every pass still ends with its
+  `pass summary:` line -- a pass with none means something threw; check the log.
+- **Two probes check the outage path against the real WinSCP code,** run by hand under 5.1:
+  `verify-dead-stack.ps1` needs no server (it points at addresses that never answer);
+  `verify-midtransfer-death.ps1 -SshHost ... -RemoteHome /home/<user>` drives a real stack
+  through a local relay that goes silent mid-transfer, inside a `pn-deadtest-*` scratch
+  folder it removes. From Git Bash, set `MSYS_NO_PATHCONV=1` first, or `-RemoteHome` is
+  rewritten into a Windows path (the script refuses it).
 
 **Upgrading to 2.50.6.** Nothing to do. One fix:
 
