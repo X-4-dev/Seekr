@@ -215,6 +215,54 @@ function Get-PnDecisionLine {
              Where-Object { $null -ne $_ -and (-not $Event -or $_.Event -eq $Event) -and (-not $Album -or $_.Album -eq $Album) })
 }
 
+function Get-PnLogTrail {
+    <#
+        Spec H: everything the log says about one album or one source, oldest first, across
+        the daily files. 2026-09-30 needed a grep per day and a guess at which words to grep
+        for; this is one command. Album matches the Album column; Source matches the quoted
+        name every PN line uses ('<source>') or a per-stack counter key -- quoted, so
+        'ovf-1' does not match 'ovf-10'.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [AllowEmptyString()][string]$Album = '', [AllowEmptyString()][string]$Source = '',
+        [ValidateRange(1, 400)][int]$Days = 7
+    )
+    if (-not (Test-Path -LiteralPath $Config.LogDir)) { return @() }
+    $cut = (Get-Date).Date.AddDays(-($Days - 1))
+    # The .fallback stem: the file Write-PnLog writes when the main one is locked.
+    $files = @(Get-ChildItem -LiteralPath $Config.LogDir -Filter 'pipeline-*.log' -File -ErrorAction SilentlyContinue | Where-Object {
+        $d = [datetime]::MinValue
+        $stem = $_.BaseName -replace '^pipeline-', '' -replace '\.fallback$', ''
+        [datetime]::TryParseExact($stem, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$d) -and $d -ge $cut
+    })
+    $quoted = "'$Source'"
+    $key    = "pull|$Source|"
+    # Seq breaks ties: the stamp has one-second resolution, a give-up writes its attempt,
+    # giveup and release lines inside one second, and 5.1's Sort-Object is NOT stable
+    # (7 added -Stable for that reason). Files by name = by day, then file order.
+    $seq = 0
+    $files = @($files | Sort-Object Name)
+    $out = foreach ($f in $files) {
+        foreach ($raw in @(Get-Content -LiteralPath $f.FullName -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+            $r = ConvertFrom-PnLogLine -Line $raw
+            if ($null -eq $r) { continue }
+            $hit = $false
+            if ($Album -and [string]::Equals([string]$r.Album, $Album, [StringComparison]::OrdinalIgnoreCase)) { $hit = $true }
+            if ($Source -and ($r.Message.IndexOf($quoted, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                              $r.Message.IndexOf($key, [StringComparison]::OrdinalIgnoreCase) -ge 0)) { $hit = $true }
+            if (-not $hit) { continue }
+            $r | Add-Member -NotePropertyName Line -NotePropertyValue ($raw -replace "`t", '  ') -Force
+            $r | Add-Member -NotePropertyName Seq -NotePropertyValue ($seq++) -Force
+            $r
+        }
+    }
+    # Stamp is $null for a line whose time will not parse; those sort first, which is fine.
+    # The sort only matters to interleave a day's .fallback file with its main file.
+    return @(@($out) | Sort-Object -Property Stamp, Seq)
+}
+
 function Invoke-PnLogPrune {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
