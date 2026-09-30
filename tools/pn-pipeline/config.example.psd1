@@ -238,6 +238,18 @@
     # PullChunkGB              = 10
     # Albums no pipeline could pull wait in <CompletedPath>/.pn-failed this long.
     # StackFailedRetentionDays = 7
+    # .pn-failed entries are deleted after StackFailedRetentionDays. Set it to 0 to keep
+    # them for ever, e.g. to examine what failed; `pn-pipeline.ps1 claims` lists them.
+    #
+    # A source that has not answered for SourceDownCedeMinutes is ceded out of the batch
+    # in flight -- its albums go back for any pipeline, uncounted -- so a dead box cannot
+    # hold a batch. 0 = never cede (the batch waits for it). Reloads live.
+    # SourceDownCedeMinutes    = 30
+    #
+    # After a batch gives up on an album (MaxTransientAttempts failed pulls), it cools off
+    # for the next number of hours in this list before any batch on this box selects it
+    # again. One give-up past the end of the list moves it to .pn-failed. Reloads live.
+    # PullCoolOffHours         = @(1, 6, 24)
 
     StallTimeoutSeconds  = 180
     PnBatchCeilingHours  = 12
