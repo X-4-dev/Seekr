@@ -316,7 +316,7 @@ Describe 'The WinSCP seam honours a pinned scan session' {
             param([string]$Cmd)
             $this.Tries++
             # find itself is perfectly capable here; only the source path is absent.
-            if ($Cmd -match '/dev/null') {
+            if ($Cmd -match '^find /dev/null') {
                 return [PSCustomObject]@{ ExitCode = 0; ErrorOutput = ''; Output = "PN_CAP_OK`n" }
             }
             return [PSCustomObject]@{
@@ -339,7 +339,8 @@ Describe 'The WinSCP seam honours a pinned scan session' {
         $sess | Add-Member -MemberType NoteProperty -Name Present -Value $false
         $sess | Add-Member -MemberType ScriptMethod -Name ExecuteCommand -Value {
             param([string]$Cmd)
-            if ($Cmd -match '/dev/null') {
+            # ^find: the listing itself mentions /dev/null too (its keep-alive's redirects).
+            if ($Cmd -match '^find /dev/null') {
                 return [PSCustomObject]@{ ExitCode = 0; ErrorOutput = ''; Output = "PN_CAP_OK`n" }
             }
             if (-not $this.Present) {
@@ -383,7 +384,7 @@ Describe 'The WinSCP seam honours a pinned scan session' {
         $sess | Add-Member -MemberType ScriptMethod -Name ExecuteCommand -Value {
             param([string]$Cmd)
             $this.Tries++
-            if ($Cmd -match '/dev/null') { throw 'Session has unexpectedly closed' }
+            if ($Cmd -match '^find /dev/null') { throw 'Session has unexpectedly closed' }
             return [PSCustomObject]@{ ExitCode = 0; ErrorOutput = ''; Output = "1|10|1755000000|/completed/A/Al" }
         } -Force
 

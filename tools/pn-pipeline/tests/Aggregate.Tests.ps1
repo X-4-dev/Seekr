@@ -67,6 +67,14 @@ Describe 'Get-PnSourceInventoryCommand' {
         $cmd | Should -Not -Match '\bexit\b'
     }
 
+    It 'keeps the channel talking every 10 seconds while find runs' {
+        # WinSCP gives up on a channel silent for SshTimeoutSeconds (30 by default), and
+        # awk says nothing until find has finished.
+        $cmd = InModuleScope PnPipeline { Get-PnSourceInventoryCommand -Root '/completed' }
+        $cmd | Should -Match 'while sleep 10 '
+        $cmd | Should -Match 'echo PN_TICK'
+    }
+
     It 'marks the end of its own output, so a truncated reply is detectable' {
         # ExecuteCommand buffers the whole reply; a listing that arrives cut short would
         # otherwise look like a smaller but perfectly healthy source.

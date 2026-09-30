@@ -51,6 +51,44 @@ Describe 'Executed in bash' -Skip:$script:NoBash {
         $out | Should -Match 'PN_FILES 2'
     }
 
+    It 'keeps a slow command talking, and never lets a tick into its rows' {
+        # MEASURED 2026-09-30 on a storagebox at load ~190: the listing's find ran 115-120s
+        # server-side, and awk prints nothing until END, so WinSCP heard nothing for 30s,
+        # reported "Host is not communicating" and gave up at ~95s. The ticks keep the
+        # channel talking; the rows are held until the ticker has stopped, so a tick can
+        # never land inside one (awk writes in blocks).
+        $body = "sleep 3; for i in `$(seq 1 2000); do printf '%d|1|1.0|/r/A%d\n' `$i `$i; done; echo 'PN_FILES 2000'"
+        $cmd  = InModuleScope PnPipeline -Parameters @{ b = $body } { param($b) Get-PnKeepAliveCommand -Body $b -TickSeconds 1 }
+        # The harness sends stderr to /dev/null; this puts it in a file we can read instead.
+        $errWin = Join-Path $TestDrive 'keepalive.err'
+        $r    = $script:sess.ExecuteCommand("{ $cmd`n} 2>'$(ConvertTo-PnMsysPath -Path $errWin)'")
+        $r | Add-Member NoteProperty ErrorOutput ([IO.File]::ReadAllText($errWin)) -Force
+        $lines = @(([string]$r.Output) -split "`r?`n" | Where-Object { $_ })
+        $ticks = @($lines | Where-Object { $_ -eq 'PN_TICK' })
+        $ticks.Count | Should -BeGreaterOrEqual 2 -Because 'a 3s command with a 1s tick must be heard from'
+        $firstRow = [array]::IndexOf($lines, '1|1|1.0|/r/A1')
+        $lastTick = [array]::LastIndexOf($lines, 'PN_TICK')
+        $lastTick | Should -BeLessThan $firstRow -Because 'every tick comes before the first row'
+        @($lines | Where-Object { $_ -match '^\d+\|1\|1\.0\|/r/A\d+$' }).Count | Should -Be 2000 -Because 'no row is damaged'
+        $lines[-2] | Should -Be 'PN_FILES 2000'
+        $lines[-1] | Should -Be 'PN_OK'
+        ([string]$r.ErrorOutput).Trim() | Should -Be '' -Because 'a killed ticker must not print "Terminated", which Assemble logs as a WARN'
+    }
+
+    It 'the listing still parses the same albums with the keep-alive around it' {
+        $cmd = InModuleScope PnPipeline -Parameters @{ r = $script:root } { param($r) Get-PnSourceInventoryCommand -Root $r }
+        $cmd | Should -Match 'PN_TICK'
+        $out = $script:sess.ExecuteCommand($cmd).Output
+        $out | Should -Match '(^|\n)PN_OK'
+        @(InModuleScope PnPipeline -Parameters @{ o = $out; r = $script:root } {
+            param($o, $r) ConvertFrom-PnFindAggregate -Output $o -Root $r }).Count | Should -Be 1
+    }
+
+    It 'a missing root is still PN_NO_ROOT, with no ticker started' {
+        $cmd = InModuleScope PnPipeline -Parameters @{ r = ($script:root + '/nope') } { param($r) Get-PnSourceInventoryCommand -Root $r }
+        ([string]$script:sess.ExecuteCommand($cmd).Output).Trim() | Should -Be 'PN_NO_ROOT'
+    }
+
     It 'sweeps empty directories everywhere except under .pn-*' {
         $cmd = InModuleScope PnPipeline -Parameters @{ r = $script:root } { param($r) Get-PnSweepCommand -Root $r }
         $null = $script:sess.ExecuteCommand($cmd)

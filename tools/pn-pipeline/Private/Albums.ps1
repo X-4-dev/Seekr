@@ -550,7 +550,32 @@ function Get-PnSourceInventoryCommand {
              "\( $names \) -printf 'A|%s|%T@|%h\n' -o " +
              "-type f -printf 'F|%s|%T@|%h\n'")
 
-    return "if [ -d $quoted ]; then $find | $awk; echo PN_OK; else echo PN_NO_ROOT; fi"
+    return "if [ -d $quoted ]; then $(Get-PnKeepAliveCommand -Body "$find | $awk"); else echo PN_NO_ROOT; fi"
+}
+
+function Get-PnKeepAliveCommand {
+    <#
+        Runs Body with a PN_TICK line every TickSeconds until it finishes, then prints Body's
+        output and PN_OK.
+
+        MEASURED 2026-09-30 on an overflow storagebox at load ~190: the listing's find took
+        115-120s server-side. awk prints nothing until END, so WinSCP heard nothing for
+        SshTimeoutSeconds (30), reported "Host is not communicating" and gave up at ~95s --
+        on every listing while the host was busy. The ticks keep the channel talking.
+
+        Body's output is HELD in a variable until the ticker has stopped. Printed as it
+        came, a tick could land inside a row, because awk writes in blocks, not lines.
+        ConvertFrom-PnFindAggregate skips every PN_* line, so ticks cost nothing there.
+
+        The ticker's sleep has its own stdio: an orphaned sleep still holding stdout would
+        keep an exec channel open for up to TickSeconds after the command ended. Killing
+        it prints nothing on stderr, which Assemble would otherwise log as a WARN on every
+        listing (checked in bash and sh). Body's own stderr is untouched.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Body, [ValidateRange(1, 3600)][int]$TickSeconds = 10)
+    return ("( while sleep $TickSeconds </dev/null >/dev/null 2>&1; do echo PN_TICK; done ) & pn_k=`$!; " +
+            "pn_o=`$($Body); kill `$pn_k 2>/dev/null; wait `$pn_k 2>/dev/null; printf '%s\n' `"`$pn_o`"; echo PN_OK")
 }
 
 function Get-PnSweepCommand {

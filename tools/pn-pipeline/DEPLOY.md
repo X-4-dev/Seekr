@@ -1075,6 +1075,16 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.50.4.** Nothing to do. One fix:
+
+- **A slow listing is no longer given up on.** On 2026-09-30 an overflow storagebox under
+  load (load average ~190) took 115-120s to run the listing's `find`. The listing prints
+  nothing until `find` finishes, so WinSCP heard nothing for `SshTimeoutSeconds`, reported
+  "Host is not communicating for 30 seconds" and gave up at about 95s, falling back to the
+  walk every time. The listing now prints a `PN_TICK` line every 10 seconds while it runs.
+  The album rows are held back until the ticks stop, so a tick never lands inside one.
+  `diagnose-gather.ps1` sends the same command, so it benefits too.
+
 **Upgrading to 2.50.3.** Nothing to do. Three fixes, all from 2026-09-30, when both
 pipelines claimed every album on the two overflow storageboxes and then could not pull one:
 
