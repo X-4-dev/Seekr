@@ -1,0 +1,257 @@
+<#
+    Pull and an outage (spec A, B, C). A dead link must cost no album an attempt; a source
+    down longer than SourceDownCedeMinutes is ceded out of the batch so it cannot hold it;
+    a release that did not land is retried every pass.
+#>
+BeforeAll {
+    Import-Module "$PSScriptRoot\..\PnPipeline.psd1" -Force
+    . "$PSScriptRoot\ClaimTestHelpers.ps1"
+
+    function New-OutageConfig {
+        param([string]$Root, [int]$CedeMinutes = 30)
+        $cfg = @{
+            Root = $Root
+            BatchesDir = (Join-Path $Root 'batches'); FailedDir = (Join-Path $Root 'failed')
+            StateDir = (Join-Path $Root 'state'); LogDir = (Join-Path $Root 'logs')
+            PnInputDir = (Join-Path $Root 'in'); PnOutputDir = (Join-Path $Root 'out')
+            NtfyUrl = ''; BatchTargetTracks = 500; BatchMaxGB = 60; DiskMarginGB = 0
+            MaxTransientAttempts = 3; CleanEmptySourceDirs = $true; MaxAlbumDisambiguation = 20
+            PipelineName = 'pnA'; ClaimReleaseMinutes = 30; PullChunkGB = 0.0000001; StackFailedRetentionDays = 7
+            SourceDownCedeMinutes = $CedeMinutes; PullCoolOffHours = @(1, 6, 24)
+        }
+        $s1 = Join-Path $Root 'stack1'; $s2 = Join-Path $Root 'stack2'
+        $cfg['Sources'] = @(@{ Name = 'stack1'; CompletedPath = $s1; LocalCompletedRoot = $s1 },
+                            @{ Name = 'stack2'; CompletedPath = $s2; LocalCompletedRoot = $s2 })
+        $dest = Join-Path $Root 'dest'
+        $cfg['Destination'] = @{ MusicDownloadPath = $dest; LocalMusicDownloadRoot = $dest }
+        foreach ($d in @($cfg.BatchesDir, $cfg.FailedDir, $cfg.StateDir, $cfg.LogDir, $cfg.PnInputDir, $cfg.PnOutputDir, $s1, $s2, $dest)) {
+            New-Item -ItemType Directory -Path $d -Force | Out-Null
+        }
+        foreach ($i in 1..2) { New-PnTestAlbum -Path (Join-Path $s1 "Down$i\Album") }
+        New-PnTestAlbum -Path (Join-Path $s2 'Up1\Album')
+        return $cfg
+    }
+
+    # Called INSIDE InModuleScope, so they are defined in the module's scope: a function from
+    # this BeforeAll is not visible there.
+    InModuleScope PnPipeline {
+    # stack1's link is dead for transfers and touches; claims and releases still work on disk.
+    function script:Set-DeadLink {
+        param($Set)
+        $t = $Set.Source('stack1')
+        $t | Add-Member ScriptMethod PullAlbums {
+            param($Items, $OnItemDone, $OnPoll)
+            @(@($Items) | ForEach-Object { [PSCustomObject]@{ RelPath = $_.RelPath; Key = $_.RelPath; Success = $false; Reason = 'link down' } })
+        } -Force
+        $t | Add-Member ScriptMethod TouchClaim { param($Name, $BatchId) $false } -Force
+    }
+
+    function script:Get-Attempts {
+        param($Cfg, $Manifest)
+        $h = @{}
+        foreach ($a in @($Manifest.Albums)) {
+            $h[($a.RelPath -split '\\')[0]] = Get-PnAttempt -Config $Cfg -Key (Get-PnPullAttemptKey -Source $a.Source -RelPath $a.RelPath) `
+                -Phase 'pull' -Release (Get-PnAlbumRelease -TrackCount ([int]$a.TrackCount) -Bytes ([long]$a.Bytes))
+        }
+        return $h
+    }
+    }
+}
+
+Describe 'A dead link inside the budget' {
+    It 'costs no album an attempt, records when the source went down, and holds the batch' {
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 'o1')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                Set-DeadLink -Set $set
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m; Attempts = (Get-Attempts -Cfg $c -Manifest $m)
+                                   Since = (Get-PnSourceDownSince -Manifest $m -Source 'stack1') }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'transient'
+        $r.Attempts['Down1'] | Should -Be 0
+        $r.Attempts['Down2'] | Should -Be 0
+        $r.Since | Should -Not -BeNullOrEmpty
+        @($r.Manifest.Albums | Where-Object { $_.Source -eq 'stack2' -and $_.Committed }).Count | Should -Be 1 -Because 'the healthy stack still pulls'
+    }
+
+    It 'says so (spec H): one DOWN line with cause and cede time, a not-charged line per album, no "still DOWN" in the pass that found it, and a pass summary' {
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 'o1log')
+        $lines = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                Set-DeadLink -Set $set
+                $null = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+            } finally { $set.Dispose() }
+            [PSCustomObject]@{
+                Outage     = @(Get-PnDecisionLine -Config $c -Event 'outage')
+                NotCharged = @(Get-PnDecisionLine -Config $c -Event 'not-charged')
+                Attempt    = @(Get-PnDecisionLine -Config $c -Event 'attempt')
+                Summary    = @(Get-PnDecisionLine -Config $c -Event 'pull' | Where-Object { $_.Message -like 'pass summary:*' })
+            }
+        }
+        $down = @($lines.Outage | Where-Object { $_.Message -like "'stack1' is DOWN*" })
+        $down.Count | Should -Be 1 -Because 'one line when the outage is found, not one per chunk'
+        $down[0].Message | Should -Match "^'stack1' is DOWN \(since \d\d:\d\d\); cause: .*claim touch.*; next: its albums sit out the rest of this pass, uncounted; ceded out of this batch at \d\d:\d\d if it has not answered by then$"
+        @($lines.Outage | Where-Object { $_.Message -like "'stack1' is still DOWN*" }).Count | Should -Be 0 -Because 'the DOWN line of this same pass already said it'
+        $lines.NotCharged.Count | Should -BeGreaterOrEqual 1
+        $lines.NotCharged[0].Album | Should -Match '^Down\d\\Album$'
+        $lines.NotCharged[0].Message | Should -Match "^a failure NOT counted against this album; cause: .+'stack1' is down: .+; next: it stays pending with its attempts untouched"
+        $lines.Attempt.Count | Should -Be 0 -Because 'nothing was charged'
+        $lines.Summary.Count | Should -Be 1
+        $lines.Summary[0].Message | Should -Match '^pass summary: 1 committed, 0 given up, 0 ceded, \d+ failure\(s\) not charged, 2 still pending; down: stack1; transient: '
+    }
+
+    It 'counts a claim route that cannot be reached as the source''s outage, not the albums''' {
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 'o2')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $set.Source('stack1') | Add-Member ScriptMethod SupportsClaims { $false } -Force
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Attempts = (Get-Attempts -Cfg $c -Manifest $m); Since = (Get-PnSourceDownSince -Manifest $m -Source 'stack1') }
+            } finally { $set.Dispose() }
+        }
+        $r.Attempts['Down1'] | Should -Be 0
+        $r.Since | Should -Not -BeNullOrEmpty
+    }
+
+    It 'clears the record when the source answers again (Review Focus 3)' {
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 'o3')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $null = Set-PnSourceDown -Manifest $m -Source 'stack1' -Why 'earlier' -Now (Get-Date).AddMinutes(-10)
+                Save-PnManifest -Config $c -Manifest $m
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m; Since = (Get-PnSourceDownSince -Manifest $m -Source 'stack1') }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'ok'
+        $r.Since | Should -BeNullOrEmpty
+        @($r.Manifest.Albums | Where-Object { $_.Status -eq 'ceded' }).Count | Should -Be 0
+        $up = InModuleScope PnPipeline -Parameters @{ c = $cfg } { param($c) @(Get-PnDecisionLine -Config $c -Event 'outage') }
+        @($up | Where-Object { $_.Message -match "^'stack1' is UP again after \d+ min down; cause: an album from it pulled and committed; next: " }).Count |
+            Should -Be 1
+    }
+}
+
+Describe 'A source down past SourceDownCedeMinutes' {
+    It 'is ceded, uncounted, its claims released, and the batch moves on' {
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 'o4')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $null = Set-PnSourceDown -Manifest $m -Source 'stack1' -Why 'earlier' -Now (Get-Date).AddMinutes(-31)
+                Save-PnManifest -Config $c -Manifest $m
+                Set-DeadLink -Set $set
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m; Attempts = (Get-Attempts -Cfg $c -Manifest $m) }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'ok' -Because 'nothing retryable is left once the dead source is ceded'
+        foreach ($n in 'Down1', 'Down2') {
+            $a = @($r.Manifest.Albums | Where-Object { $_.RelPath -like "$n*" })[0]
+            $a.Status | Should -Be 'ceded'
+            $r.Attempts[$n] | Should -Be 0
+            $a.ReleasePending | Should -Not -BeTrue -Because 'Pull''s cleanup released the slot and cleared the flag'
+            Test-Path -LiteralPath (Join-Path $cfg.Sources[0].LocalCompletedRoot "$n\Album\01.mp3") | Should -BeTrue -Because 'back on the stack for anyone'
+        }
+        $log = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c) [PSCustomObject]@{ Cede = @(Get-PnDecisionLine -Config $c -Event 'cede'); Summary = @(Get-PnDecisionLine -Config $c -Event 'pull' | Where-Object { $_.Message -like 'pass summary:*' }) }
+        }
+        $sum = @($log.Cede | Where-Object { -not $_.Album })
+        $sum.Count | Should -Be 1
+        $sum[0].Message | Should -Match "^ceded 2 album\(s\) from 'stack1' out of this batch; cause: it has not answered since \d\d:\d\d \(3\d min >= SourceDownCedeMinutes 30\); last: .+; next: the batch carries on without them"
+        @($log.Cede | Where-Object { $_.Album -like 'Down*' }).Count | Should -Be 2 -Because 'each ceded album is traceable by its own line'
+        $log.Summary[0].Message | Should -Match '2 ceded \(stack1 2\)'
+        $log.Summary[0].Message | Should -Match 'Pull is complete$'
+    }
+
+    It 'is not ceded when SourceDownCedeMinutes is 0' {
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 'o5') -CedeMinutes 0
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $null = Set-PnSourceDown -Manifest $m -Source 'stack1' -Why 'earlier' -Now (Get-Date).AddHours(-5)
+                Save-PnManifest -Config $c -Manifest $m
+                Set-DeadLink -Set $set
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'transient'
+        @($r.Manifest.Albums | Where-Object { $_.Status -eq 'ceded' }).Count | Should -Be 0
+        # A CONTINUING outage (the record predates this pass): no new DOWN line, one "still DOWN".
+        $out = InModuleScope PnPipeline -Parameters @{ c = $cfg } { param($c) @(Get-PnDecisionLine -Config $c -Event 'outage') }
+        @($out | Where-Object { $_.Message -like "'stack1' is DOWN*" }).Count | Should -Be 0
+        $still = @($out | Where-Object { $_.Message -like "'stack1' is still DOWN*" })
+        $still.Count | Should -Be 1
+        $still[0].Message | Should -Match "^'stack1' is still DOWN after 30\d min; cause: down since \d\d:\d\d; this pass: .+; next: the batch waits for it \(SourceDownCedeMinutes = 0\)$"
+    }
+}
+
+Describe 'A release that did not land (Review Focus 5)' {
+    It 'is retried at the start of the next pass and the flag cleared' {
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 'o6')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $a = @($m.Albums | Where-Object { $_.RelPath -like 'Down1*' })[0]
+                $a.Status = 'ceded'
+                Add-PnManifestProperty -Manifest $a -Name 'ReleasePending' -Value $true
+                Save-PnManifest -Config $c -Manifest $m
+                $n = Invoke-PnRetryPendingRelease -Config $c -TransferSet $set -Manifest $m
+                $again = Invoke-PnRetryPendingRelease -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Landed = $n; Again = $again; Flag = $a.ReleasePending }
+            } finally { $set.Dispose() }
+        }
+        $r.Landed | Should -Be 1
+        $r.Flag | Should -BeFalse
+        $r.Again | Should -Be 0 -Because 'nothing is pending any more'
+        Test-Path -LiteralPath (Join-Path $cfg.Sources[0].LocalCompletedRoot 'Down1\Album\01.mp3') | Should -BeTrue
+        $rel = @(InModuleScope PnPipeline -Parameters @{ c = $cfg } { param($c) @(Get-PnDecisionLine -Config $c -Event 'release' -Album 'Down1\Album') })
+        $rel.Count | Should -Be 1
+        $rel[0].Message | Should -Match "^its claim on 'stack1' is released \(RELEASED\); cause: .+; next: it is back on its stack for any pipeline$"
+    }
+
+    It 'warns ONCE per album while the release keeps failing, with what the stack answered' {
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 'o7')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $a = @($m.Albums | Where-Object { $_.RelPath -like 'Down1*' })[0]
+                $a.Status = 'ceded'
+                Add-PnManifestProperty -Manifest $a -Name 'ReleasePending' -Value $true
+                $set.Source('stack1') | Add-Member ScriptMethod ReleaseAlbums { param($n, $b, $s, $cap) throw 'connection reset' } -Force
+                $n1 = Invoke-PnRetryPendingRelease -Config $c -TransferSet $set -Manifest $m
+                $n2 = Invoke-PnRetryPendingRelease -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Landed = ($n1 + $n2); Flag = $a.ReleasePending
+                                   Lines = @(Get-PnDecisionLine -Config $c -Event 'release' -Album 'Down1\Album') }
+            } finally { $set.Dispose() }
+        }
+        $r.Landed | Should -Be 0
+        $r.Flag | Should -BeTrue
+        $r.Lines.Count | Should -Be 1 -Because 'a source down for an hour must not repeat this every pass'
+        $r.Lines[0].Level | Should -Be 'WARN'
+        $r.Lines[0].Message | Should -Match "^its claim release on 'stack1' is still pending; cause: the release command threw: connection reset; next: "
+    }
+}

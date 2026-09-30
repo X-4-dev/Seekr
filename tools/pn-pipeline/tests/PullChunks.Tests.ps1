@@ -543,7 +543,7 @@ Describe 'A failed chunk does not stop the rest of Pull' {
         }
         $r.Pull.Outcome | Should -Be 'transient'
         @($r.Asked | ForEach-Object { ($_ -split '\\')[0] }) | Should -Be @('Artist1', 'Artist2')
-        $r.Attempts['Artist2'] | Should -Be 1
+        $r.Attempts['Artist2'] | Should -Be 0 -Because 'the link was dead when it failed: an outage is no verdict on the album (spec A)'
         $r.Attempts['Artist3'] | Should -Be 0 -Because 'a link outage must not walk the whole batch towards .pn-failed'
         $r.Attempts['Artist4'] | Should -Be 0
         foreach ($n in 'Artist3', 'Artist4') {
