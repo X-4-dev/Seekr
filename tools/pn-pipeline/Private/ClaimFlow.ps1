@@ -751,9 +751,26 @@ function Invoke-PnEnsureClaimed {
         if (-not $inConfig) { continue }
         $t = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $Cache
         if ($null -eq $t) {
-            foreach ($ca in @($groupAlbums | Where-Object { $_.ClaimRelPath })) {
-                [void]$unresolved.Add([PSCustomObject]@{
-                    Album = $ca; Why = "source '$src' holds this album's claim but cannot be reached through its claim route"; Kind = 'route' })
+            # A CLAIMED album always waits for its route. An UNCLAIMED one waits too when the
+            # probe got NO ANSWER, as opposed to a verdict that the source cannot claim (the
+            # WinSCP seam caches a verdict in ClaimCapable; an outage leaves it $null -- the
+            # rule Assemble uses, Get-PnClaimContext). Left out of this list, it went down the
+            # pre-claims path: pulled from CompletedPath and deleted there, claim-free, past any
+            # pipeline that claimed it meanwhile -- and a pull that then found it gone was
+            # charged to it, the source having no claim route to prove it down.
+            $probeOutage = $false
+            if ($src -ne $script:PnRetrySource) {
+                try {
+                    $cand = $TransferSet.Source($src)
+                    $probeOutage = ((Test-PnTransferClaims -Transfer $cand) -and $null -ne $cand.PSObject.Properties['ClaimCapable'] -and
+                                    $null -eq $cand.ClaimCapable)
+                }
+                catch { $probeOutage = $false }
+            }
+            foreach ($ca in @($groupAlbums | Where-Object { $_.ClaimRelPath -or $probeOutage })) {
+                $routeWhy = $(if ($ca.ClaimRelPath) { "source '$src' holds this album's claim but cannot be reached through its claim route" }
+                              else { "source '$src' cannot be reached through its claim route to claim this album" })
+                [void]$unresolved.Add([PSCustomObject]@{ Album = $ca; Why = $routeWhy; Kind = 'route' })
             }
             continue
         }

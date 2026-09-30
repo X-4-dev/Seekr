@@ -332,6 +332,40 @@ Describe 'What "still pending" counts' {
     }
 }
 
+Describe 'An unclaimed album while its source''s claim probe gets no answer' {
+    It 'waits for the route, uncounted, instead of being pulled and deleted claim-free' {
+        # No verdict (ClaimCapable $null, as the WinSCP seam leaves it on an outage) is not
+        # "this source does not claim": the pre-claims pull-and-delete path is not for it.
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 'u1')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                # Arrives after Assemble, so nothing has claimed it.
+                $extra = Join-Path $c.Sources[0].LocalCompletedRoot 'Extra\Album'
+                New-Item -ItemType Directory -Path $extra -Force | Out-Null
+                foreach ($tr in '01.mp3', '02.mp3') { [IO.File]::WriteAllBytes((Join-Path $extra $tr), (New-Object byte[] 100)) }
+                $m.Albums = @($m.Albums) + @([PSCustomObject]@{ RelPath = 'Extra\Album'; TrackCount = 2; Bytes = [long]200
+                    Status = 'pending'; Source = 'stack1'; ClaimSlot = $null; ClaimRelPath = $null; Committed = $false })
+                Save-PnManifest -Config $c -Manifest $m
+                $t = $set.Source('stack1')
+                $t | Add-Member NoteProperty ClaimCapable $null -Force
+                $t | Add-Member ScriptMethod SupportsClaims { $false } -Force
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m; Attempts = (Get-Attempts -Cfg $c -Manifest $m)
+                                   Since = (Get-PnSourceDownSince -Manifest $m -Source 'stack1')
+                                   Staged = (Get-PnSourceStagePath -InputDir $c.PnInputDir -Source 'stack1' -RelPath 'Extra\Album') }
+            } finally { $set.Dispose() }
+        }
+        Test-Path -LiteralPath (Join-Path $cfg.Sources[0].LocalCompletedRoot 'Extra\Album\01.mp3') | Should -BeTrue -Because 'still on its stack for whoever claims it'
+        Test-Path -LiteralPath $r.Staged | Should -BeFalse -Because 'not pulled'
+        $r.Attempts['Extra'] | Should -Be 0
+        $r.Since | Should -Not -BeNullOrEmpty
+        $r.Pull.Outcome | Should -Be 'transient'
+    }
+}
+
 Describe 'A dead box whose claim commands THROW (the WinSCP seam once its probe has passed)' {
     BeforeAll {
         InModuleScope PnPipeline {
