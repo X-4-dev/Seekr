@@ -13,12 +13,19 @@
     # attempts against the BATCH id, and -Album clears only the per-album counter.
     .\pn-pipeline.ps1 retry -Batch '2026-08-27T0728'
 .EXAMPLE
+    # After a known outage: make one stack's cooling albums selectable again at once.
+    .\pn-pipeline.ps1 retry -Source ovf-5f14b193
+.EXAMPLE
+    # One album's whole history, or one source's, oldest first across the daily logs.
+    .\pn-pipeline.ps1 trace -Album 'Artist\Album'
+    .\pn-pipeline.ps1 trace -Source ovf-5f14b193 -Days 2
+.EXAMPLE
     .\pn-pipeline.ps1 run
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('status','enable','disable','retry','drain','run','scan-hostkey','claims','release-claims')]
+    [ValidateSet('status','enable','disable','retry','drain','run','scan-hostkey','claims','release-claims','trace')]
     [string]$Command,
 
     [string]$Album,
@@ -50,7 +57,10 @@ param(
     #     .\pn-pipeline.ps1 drain            # finish this batch, then stop
     #     .\pn-pipeline.ps1 drain -Phase     # stop at the next phase boundary
     [Alias('Stage')]
-    [switch]$Phase
+    [switch]$Phase,
+
+    # trace: how many days of pipeline-*.log to read (default 7).
+    [int]$Days = 7
 )
 
 $ErrorActionPreference = 'Stop'
@@ -130,6 +140,13 @@ try {
 
     if ($Command -eq 'run') {
         Start-PnPipeline -ConfigPath $ConfigPath
+        return
+    }
+
+    if ($Command -eq 'trace') {
+        # One line per log line, not Format-List's one block per record.
+        Invoke-PnCommand -ConfigPath $ConfigPath -Command trace -Album $Album -Source $Source -Days $Days |
+            ForEach-Object { $_.Line }
         return
     }
 

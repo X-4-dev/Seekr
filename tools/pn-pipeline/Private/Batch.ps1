@@ -241,6 +241,9 @@ function Get-PnBatchSelection {
     # Every source's candidates, with what the merge sorts on.
     $candidates  = New-Object System.Collections.ArrayList
     $sourceIndex = 0
+    # ONE cool-off index for the whole selection (spec F), not one per source: each build
+    # reads every counter file, and a fleet lists every source on every poll.
+    $coolOff = Get-PnPullCoolOffIndex -Config $Config
 
     foreach ($name in @($TransferSet.SourceNames())) {
         $sourceIndex++
@@ -266,7 +269,7 @@ function Get-PnBatchSelection {
         try {
             $t = $TransferSet.Source($name)
             $picked = Get-PnSourceSelection -Config $Config -Transfer $t -Source $name `
-                                            -OnProgress $OnProgress `
+                                            -OnProgress $OnProgress -CoolOff $coolOff `
                                             -TracksSoFar $TracksSoFar -BytesSoFar $BytesSoFar
         }
         catch {
@@ -336,7 +339,7 @@ function Get-PnBatchSelection {
         #   - Test-PnStageableRelPath  a name Windows cannot represent. PERMANENT until
         #                              somebody renames it at the source, so it fires
         #                              hardest on the hosts that can never drain.
-        #   - Test-PnAttemptExceeded   a pull-attempt counter that is spent.
+        #   - Test-PnPullCoolingOff    an album cooling off after a give-up (spec D).
         # A source whose whole remainder is either of those answers successfully and
         # yields zero units from a directory that is NOT empty.
         #
@@ -437,6 +440,50 @@ function Get-PnBatchSelection {
     }
 }
 
+# Source -> the skipped count last logged as `cooloff` (spec H). Assemble polls every
+# PollIntervalSeconds while idle; logging the same count each time would bury the line.
+$script:PnCoolOffLogged = @{}
+
+function Write-PnCoolOffSummary {
+    <#
+        Says that selection skipped cooling albums on a source, and when the first comes back
+        (spec H) -- only when that source's count CHANGES. Without it a box whose albums are
+        all cooling off logs "nothing to assemble", identical to an empty stack.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][AllowEmptyString()][string]$Source,
+        [Parameter(Mandatory)][int]$Skipped,
+        # The earliest NotBefore (UTC) among the albums THIS selection skipped. Taken from
+        # them, not from the index: the index also holds other sources' albums (the retry
+        # source and 'default' share the bare key shape) and cooling albums no longer listed,
+        # and "the first is selectable again at" read either one's time.
+        [AllowNull()][Nullable[datetime]]$NextUtc = $null
+    )
+    $prev = -1
+    if ($script:PnCoolOffLogged.ContainsKey($Source)) { $prev = [int]$script:PnCoolOffLogged[$Source] }
+    if ($Skipped -eq $prev) { return }
+    $script:PnCoolOffLogged[$Source] = $Skipped
+    if ($Skipped -le 0) {
+        if ($prev -gt 0) {
+            Write-PnDecision -Config $Config -Level 'INFO' -Event 'cooloff' -What "no album on '$Source' is cooling off any more" `
+                -Cause 'every cool-off there has expired or been cleared' -Next 'all its albums are selectable again'
+        }
+        return
+    }
+    # "Of them": the walk can stop before it has seen every cooling album on the source.
+    $first = $(if ($null -ne $NextUtc) { "the first of them is selectable again at $(([datetime]$NextUtc).ToLocalTime().ToString('yyyy-MM-dd HH:mm'))" }
+               else { 'pn-pipeline.ps1 status shows when the first is selectable again' })
+    # retry -Source refuses the bare-keyed sources ('default', the retry source): name the
+    # command that clears theirs.
+    $bare  = ([string]::IsNullOrWhiteSpace($Source) -or $Source -eq 'default' -or $Source -eq $script:PnRetrySource)
+    $clear = $(if ($bare) { "pn-pipeline.ps1 retry -Album <path> clears one" } else { "pn-pipeline.ps1 retry -Source '$Source' clears them all" })
+    Write-PnDecision -Config $Config -Level 'INFO' -Event 'cooloff' `
+        -What "skipped $Skipped album(s) on '$Source' that are cooling off" `
+        -Cause 'a batch gave up on each of them after MaxTransientAttempts failed pulls (see their giveup lines)' `
+        -Next "$first; $clear"
+}
+
 function Get-PnSourceSelection {
     <#
         Picks the units ONE SOURCE contributes, by whichever route it supports, and
@@ -465,8 +512,12 @@ function Get-PnSourceSelection {
         # What earlier sources already contributed, so this one fills the REMAINDER of
         # the batch rather than a fresh budget of its own.
         [Parameter()][int]$TracksSoFar = 0,
-        [Parameter()][long]$BytesSoFar = 0
+        [Parameter()][long]$BytesSoFar = 0,
+        # The cool-off index Get-PnBatchSelection built once for every source; built here
+        # when a caller passes none.
+        [AllowNull()][hashtable]$CoolOff = $null
     )
+    if ($null -eq $CoolOff) { $CoolOff = Get-PnPullCoolOffIndex -Config $Config }
 
     # PSObject.Methods rather than a required method: the Local seam does not implement
     # this, and neither does any test fake written before it existed.
@@ -496,22 +547,30 @@ function Get-PnSourceSelection {
             $albums = @($albums | Where-Object { Test-PnStageableRelPath -RelPath $_.RelPath })
         }
 
-        # Filter BEFORE grouping: a quarantined album must not carry its unit into the
-        # batch, and a unit left with no albums must not appear at all.
+        # Filter BEFORE grouping: a cooling album must not carry its unit into the batch,
+        # and a unit left with no albums must not appear at all.
         #
-        # Gated on there being any attempt records at all. The per-album check is an MD5
-        # and a Test-Path, and this path applies it to the WHOLE source rather than to the
-        # few units a walk would have scanned -- thousands of hashes per poll to answer
-        # "no" every time. One directory listing answers for all of them.
-        if (Test-PnAnyAttemptRecorded -Config $Config) {
+        # ONE index per listing (spec F), not an MD5 and a Test-Path per album: that ran over
+        # the whole source whenever any counter existed -- 5,394 ms per poll over 3,000
+        # albums with one counter (2026-09-21). Against THIS release, like every counter.
+        #
+        # $beforeCool, NOT $listed: $listed above is the raw count from BEFORE every filter,
+        # returned as Listed, and Get-PnBatchSelection's EmptySources reads it to decide
+        # whether a departed stack is empty. Reassigning it here would read a stack whose
+        # remainder is all unstageable as empty and retire it.
+        $cooling    = $CoolOff
+        $beforeCool = @($albums).Count
+        # A hashtable, so the filter scriptblock can update it: the earliest skipped NotBefore.
+        $coolNext   = @{ Utc = $null }
+        if ($cooling.Count -gt 0) {
             $albums = @($albums | Where-Object {
-                # Against THIS release. An exhausted counter excludes an album from every
-                # future batch, so keying it on the path alone made a counter left by a
-                # release that is long gone silently hide a different album for ever.
-                -not (Test-PnAttemptExceeded -Config $Config -Key (Get-PnPullAttemptKey -Source $Source -RelPath $_.RelPath) -Phase 'pull' `
-                        -Release (Get-PnAlbumRelease -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)))
+                $until = Get-PnPullCoolOffUntil -Index $cooling -Source $Source -RelPath $_.RelPath `
+                            -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)
+                if ($null -ne $until -and ($null -eq $coolNext.Utc -or $until -lt $coolNext.Utc)) { $coolNext.Utc = $until }
+                $null -eq $until
             })
         }
+        Write-PnCoolOffSummary -Config $Config -Source $Source -Skipped ($beforeCool - @($albums).Count) -NextUtc $coolNext.Utc
 
         # Stamped at the only point that knows which connection produced this listing.
         # Everything downstream -- Pull's transfer and local directory, Prune's sweep,
@@ -561,7 +620,7 @@ function Get-PnSourceSelection {
         }
     }
 
-    $walk = Get-PnBoundedBatchUnit -Config $Config -Transfer $Transfer -Source $Source `
+    $walk = Get-PnBoundedBatchUnit -Config $Config -Transfer $Transfer -Source $Source -CoolOff $CoolOff `
                                    -OnProgress $OnProgress `
                                    -TracksSoFar $TracksSoFar -BytesSoFar $BytesSoFar
     return [PSCustomObject]@{
@@ -616,7 +675,9 @@ function Get-PnBoundedBatchUnit {
         # What earlier sources already contributed. The stop conditions below measure the
         # WHOLE batch, not this source's share of it.
         [Parameter()][int]$TracksSoFar = 0,
-        [Parameter()][long]$BytesSoFar = 0
+        [Parameter()][long]$BytesSoFar = 0,
+        # See Get-PnSourceSelection: built here only when a caller passes none.
+        [AllowNull()][hashtable]$CoolOff = $null
     )
 
     $targetTracks = [int]$Config.BatchTargetTracks
@@ -628,8 +689,14 @@ function Get-PnBoundedBatchUnit {
 
     $scanned = 0
 
-    # Asked once, not once per album. See Test-PnAnyAttemptRecorded.
-    $anyAttempts = Test-PnAnyAttemptRecorded -Config $Config
+    # Built once, not once per album. See Get-PnPullCoolOffIndex.
+    $cooling = $(if ($null -ne $CoolOff) { $CoolOff } else { Get-PnPullCoolOffIndex -Config $Config })
+    # Cooling albums skipped so far, for the cooloff line. SO FAR: the walk stops once the
+    # batch is full, so this is a lower bound -- still the right trigger for the line,
+    # which only says that a source's cooling albums changed.
+    $walkSkipped = 0
+    # And the earliest NotBefore among them (a hashtable, so the filter can update it).
+    $walkNext = @{ Utc = $null }
 
     # Collected as the walk descends, so Get-PnBatchSelection can report them the same way
     # the inventory path does. Reset per call: this is a report of THIS enumeration.
@@ -660,18 +727,17 @@ function Get-PnBoundedBatchUnit {
         $albums = @($albums | Where-Object { Test-PnStageableRelPath -RelPath $_.RelPath })
         if ($albums.Count -eq 0) { continue }
 
-        # The attempt filter has to run HERE, not over a finished listing: a unit
-        # quarantined by record would otherwise sit at the head of the enumeration and
-        # consume batch slots on every cycle. Skipped wholesale when nothing has ever
-        # failed, which is one listing instead of a hash and a stat per album.
-        if ($anyAttempts) {
+        # The cool-off filter has to run HERE, not over a finished listing: a cooling unit
+        # would otherwise sit at the head of the enumeration and consume batch slots.
+        if ($cooling.Count -gt 0) {
+            $before = @($albums).Count
             $albums = @($albums | Where-Object {
-                # Against THIS release. An exhausted counter excludes an album from every
-                # future batch, so keying it on the path alone made a counter left by a
-                # release that is long gone silently hide a different album for ever.
-                -not (Test-PnAttemptExceeded -Config $Config -Key (Get-PnPullAttemptKey -Source $Source -RelPath $_.RelPath) -Phase 'pull' `
-                        -Release (Get-PnAlbumRelease -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)))
+                $until = Get-PnPullCoolOffUntil -Index $cooling -Source $Source -RelPath $_.RelPath `
+                            -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)
+                if ($null -ne $until -and ($null -eq $walkNext.Utc -or $until -lt $walkNext.Utc)) { $walkNext.Utc = $until }
+                $null -eq $until
             })
+            $walkSkipped += ($before - @($albums).Count)
         }
         if ($albums.Count -eq 0) { continue }
 
@@ -710,6 +776,7 @@ function Get-PnBoundedBatchUnit {
     }
     finally { $Transfer.EndSourceScan() }
 
+    Write-PnCoolOffSummary -Config $Config -Source $Source -Skipped $walkSkipped -NextUtc $walkNext.Utc
     return @($chosen)
 }
 
@@ -759,6 +826,8 @@ function New-PnManifest {
         Phase      = 'assembled'
         CreatedUtc = $Now.ToUniversalTime().ToString('o')
         Albums     = @($albums)
+        # When each source was first found down in this batch (spec B); see Set-PnSourceDown.
+        SourceDown = @()
     }
 }
 
@@ -805,6 +874,9 @@ function Save-PnManifest {
         Abandoned       = [bool]$Manifest.Abandoned
         AbandonedReason = [string]$Manifest.AbandonedReason
         Albums          = [object[]]@($Manifest.Albums)
+        # When each source was first found down in this batch (spec B). Named here or it
+        # would not survive a restart, and a restart would reset the outage budget.
+        SourceDown      = [object[]]@(@($Manifest.SourceDown) | Where-Object { $null -ne $_ })
     }
 
     # Depth 5 is enough for manifest -> Albums -> properties and keeps the file readable.
@@ -880,6 +952,11 @@ function Get-PnManifest {
     $albums = @()
     if ($null -ne $m.Albums) { $albums = [object[]]@($m.Albums) }
     $m | Add-Member -NotePropertyName Albums -NotePropertyValue $albums -Force
+
+    # Absent in manifests written before 2.51.0; a one-element array comes back bare.
+    $down = @()
+    if ($m.PSObject.Properties['SourceDown'] -and $null -ne $m.SourceDown) { $down = [object[]]@($m.SourceDown) }
+    $m | Add-Member -NotePropertyName SourceDown -NotePropertyValue $down -Force
 
     return $m
 }
@@ -1124,6 +1201,58 @@ function Add-PnManifestProperty {
     )
     if ($Manifest.PSObject.Properties[$Name]) { $Manifest.$Name = $Value }
     else { $Manifest | Add-Member -MemberType NoteProperty -Name $Name -Value $Value -Force }
+}
+
+function Get-PnSourceDownSince {
+    # When this source was first found down in this batch (UTC), or $null: none recorded,
+    # or a time that will not parse -- which must never be read as "long ago" and cede.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$Manifest, [Parameter(Mandatory)][string]$Source)
+    if (-not $Manifest.PSObject.Properties['SourceDown']) { return $null }
+    $e = @(@($Manifest.SourceDown) | Where-Object { $null -ne $_ -and [string]$_.Source -eq $Source }) | Select-Object -First 1
+    if ($null -eq $e) { return $null }
+    # A [datetime] is read as one. PowerShell 7's ConvertFrom-Json parses an 'o' string into
+    # [datetime] (Kind Utc); [string] on that renders it in invariant culture WITHOUT the Z,
+    # and the parse below would then read it as local time -- off by the UTC offset
+    # (Private/Progress.ps1, fixed bcf2e70, is the same trap). 5.1 keeps the string.
+    if ($e.SinceUtc -is [datetime]) { return ([datetime]$e.SinceUtc).ToUniversalTime() }
+    return (ConvertFrom-PnManifestTime -Text ([string]$e.SinceUtc))
+}
+
+function Set-PnSourceDown {
+    <#
+        Records that a source is down. The EARLIEST time is kept -- the budget runs from the
+        first time this batch found it down -- and the reason is refreshed. An entry whose
+        time will not parse is replaced by one dated now (Review Focus 4). Does not save.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][object]$Manifest, [Parameter(Mandatory)][string]$Source,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Why, [datetime]$Now = (Get-Date)
+    )
+    if (-not $Manifest.PSObject.Properties['SourceDown'] -or $null -eq $Manifest.SourceDown) {
+        Add-PnManifestProperty -Manifest $Manifest -Name 'SourceDown' -Value @()
+    }
+    $keep = @(@($Manifest.SourceDown) | Where-Object { $null -ne $_ -and [string]$_.Source -ne $Source })
+    $since = $Now.ToUniversalTime().ToString('o')
+    # RE-FORMATTED, never copied as [string]: see Get-PnSourceDownSince on the PS7 trap.
+    $prev = Get-PnSourceDownSince -Manifest $Manifest -Source $Source
+    if ($null -ne $prev) { $since = $prev.ToString('o') }
+    $entry = [PSCustomObject]@{ Source = $Source; SinceUtc = $since; Why = $Why }
+    $Manifest.SourceDown = [object[]]@($keep + $entry)
+    return $entry
+}
+
+function Clear-PnSourceDown {
+    # True when a record was removed: the source answers again. Does not save.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$Manifest, [Parameter(Mandatory)][string]$Source)
+    if (-not $Manifest.PSObject.Properties['SourceDown'] -or $null -eq $Manifest.SourceDown) { return $false }
+    $all  = @(@($Manifest.SourceDown) | Where-Object { $null -ne $_ })
+    $keep = @($all | Where-Object { [string]$_.Source -ne $Source })
+    if ($keep.Count -eq $all.Count) { return $false }
+    $Manifest.SourceDown = [object[]]$keep
+    return $true
 }
 
 function Set-PnManifestPhase {

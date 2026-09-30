@@ -449,8 +449,23 @@ function Show-PnState {
     Write-Host ("  {0,-12} {1}" -f 'Budget', (Format-PnBudgetText -Active $st.BudgetActive -Unit $st.BudgetUnit -Remaining $st.BudgetRemaining -Allotted $st.BudgetAllotted -Used $st.BudgetUsed))
     Write-Host ("  {0,-12} {1}" -f 'BatchId',  $(if ($st.BatchId) { $st.BatchId } else { '(none)' }))
     Write-Host ("  {0,-12} {1}" -f 'Phase',    $(if ($st.Phase) { $st.Phase } else { '(none)' }))
-    Write-Host ("  {0,-12} {1} album(s), {2} track(s), {3} quarantined" -f 'Batch', $st.Albums, $st.Tracks, $st.Quarantined)
+    Write-Host ("  {0,-12} {1} album(s), {2} track(s), {3} quarantined, {4} ceded" -f 'Batch', $st.Albums, $st.Tracks, $st.Quarantined, $st.Ceded)
     Write-Host ("  {0,-12} {1}" -f 'Failed',   $st.Failed)
+    if ($st.Cooling -gt 0) {
+        $next = ''
+        if ($st.CoolingNextUtc) {
+            $nu = [datetime]::Parse($st.CoolingNextUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+            $next = " (next eligible $($nu.ToLocalTime().ToString('yyyy-MM-dd HH:mm')))"
+        }
+        Write-Host ("  {0,-12} {1} album(s) cooling off after failed pulls{2}" -f 'Cooling', $st.Cooling, $next)
+    }
+    foreach ($d in @($st.SourcesDown)) {
+        # Through the module's reader: a hand-edited or torn time must not take the whole
+        # render down (a [datetime]::Parse throws), and PS7 hands back a [datetime] here.
+        $since = & $script:pnModule { param($e) Get-PnSourceDownSince -Manifest ([PSCustomObject]@{ SourceDown = @($e) }) -Source ([string]$e.Source) } $d
+        $sinceText = $(if ($null -ne $since) { $since.ToLocalTime().ToString('HH:mm') } else { '(unknown)' })
+        Write-Host ("  {0,-12} '{1}' not answering since {2}: {3}" -f 'Down', $d.Source, $sinceText, $d.Why)
+    }
 
     # An abandoned batch is deliberately NOT the active one -- that is what stops the
     # watchdog reviving it every five minutes -- so it would otherwise appear nowhere at

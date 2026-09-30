@@ -1075,6 +1075,47 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.51.0.** Nothing to do. Two optional keys, `SourceDownCedeMinutes`
+(default 30) and `PullCoolOffHours` (default `@(1, 6, 24)`), both reload live. Changes:
+
+- **An outage is no longer charged to albums.** A failure counts against an album only when
+  the stack answered about that album, or when the stack still answers its claim touch. On
+  2026-09-30 a broken claim route quarantined 63 albums that were never attempted.
+- **A source that stays down cannot hold a batch.** After `SourceDownCedeMinutes` its
+  remaining albums are ceded out of the batch, uncounted, and the batch carries on. `0`
+  keeps the old behaviour (the batch waits).
+- **A given-up album goes straight back to its stack and cools off** for 1h, then 6h, then
+  24h before this box selects it again; one more give-up moves it to `.pn-failed`. It used
+  to sit in the claim slot until the end of Pull and then be skipped for 14 days.
+- **Counters from 2.50.x** no longer exclude their albums: an album skipped for a spent
+  retry budget is selectable again at the first Assemble, and its next give-up starts the
+  ladder. `pn-pipeline.ps1 retry -Source <name>` clears one source's counters outright.
+- **Every Assemble poll stays fast** however many albums are cooling: one read of the
+  counters instead of a check per album.
+- `status` shows albums cooling off and sources the batch has found down.
+- **Every decision says what happened, why, and what happens next** — one line shaped
+  `what; cause: ...; next: ...` under its own event (`attempt`, `not-charged`, `outage`,
+  `cede`, `giveup`, `pn-failed`, `release`, `cooloff`, `operator`), and each Pull pass ends
+  with a `pass summary:` line. `pn-pipeline.ps1 trace -Album <path>` or `-Source <name>`
+  prints one album's or source's history across days. Lines that read `(attempt N)` under
+  the `pull` event are now `attempt` lines; anything grepping for the old text needs updating.
+- **A stack found down is not asked again before that Pull pass ends.** Its claims stay held,
+  with a `release` line saying how many, until the next Pull pass or the next Assemble finds
+  it answering; another pipeline's reaper takes an idle one after `ClaimReleaseMinutes`.
+  Before, the end of Pull spent another connect timeout on it.
+- **Expect slow Pull passes while a stack is down, not a stuck watcher.** Measured on box1
+  with `SshTimeoutSeconds` 30: the pass in which a box dies mid-transfer took 5-8 min
+  (stalled transfers wait out WinSCP's timeouts); each claim call costs ~24 s to a box that
+  drops connections and ~3 min to one that accepts them and never answers (an overloaded
+  sshd). The batch is still ceded on time, and every pass still ends with its
+  `pass summary:` line -- a pass with none means something threw; check the log.
+- **Two probes check the outage path against the real WinSCP code,** run by hand under 5.1:
+  `verify-dead-stack.ps1` needs no server (it points at addresses that never answer);
+  `verify-midtransfer-death.ps1 -SshHost ... -RemoteHome /home/<user>` drives a real stack
+  through a local relay that goes silent mid-transfer, inside a `pn-deadtest-*` scratch
+  folder it removes. From Git Bash, set `MSYS_NO_PATHCONV=1` first, or `-RemoteHome` is
+  rewritten into a Windows path (the script refuses it).
+
 **Upgrading to 2.50.6.** Nothing to do. One fix:
 
 - **Platinum Notes is maximised before every click.** The click points are fixed offsets

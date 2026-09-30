@@ -29,7 +29,7 @@ $script:PnLiveConfigKeys = @(
     'DiskMarginGB', 'OutputSizeRatio',
     'StallTimeoutSeconds', 'PnBatchCeilingHours', 'DrainWaitMinutes', 'HeartbeatStaleMinutes',
     'HandoverRetrySeconds', 'HandoverRetryMinutes', 'MaxHandoverLadders',
-    'ClaimReleaseMinutes', 'StackFailedRetentionDays',
+    'ClaimReleaseMinutes', 'StackFailedRetentionDays', 'SourceDownCedeMinutes', 'PullCoolOffHours',
     'SeekrApiKey', 'SeekrTimeoutSeconds'
 )
 

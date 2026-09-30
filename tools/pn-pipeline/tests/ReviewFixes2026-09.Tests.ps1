@@ -82,23 +82,23 @@ Describe 'A1: a pull counter is cleared when the album leaves CompletedPath' {
             the Clear-PnAttempt from the give-up path SURVIVED the first version of these
             tests, which only ever exercised Clear-PnAttempt directly.
 
-            Driven down the .pn-failed branch -- a claiming seam, plus evidence that the
-            link works (another album from this source committed in the batch) -- because
-            that is the ONLY branch on which the album actually leaves CompletedPath. See
-            the sibling test below for why the other two must keep their counter.
+            Driven down the .pn-failed branch -- a claiming seam, and a give-up past the last
+            cool-off (2.51.0: the ladder decides the move, no longer the "evidence" that
+            another album from this source committed) -- because that is the ONLY branch on
+            which the album actually leaves CompletedPath. See the sibling test below for
+            why the other branches must keep their counter.
         #>
         InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)
             New-Item -ItemType Directory -Path $c.LogDir     -Force | Out-Null
             New-Item -ItemType Directory -Path $c.BatchesDir -Force | Out-Null
+            # One step: batch 1's give-up cools off, batch 2's is past the ladder and moves it.
+            $c['PullCoolOffHours'] = @(1)
 
             $album = [PSCustomObject]@{ RelPath = 'Artist\Album'; Source = 'stack1'
                                         TrackCount = 12; Bytes = 1234; Status = 'pending'
                                         ClaimSlot = 'a0001' }
-            # The evidence that makes this a FailAlbums (move) rather than a ReleaseAlbums.
-            $ok    = [PSCustomObject]@{ RelPath = 'Artist\Other'; Source = 'stack1'
-                                        TrackCount = 2; Bytes = 9; Status = 'pending'; Committed = $true }
-            $man   = [PSCustomObject]@{ BatchId = '2026-09-21T0001'; Phase = 'assembled'; Albums = @($album, $ok) }
+            $man   = [PSCustomObject]@{ BatchId = '2026-09-21T0001'; Phase = 'assembled'; Albums = @($album) }
             New-Item -ItemType Directory -Path (Join-Path $c.BatchesDir $man.BatchId) -Force | Out-Null
 
             $t = [PSCustomObject]@{}
@@ -109,6 +109,12 @@ Describe 'A1: a pull counter is cleared when the album leaves CompletedPath' {
                 foreach ($s in @($slots)) { $v[$s] = [PSCustomObject]@{ Verdict = 'MOVED'; Extra = 'a0001' } }
                 return [PSCustomObject]@{ Status = 'ok'; Detail = ''; Verdicts = $v }
             } -Force
+            $t | Add-Member ScriptMethod ReleaseAlbums {
+                param($n, $b, $slots, $cap)
+                $v = @{}
+                foreach ($s in @($slots)) { $v[$s] = [PSCustomObject]@{ Verdict = 'RELEASED'; Extra = '' } }
+                return [PSCustomObject]@{ Status = 'ok'; Detail = ''; Verdicts = $v }
+            } -Force
             # GetNewClosure, so the method carries $t rather than reaching for a variable
             # in whatever scope it happens to run in.
             $ts = [PSCustomObject]@{}
@@ -116,10 +122,13 @@ Describe 'A1: a pull counter is cleared when the album leaves CompletedPath' {
 
             $key = Get-PnPullAttemptKey -Source 'stack1' -RelPath 'Artist\Album'
 
-            # Burn the budget so the NEXT failure is the one that gives up.
+            # Two batches' worth: the first gives up onto the cool-off, the second past it.
             $max = [int]$c.MaxTransientAttempts
-            foreach ($i in 1..$max) {
-                Invoke-PnPullFailure -Config $c -TransferSet $ts -Manifest $man -Album $album -Cache @{} | Out-Null
+            foreach ($batch in 1..2) {
+                $album.Status = 'pending'
+                foreach ($i in 1..$max) {
+                    Invoke-PnPullFailure -Config $c -TransferSet $ts -Manifest $man -Album $album -Cache @{} | Out-Null
+                }
             }
 
             (Test-Path (Get-PnAttemptPath -Config $c -Key $key)) | Should -BeFalse `
@@ -136,7 +145,7 @@ Describe 'A1: a pull counter is cleared when the album leaves CompletedPath' {
             ("Album unpullable, skipping" -- the retry source, or a stack whose seam does
             not claim) moves NOTHING: the album is exactly where it was. Clearing its
             counter there deletes the only thing that keeps it out of the next selection
-            (Batch.ps1's Test-PnAttemptExceeded filter), so a permanently unpullable album
+            (since 2.51.0 its cool-off, read through Get-PnPullCoolOffIndex), so a permanently unpullable album
             is re-picked every batch, burns MaxTransientAttempts pulls each time, and
             pushes one "Album unpullable, skipping" alert per batch for ever.
 
@@ -166,7 +175,8 @@ Describe 'A1: a pull counter is cleared when the album leaves CompletedPath' {
 
             (Test-Path (Get-PnAttemptPath -Config $c -Key $key)) | Should -BeTrue `
                 -Because 'nothing moved the album, so the counter is the only thing keeping it out of the next batch'
-            Test-PnAttemptExceeded -Config $c -Key $key -Phase 'pull' -Release $rel | Should -BeTrue
+            (Test-PnPullCoolingOff -Index (Get-PnPullCoolOffIndex -Config $c) -Source 'stack1' -RelPath 'Artist\Stuck' -TrackCount 12 -Bytes 1234) |
+                Should -BeTrue -Because 'the cool-off is what keeps it out of the next selection now'
             $album.Status | Should -Be 'quarantined'
         }
     }

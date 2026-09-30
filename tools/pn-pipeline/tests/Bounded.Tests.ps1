@@ -78,6 +78,8 @@ Describe 'Get-PnBoundedBatchUnit' {
 
         $script:cfg = @{
             StateDir             = (Join-Path $script:root 'state')
+            # Selection writes a `cooloff` line when it skips a cooling album (2.51.0).
+            LogDir               = (Join-Path $script:root 'logs')
             BatchTargetTracks    = 500
             BatchMaxGB           = 60
             MaxTransientAttempts = 3
@@ -160,14 +162,15 @@ Describe 'Get-PnBoundedBatchUnit' {
         $script:spy.Ended | Should -Be 1
     }
 
-    It 'skips a unit quarantined by record and keeps going, rather than stopping' {
+    It 'skips a cooling unit and keeps going, rather than stopping' {
         InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)
             # Against the RELEASE the fixture actually holds (200 tracks, 1GB). A counter
-            # with no release fingerprint belongs to no album, so it quarantines nothing --
-            # which is the point: `Artist\Album` is not unique over time.
+            # with no release fingerprint belongs to no album, so it excludes nothing --
+            # which is the point: `Artist\Album` is not unique over time. A give-up's
+            # cool-off (2.51.0) is what excludes it, not a spent count.
             $rel = Get-PnAlbumRelease -TrackCount 200 -Bytes ([long]1GB)
-            1..3 | ForEach-Object { $null = Add-PnAttempt -Config $c -Key 'U1\Album' -Phase 'pull' -Release $rel }
+            $null = Set-PnPullGiveUp -Config $c -Key 'U1\Album' -Release $rel
         }
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; t = $script:spy } {
             param($c, $t); Get-PnBoundedBatchUnit -Config $c -Transfer $t

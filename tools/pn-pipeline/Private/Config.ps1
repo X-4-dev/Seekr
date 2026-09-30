@@ -137,6 +137,13 @@ function Get-PnConfig {
         ClaimReleaseMinutes      = 30
         PullChunkGB              = 10
         StackFailedRetentionDays = 7
+        # QUARANTINE THROUGHPUT (2.51.0, spec docs/superpowers/specs/2026-09-30-pn-quarantine-throughput-design.md).
+        # A source that has not answered for this many minutes is ceded out of the batch
+        # in flight, uncounted, so it cannot hold the batch; 0 turns ceding off.
+        SourceDownCedeMinutes    = 30
+        # Hours an album cools off after each batch that gave up on it; one give-up past
+        # the end of the list moves it to .pn-failed.
+        PullCoolOffHours         = @(1, 6, 24)
         # The overflow storage boxes this pipeline may gather from (review I4). A box
         # is declared by a STACK, and PN connects to it with its own key, so only a box
         # listed here is used. Empty = none (fail closed). Checked by
@@ -157,6 +164,21 @@ function Get-PnConfig {
     if ([int]$raw['ClaimReleaseMinutes'] -lt 0 -or [int]$raw['StackFailedRetentionDays'] -lt 0) {
         throw 'ClaimReleaseMinutes and StackFailedRetentionDays must not be negative.'
     }
+    if ([int]$raw['SourceDownCedeMinutes'] -lt 0) {
+        throw 'SourceDownCedeMinutes must not be negative (0 turns ceding off).'
+    }
+    # A single number in the file arrives as a scalar; the rest of the module reads a list.
+    $ladder = @(@($raw['PullCoolOffHours']) | Where-Object { $null -ne $_ })
+    if ($ladder.Count -eq 0) {
+        throw 'PullCoolOffHours must list at least one number of hours, e.g. @(1, 6, 24).'
+    }
+    foreach ($h in $ladder) {
+        $d = 0.0
+        if (-not [double]::TryParse([string]$h, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d) -or $d -le 0) {
+            throw "PullCoolOffHours entries must be numbers of hours above 0 ('$h' is not)."
+        }
+    }
+    $raw['PullCoolOffHours'] = @($ladder | ForEach-Object { [double]$_ })
     # Refused at load, never skipped: a typo here would otherwise just read as "no
     # box allowed" and the overflow would silently stop draining.
     $raw['OverflowBoxes'] = @(@($raw['OverflowBoxes']) | Where-Object { $null -ne $_ })

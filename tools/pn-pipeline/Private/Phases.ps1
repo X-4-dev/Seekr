@@ -452,6 +452,15 @@ function Invoke-PnPullPhase {
     # back now rather than at the end of Pull or the next Assemble.
     Invoke-PnReleaseUnrecordedClaims -Config $Config -TransferSet $TransferSet -Manifest $Manifest
 
+    # Claims that could not be released when their albums were given up or ceded (spec C).
+    $null = Invoke-PnRetryPendingRelease -Config $Config -TransferSet $TransferSet -Manifest $Manifest
+
+    # For the pass summary (spec H): what this pass did, in one line at its end.
+    $passCommitted = 0; $passGaveUp = 0; $passNotCharged = 0
+    # Sources whose outage this pass FOUND (a new record): they already have their DOWN line,
+    # so the end-of-pass "still DOWN" line skips them.
+    $freshDown = @{}
+
     $chunkGB = [double]$Config['PullChunkGB']
     if ($chunkGB -le 0) { $chunkGB = 10 }
     $chunkBytes = [long]($chunkGB * 1GB)
@@ -555,21 +564,24 @@ function Invoke-PnPullPhase {
                          ' stopped answering'
         }
         if ($chunk.Count -eq 0) { continue }
-        # Per source, this chunk only: which had an album counted as failed, and which threw.
-        $chunkFailed = @{}
+        # Failures are COLLECTED and judged after the chunk, per source (spec A). An album is
+        # charged only for an answer about itself, or for silence from a source that still
+        # answers its claim touch. 2026-09-30: a broken claim route was charged to 63 albums
+        # that were never attempted, a chunk per pass.
+        $chunkFails = New-Object System.Collections.ArrayList
+        # Sources with an album that pulled and committed (or deleted) this chunk: answering.
+        $chunkOk = @{}
+        # Per source, this chunk only: which threw.
         $chunkThrew  = @{}
 
         # 1. Every album is this pipeline's claim, or resolved otherwise. What could not be
-        #    resolved is COUNTED like a failed pull, so it cannot hold the phase for ever, and
-        #    it sits out the rest of this chunk.
+        #    resolved sits out the rest of this chunk and is judged in step 5 with the chunk's
+        #    other failures.
         $unresolvedIds = @{}
         foreach ($u in @(Invoke-PnEnsureClaimed -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Albums $chunk -Cache $claimCache)) {
             $unresolvedIds[(Get-PnAlbumIdentity -Source (Get-PnAlbumSource -Album $u.Album) -RelPath $u.Album.RelPath)] = $true
             if ($u.Album.Status -ne 'pending') { continue }
-            $chunkFailed[[string](Get-PnAlbumSource -Album $u.Album)] = $true
-            $m = Invoke-PnPullFailure -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Album $u.Album `
-                     -Cache $claimCache -Why $u.Why
-            if ($m) { $transient = $m }
+            [void]$chunkFails.Add([PSCustomObject]@{ Album = $u.Album; Why = $u.Why; Kind = [string]$u.Kind })
         }
         $live = @($chunk | Where-Object {
             $_.Status -eq 'pending' -and -not $_.Committed -and
@@ -669,9 +681,7 @@ function Invoke-PnPullPhase {
                 if (-not $a.ClaimRelPath) { continue }
                 if (-not $commit.ContainsKey($id)) {
                     if ($pulled.ContainsKey($id) -and -not $pulled[$id]) {
-                        $chunkFailed[[string]$src] = $true
-                        $m = Invoke-PnPullFailure -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Album $a -Cache $claimCache
-                        if ($m) { $transient = $m }
+                        [void]$chunkFails.Add([PSCustomObject]@{ Album = $a; Why = 'pull failed'; Kind = 'unknown' })
                     }
                     continue
                 }
@@ -679,11 +689,13 @@ function Invoke-PnPullPhase {
                 if ($v -eq 'COMMITTED' -or $v -eq 'ALREADY') {
                     Clear-PnAttempt -Config $Config -Key (Get-PnPullAttemptKey -Source $src -RelPath $a.RelPath)
                     Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId -Album $a.RelPath -Message 'pulled, verified and committed'
+                    $chunkOk[[string]$src] = $true; $passCommitted++
                 }
                 elseif ($v -eq 'COMMITTED_LEFT') {
                     Clear-PnAttempt -Config $Config -Key (Get-PnPullAttemptKey -Source $src -RelPath $a.RelPath)
                     Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Album $a.RelPath -Message (
                         'committed, but some of its files would not delete from the stack; retried at the end of Pull and at the next Assemble')
+                    $chunkOk[[string]$src] = $true; $passCommitted++
                 }
                 elseif ($v -eq 'CEDED') {
                     Set-PnAlbumCeded -Config $Config -Manifest $Manifest -Album $a -Reason 'its claim was released to another pipeline before it could be committed'
@@ -692,19 +704,16 @@ function Invoke-PnPullPhase {
                     Clear-PnAttempt -Config $Config -Key (Get-PnPullAttemptKey -Source $src -RelPath $a.RelPath)
                 }
                 else {
-                    $chunkFailed[[string]$src] = $true
-                    $m = Invoke-PnPullFailure -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Album $a -Cache $claimCache `
-                             -Why "the commit on its stack answered $v"
-                    if ($m) { $transient = $m }
+                    # An explicit FAILED is about this album; no verdict at all is silence.
+                    $kind = $(if ([string]::IsNullOrEmpty($v) -or $v -eq 'UNKNOWN') { 'unknown' } else { 'album' })
+                    [void]$chunkFails.Add([PSCustomObject]@{ Album = $a; Why = "the commit on its stack answered $v"; Kind = $kind })
                 }
                 continue
             }
 
             if (-not $pulled.ContainsKey($id)) { continue }   # reconciled or skipped above
             if (-not $pulled[$id]) {
-                $chunkFailed[[string]$src] = $true
-                $m = Invoke-PnPullFailure -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Album $a -Cache $claimCache
-                if ($m) { $transient = $m }
+                [void]$chunkFails.Add([PSCustomObject]@{ Album = $a; Why = 'pull failed'; Kind = 'unknown' })
                 continue
             }
             # The delete already happened, above, for everything that pulled. What is left here
@@ -718,6 +727,7 @@ function Invoke-PnPullPhase {
             # it costs a redundant cycle, where the opposite loses the album.
             $wentAway = ($removed.ContainsKey($id) -and $removed[$id])
             Clear-PnAttempt -Config $Config -Key (Get-PnPullAttemptKey -Source $src -RelPath $a.RelPath)
+            $chunkOk[[string]$src] = $true; $passCommitted++
             if ($wentAway) {
                 Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId -Album $a.RelPath -Message 'pulled and verified'
             }
@@ -728,45 +738,112 @@ function Invoke-PnPullPhase {
                     -Message "Pulled $($a.RelPath) but could not delete it from the source; it will be processed again until that is fixed."
             }
         }
-        Save-PnManifest -Config $Config -Manifest $Manifest
 
-        # 5. A STACK THAT ANSWERED NOTHING sits out the rest of this pass. Carrying on after a
-        #    failed chunk is right for an album that will not pull. For a link that has gone,
-        #    every later chunk would fail too, and each album there would spend an attempt: a
-        #    short outage walking the whole batch towards .pn-failed, where the old stop-at-
-        #    the-first-failure limited it to one chunk. So a stack with ANY failure in this chunk
-        #    is asked, through its claim touch, if it still answers -- even one whose other
-        #    albums pulled, because a link can die part-way through a chunk, and the next
-        #    chunk's claim-state read would then spend an attempt on every album in it.
-        foreach ($downSrc in @(@(@($chunkFailed.Keys) + @($chunkThrew.Keys)) | Sort-Object -Unique)) {
-            if ($stackDown.ContainsKey($downSrc)) { continue }
+        # 5. JUDGE EACH SOURCE (spec A), then charge only what it earned. A source is ALIVE if
+        #    it did not throw, had no route failure, and -- when something went unanswered --
+        #    its claim touch answers. A source with no claim route of its own (the retry
+        #    source) is alive: nothing here could be its link. Explicit answers about an album
+        #    are counted either way; silence only when the source is alive; route never.
+        #    A source that is not alive sits out the rest of the pass, uncounted, as before,
+        #    and its outage is recorded so it cannot hold the batch past its budget (spec B).
+        #    The touch is asked even of a source whose other albums pulled: a link can die
+        #    part-way through a chunk.
+        $failSources = @(@(@($chunkFails | ForEach-Object { [string](Get-PnAlbumSource -Album $_.Album) }) + @($chunkThrew.Keys)) |
+                         Sort-Object -Unique)
+        foreach ($src in $failSources) {
+            $mine = @($chunkFails | Where-Object { [string](Get-PnAlbumSource -Album $_.Album) -eq $src })
             $why = ''
-            if ($chunkThrew.ContainsKey($downSrc)) { $why = "its transfer threw ($($chunkThrew[$downSrc]))" }
-            else {
-                $probeT = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $downSrc -Cache $claimCache
+            # What proved it alive, for the outage-over line: only claim what was checked.
+            $proof = 'it answered about its albums'
+            if ($chunkThrew.ContainsKey($src)) { $why = "its transfer threw ($($chunkThrew[$src]))" }
+            elseif (@($mine | Where-Object { $_.Kind -eq 'route' }).Count -gt 0) { $why = 'its claim route cannot be reached' }
+            elseif (@($mine | Where-Object { $_.Kind -eq 'unknown' }).Count -gt 0) {
+                $probeT = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $claimCache
                 if ($null -ne $probeT) {
                     if ($null -eq $identity) { $identity = Get-PnPipelineIdentity -Config $Config }
                     $touched = $false
                     try { $touched = [bool]$probeT.TouchClaim($identity.Name, $Manifest.BatchId) } catch { $touched = $false }
-                    if (-not $touched) { $why = 'nothing in its chunk pulled and its claim touch went unanswered' }
+                    if (-not $touched) { $why = 'what it was asked went unanswered, and so did its claim touch' }
+                    else { $proof = 'its claim touch answered' }
                 }
-                elseif (@($chunk | Where-Object { (Get-PnAlbumSource -Album $_) -eq $downSrc -and $_.ClaimRelPath }).Count -gt 0) {
-                    $why = 'its claim route cannot be reached'
+                else { $proof = 'it has no claim route of its own to lose (a local source)' }
+            }
+            $alive = [string]::IsNullOrEmpty($why)
+            if (-not $alive -and -not $stackDown.ContainsKey($src)) {
+                # Recorded BEFORE the per-album lines, so they can name the outage they belong to.
+                $stackDown[$src] = $why
+                $known = Get-PnSourceDownSince -Manifest $Manifest -Source $src
+                $rec = Set-PnSourceDown -Manifest $Manifest -Source $src -Why $why -Now (Get-Date)
+                $transient = "pull held: $src stopped answering"
+                # "DOWN" ONCE PER OUTAGE (spec H), when the record is NEW. Every pass rebuilds
+                # $stackDown, so logging here unconditionally repeated it every retry; a
+                # continuing outage gets Invoke-PnCedeDownSource's one "still DOWN" line instead.
+                if ($null -eq $known) {
+                    $freshDown[$src] = $true
+                    $sinceUtc  = Get-PnSourceDownSince -Manifest $Manifest -Source $src
+                    $budget    = [int]$Config['SourceDownCedeMinutes']
+                    $cedeText  = $(if ($budget -gt 0) { "ceded out of this batch at $($sinceUtc.AddMinutes($budget).ToLocalTime().ToString('HH:mm')) if it has not answered by then" }
+                                   else { 'the batch waits for it (SourceDownCedeMinutes = 0)' })
+                    Write-PnDecision -Config $Config -Level 'WARN' -Event 'outage' -Batch $Manifest.BatchId `
+                        -What "'$src' is DOWN (since $($sinceUtc.ToLocalTime().ToString('HH:mm')))" `
+                        -Cause $why `
+                        -Next "its albums sit out the rest of this pass, uncounted; $cedeText"
                 }
             }
-            if ($why) {
-                $stackDown[$downSrc] = $why
-                Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Message (
-                    "'$downSrc' stopped answering ($why); its remaining albums wait for the next attempt, uncounted")
+            foreach ($f in $mine) {
+                if ($f.Album.Status -ne 'pending') { continue }
+                if ($f.Kind -eq 'route' -or ($f.Kind -eq 'unknown' -and -not $alive)) {
+                    $passNotCharged++
+                    Write-PnDecision -Config $Config -Level 'INFO' -Event 'not-charged' -Batch $Manifest.BatchId -Album $f.Album.RelPath `
+                        -What 'a failure NOT counted against this album' `
+                        -Cause "$($f.Why) ($($f.Kind)); '$src' is down: $why" `
+                        -Next 'it stays pending with its attempts untouched, and is tried again when the source answers'
+                    continue
+                }
+                $m = Invoke-PnPullFailure -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Album $f.Album `
+                         -Cache $claimCache -Why $f.Why -Kind $f.Kind
+                if ($m) { $transient = $m } else { $passGaveUp++ }
             }
+            if ($alive) { Close-PnSourceOutage -Config $Config -Manifest $Manifest -Source $src -Proof $proof }
         }
+        foreach ($src in @($chunkOk.Keys)) {
+            if ($stackDown.ContainsKey($src)) { continue }
+            Close-PnSourceOutage -Config $Config -Manifest $Manifest -Source $src -Proof 'an album from it pulled and committed'
+        }
+        Save-PnManifest -Config $Config -Manifest $Manifest
     }
+
+    # 6. A SOURCE PAST ITS OUTAGE BUDGET IS CEDED (spec B), and the batch waits only for work
+    #    it can still do: transient needs a pending, uncommitted album from a source the
+    #    config still has. A batch whose only remaining work was a ceded source moves on.
+    $cededBy = Invoke-PnCedeDownSource -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Down $stackDown `
+                   -Fresh @($freshDown.Keys) -Now (Get-Date) -Cache $claimCache
+    #    NOT every 'pending' album is waiting: a source that does not claim (the retry source)
+    #    leaves a pulled album pending and uncommitted by design -- its staged copy IS the
+    #    album, and Stage takes it from there. Only a claimed album needs its commit, and it
+    #    needs it even while its claim route is down (Test-PnStagedCopyIsAlbum).
+    $left = @(@($Manifest.Albums) | Where-Object { $_.Status -eq 'pending' -and -not $_.Committed } | Where-Object {
+        $srcName  = [string](Get-PnAlbumSource -Album $_)
+        $inConfig = $true
+        try { $null = $TransferSet.Source($srcName) } catch { $inConfig = $false }
+        $inConfig -and -not (Test-PnStagedCopyIsAlbum -Config $Config -TransferSet $TransferSet -Album $_ -Cache $claimCache) })
+    if ($transient -and $left.Count -eq 0) { $transient = '' }
+
+    # THE PASS SUMMARY (spec H): one line that says what this pass did and why it is or is
+    # not finished, so "why is this batch still in Pull?" is answered by the last pull line.
+    $cededText = $(if ($cededBy.Count -gt 0) { ' (' + ((@($cededBy.Keys | Sort-Object) | ForEach-Object { "$_ $($cededBy[$_])" }) -join ', ') + ')' } else { '' })
+    $cededN    = [int](@($cededBy.Values) | Measure-Object -Sum).Sum
+    $downText  = $(if ($stackDown.Count -gt 0) { '; down: ' + ((@($stackDown.Keys | Sort-Object)) -join ', ') } else { '' })
+    Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId -Message (
+        "pass summary: $passCommitted committed, $passGaveUp given up, $cededN ceded$cededText, $passNotCharged failure(s) not charged, " +
+        "$($left.Count) still pending$downText; " + $(if ($transient) { "transient: $transient" } else { 'Pull is complete' }))
 
     if ($transient) {
         return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message $transient)
     }
 
-    try { Invoke-PnPullCleanup -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Cache $claimCache }
+    # $stackDown: a source this pass found down is not asked again (see -Down there).
+    try { Invoke-PnPullCleanup -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Cache $claimCache -Down $stackDown }
     catch {
         Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $Manifest.BatchId `
             -Message "claim cleanup failed: $($_.Exception.Message)"

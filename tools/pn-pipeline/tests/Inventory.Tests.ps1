@@ -28,6 +28,8 @@ Describe 'Get-PnBatchSelection' {
         New-Item -ItemType Directory -Path (Join-Path $script:root 'state') -Force | Out-Null
         $script:cfg = @{
             StateDir             = (Join-Path $script:root 'state')
+            # Selection writes a `cooloff` line when it skips a cooling album (2.51.0).
+            LogDir               = (Join-Path $script:root 'logs')
             BatchTargetTracks    = 500
             BatchMaxGB           = 60
             MaxTransientAttempts = 3
@@ -86,8 +88,8 @@ Describe 'Get-PnBatchSelection' {
         $r.Units[0].Name  | Should -Be 'Old'
     }
 
-    It 'honours the attempt quarantine on the inventory path too' {
-        # A unit quarantined by record would otherwise sit at the head of every batch.
+    It 'honours the cool-off on the inventory path too' {
+        # A cooling unit would otherwise sit at the head of every batch.
         $script:inv.Albums = @(
             [PSCustomObject]@{ RelPath = 'Bad\Album'; TrackCount = 1; Bytes = [long]1
                                LastWriteTime = (Get-Date).AddDays(-30) }
@@ -100,7 +102,8 @@ Describe 'Get-PnBatchSelection' {
             # no release fingerprint belongs to no album and quarantines nothing, because
             # `Artist\Album` is not unique over time.
             $rel = Get-PnAlbumRelease -TrackCount 1 -Bytes ([long]1)
-            1..3 | ForEach-Object { $null = Add-PnAttempt -Config $c -Key 'Bad\Album' -Phase 'pull' -Release $rel }
+            # A give-up (2.51.0): the cool-off, not a spent count, is what excludes it.
+            $null = Set-PnPullGiveUp -Config $c -Key 'Bad\Album' -Release $rel
         }
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; t = $script:inv } {
             param($c, $t); Get-PnBatchSelection -Config $c -Transfer $t

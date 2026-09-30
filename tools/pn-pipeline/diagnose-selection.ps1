@@ -162,7 +162,7 @@ $pnModule = Get-Module PnPipeline
                     foreach ($k in $cfg.Keys) { $cap[$k] = $cfg[$k] }
                     $cap['BatchTargetTracks'] = [int]::MaxValue
                     $cap['BatchMaxGB']        = [int]::MaxValue
-                    # The walk applies the attempt filter itself; point it at a state
+                    # The walk applies the cool-off filter itself; point it at a state
                     # directory that does not exist so the count below sees every album.
                     $cap['StateDir']          = Join-Path $env:TEMP ('pn-diag-nostate-' + [guid]::NewGuid().ToString('N'))
                     $all = @(@(Get-PnBoundedBatchUnit -Config $cap -Transfer $t -Source $name) | ForEach-Object { @($_.Albums) })
@@ -175,15 +175,15 @@ $pnModule = Get-Module PnPipeline
 
                 $bad   = @($all | Where-Object { -not (Test-PnStageableRelPath -RelPath $_.RelPath) })
                 $ok    = @($all | Where-Object { Test-PnStageableRelPath -RelPath $_.RelPath })
-                $spent = @()
-                if (Test-PnAnyAttemptRecorded -Config $cfg) {
-                    $spent = @($ok | Where-Object {
-                        Test-PnAttemptExceeded -Config $cfg -Key (Get-PnPullAttemptKey -Source $name -RelPath $_.RelPath) -Phase 'pull' `
-                            -Release (Get-PnAlbumRelease -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes))
-                    })
-                }
+                # The albums selection EXCLUDES: cooling off after a give-up (spec D), through
+                # the same one index selection builds.
+                $cooling = Get-PnPullCoolOffIndex -Config $cfg
+                $spent = @($ok | Where-Object {
+                    Test-PnPullCoolingOff -Index $cooling -Source $name -RelPath $_.RelPath `
+                        -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)
+                })
                 Write-Host ("  unstageable   : {0} album(s)" -f $bad.Count)
-                Write-Host ("  pull counter spent on THIS box: {0} album(s), {1}GB -- excluded from every batch until 'retry -Album'" -f `
+                Write-Host ("  cooling off on THIS box: {0} album(s), {1}GB -- excluded until their cool-off ends or 'retry -Source'" -f `
                     $spent.Count, (Format-GB ([long](($spent | Measure-Object Bytes -Sum).Sum))))
                 foreach ($s in @($spent | Select-Object -First 3)) { Write-Host ("    e.g. {0}" -f $s.RelPath) }
 

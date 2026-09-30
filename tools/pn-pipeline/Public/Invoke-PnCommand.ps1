@@ -2,7 +2,7 @@ function Invoke-PnCommand {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$ConfigPath,
-        [Parameter(Mandatory)][ValidateSet('status','enable','disable','retry','drain','scan-hostkey','claims','release-claims')][string]$Command,
+        [Parameter(Mandatory)][ValidateSet('status','enable','disable','retry','drain','scan-hostkey','claims','release-claims','trace')][string]$Command,
         [string]$Album,
         [string]$Batch,
         # scan-hostkey only: one ad-hoc address instead of the config's endpoints.
@@ -16,6 +16,8 @@ function Invoke-PnCommand {
         [string]$Pipeline,
         [string]$Source,
         [switch]$Force,
+        # trace only: how many days of pipeline-*.log to read.
+        [int]$Days = 7,
         # drain only: which stop to ask for. 'batch' finishes the batch in flight and stops
         # before assembling another; 'phase' stops when the current phase returns, holding
         # the batch. The default is 'batch' so both front doors -- this and
@@ -166,6 +168,14 @@ function Invoke-PnCommand {
             # exhausted therefore had NO operator command that could clear it -- the
             # counter sat at 10 in a file `retry` never names -- and the only way out was
             # to delete state files by hand and ship the albums manually.
+            #
+            # ONE TARGET. -Batch, -Source and -Album are checked in that order, so a second
+            # one was silently ignored -- and `retry -Album X -Source Y`, read as "X's counter
+            # on Y", cleared every counter Y has, handing each cooling album a fresh ladder.
+            $targets = @(@($Batch, $Source, $Album) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($targets.Count -gt 1) {
+                throw 'The retry command takes ONE of -Album, -Batch or -Source (-Album clears that album''s counters on every source).'
+            }
             if (-not [string]::IsNullOrWhiteSpace($Batch)) {
                 $m = Get-PnManifest -Config $Config -BatchId $Batch
                 if ($null -eq $m) {
@@ -180,12 +190,32 @@ function Invoke-PnCommand {
                 }
                 Clear-PnManifestAbandoned -Config $Config -Manifest $m
 
+                Write-PnDecision -Config $Config -Level 'INFO' -Event 'operator' -Batch $Batch `
+                    -What "revived batch $Batch at phase '$($m.Phase)'" `
+                    -Cause "pn-pipeline.ps1 retry -Batch $Batch (operator)" `
+                    -Next 'the watcher picks it up on the next tick'
                 Write-PnOperatorLine "Batch $Batch revived at phase '$($m.Phase)'; the watcher picks it up on the next tick."
                 return
             }
 
+            # -Source: every pull counter of one stack (spec G). After a known outage, the
+            # operator's way to make its penalised albums selectable at once, instead of
+            # waiting out their cool-offs.
+            if (-not [string]::IsNullOrWhiteSpace($Source)) {
+                if ($Source -eq 'default' -or $Source -eq $script:PnRetrySource) {
+                    throw "retry -Source needs a named fleet source; '$Source' has no per-source counters -- use retry -Album <path>."
+                }
+                $cleared = Clear-PnSourcePullAttempt -Config $Config -Source $Source
+                Write-PnDecision -Config $Config -Level 'INFO' -Event 'operator' `
+                    -What "cleared $cleared pull counter(s) for '$Source'" `
+                    -Cause "pn-pipeline.ps1 retry -Source $Source (operator)" `
+                    -Next 'its albums, cooling or not, are selectable again at the next Assemble'
+                Write-PnOperatorLine "Cleared $cleared pull counter(s) for '$Source'; its albums are selectable again at the next Assemble."
+                return
+            }
+
             if ([string]::IsNullOrWhiteSpace($Album)) {
-                throw "The retry command requires -Album <relative path> or -Batch <batch id>."
+                throw "The retry command requires -Album <relative path>, -Batch <batch id> or -Source <source name>."
             }
             # BOTH counters, because they are deliberately in different files.
             #
@@ -229,6 +259,10 @@ function Invoke-PnCommand {
                 $restored = $true
             }
 
+            Write-PnDecision -Config $Config -Level 'INFO' -Event 'operator' -Album $Album `
+                -What "cleared the pull and quarantine counters for this album$(if ($restored) { ' and restored its saved input' })" `
+                -Cause 'pn-pipeline.ps1 retry -Album (operator)' `
+                -Next 'picked up again at the next batch'
             if ($restored) { Write-PnOperatorLine "Restored $Album to the staging folder for the next batch." }
             else           { Write-PnOperatorLine "Cleared counters for $Album; it will be picked up from /completed again." }
             return
@@ -329,6 +363,13 @@ function Invoke-PnCommand {
             }
             finally { $set.Dispose() }
         }
+        'trace' {
+            # Spec H: one album's or one source's whole history, oldest first, across days.
+            if ([string]::IsNullOrWhiteSpace($Album) -and [string]::IsNullOrWhiteSpace($Source)) {
+                throw 'The trace command requires -Album <relative path> or -Source <source name>.'
+            }
+            return @(Get-PnLogTrail -Config $Config -Album $Album -Source $Source -Days $Days)
+        }
         'status' {
             $m = Get-PnActiveManifest -Config $Config
             $failed = @(Get-ChildItem -LiteralPath $Config.FailedDir -Directory -ErrorAction SilentlyContinue)
@@ -354,6 +395,14 @@ function Invoke-PnCommand {
             # The last Assemble's conclusion, for the same reason: both views say why a box
             # with no batch is idle, and they must say the same thing.
             $asm = Read-PnAssembleState -Config $Config
+
+            # Albums cooling off after a give-up, and the sources the batch in flight has
+            # found down (spec G). Local reads only: status runs every 2s under `watch`.
+            $cool = Get-PnPullCoolOffIndex -Config $Config
+            $coolNext = ''
+            if ($cool.Count -gt 0) { $coolNext = (@($cool.Values) | Sort-Object | Select-Object -First 1).ToString('o') }
+            $down = @()
+            if ($null -ne $m -and $m.PSObject.Properties['SourceDown']) { $down = @(@($m.SourceDown) | Where-Object { $null -ne $_ }) }
 
             # THE PROCESS, when asked for. Every field stays $null when it was not asked,
             # because "nobody looked" and "looked, and the watcher is dead" are different
@@ -387,6 +436,9 @@ function Invoke-PnCommand {
                 Tracks      = $tracks
                 Quarantined = $quarantined
                 Ceded       = $ceded
+                Cooling        = $cool.Count
+                CoolingNextUtc = $coolNext
+                SourcesDown    = $down
                 Failed      = $failed.Count
                 Abandoned   = $abandoned.Count
                 AbandonedBatches = $abandoned

@@ -659,18 +659,62 @@ function Get-PnClaimingTransfer {
     return $t
 }
 
+function Test-PnStagedCopyIsAlbum {
+    <#
+        True when this pending album's complete staged copy IS the album: it was never claimed
+        and its source does not claim (the retry source, a stack without claims), so a
+        verified pull deleted it at the source. Such an album waits on nothing -- Stage takes
+        it -- and ceding it would discard the only copy.
+
+        A CLAIMED album is never one, even while its claim route is down (the seam then reads
+        as not claiming): its copy is provisional until the commit, as at Pull's resume.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][object]$TransferSet,
+        [Parameter(Mandatory)][object]$Album, [Parameter(Mandatory)][hashtable]$Cache
+    )
+    if ($Album.ClaimRelPath -or $Album.ClaimSlot) { return $false }
+    $src = [string](Get-PnAlbumSource -Album $Album)
+    if ($null -ne (Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $Cache)) { return $false }
+    return (Test-PnLocalCopyComplete -LocalDir (Get-PnSourceStagePath -InputDir $Config.PnInputDir -Source $src -RelPath $Album.RelPath) `
+                                     -TrackCount ([int]$Album.TrackCount))
+}
+
+function Get-PnSeamFaultText {
+    # A seam method's throw arrives wrapped ('Exception calling "ReleaseAlbums" with "4"
+    # argument(s): ...'), once per ScriptMethod hop; the operator needs the cause.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$ErrorRecord)
+    # By TEXT as well as type, as SupportsClaims peels them (Transfer.ps1): a hop through a
+    # function arrives as a RuntimeException carrying the same 'Exception calling' text.
+    $ex = $ErrorRecord.Exception
+    while ($null -ne $ex.InnerException -and ($ex -is [System.Management.Automation.MethodInvocationException] -or
+                                              $ex.Message -like 'Exception calling "*')) { $ex = $ex.InnerException }
+    return [string]$ex.Message
+}
+
 function Set-PnAlbumCeded {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][object]$Manifest,
-        [Parameter(Mandatory)][object]$Album, [Parameter(Mandatory)][string]$Reason
+        [Parameter(Mandatory)][object]$Album, [Parameter(Mandatory)][string]$Reason,
+        # 'cede' for an outage cede (spec B/H): logged as a decision with its consequence.
+        [ValidateSet('pull', 'cede')][string]$Event = 'pull', [string]$Next = ''
     )
     $src = Get-PnAlbumSource -Album $Album
     $local = Get-PnSourceStagePath -InputDir $Config.PnInputDir -Source $src -RelPath $Album.RelPath
     if (Test-Path -LiteralPath $local) { Remove-Item -LiteralPath $local -Recurse -Force -ErrorAction SilentlyContinue }
     Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $Album.RelPath -Source $src -Status 'ceded'
-    Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Album $Album.RelPath `
-        -Message "ceded: $Reason; any local copy was discarded"
+    if ($Event -eq 'cede') {
+        Write-PnDecision -Config $Config -Level 'WARN' -Event 'cede' -Batch $Manifest.BatchId -Album $Album.RelPath `
+            -What 'ceded out of this batch; any local copy was discarded' -Cause $Reason `
+            -Next $(if ($Next) { $Next } else { 'another pipeline, or a later batch, takes it' })
+    }
+    else {
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Album $Album.RelPath `
+            -Message "ceded: $Reason; any local copy was discarded"
+    }
 }
 
 function Invoke-PnEnsureClaimed {
@@ -678,10 +722,14 @@ function Invoke-PnEnsureClaimed {
         Spec 5.7 "ensure claimed", one rule for three cases: a manifest from before claims,
         a batch revived after its claims were released, and a slot removed by hand.
 
-        RETURNS the albums it could NOT resolve, each with why. Pull counts every one of them
-        through Invoke-PnPullFailure, so a claim that keeps failing is BOUNDED by
-        MaxTransientAttempts. Returning a bare transient message instead -- counted nowhere --
-        is exactly the unbounded hold that locked the process phase on 2026-09-06.
+        RETURNS the albums it could NOT resolve, each with why and a Kind (spec A): route = no
+        claim route; unknown = no answer; album = an explicit answer about that album. Pull
+        decides which of them are counted: an explicit answer always, silence only from a
+        source that still answers its claim touch, a route never. A claim that keeps failing
+        on a live source is still BOUNDED by MaxTransientAttempts; one on a dead source is
+        bounded by SourceDownCedeMinutes. Returning a bare transient message instead --
+        counted nowhere -- is exactly the unbounded hold that locked the process phase on
+        2026-09-06.
     #>
     [CmdletBinding()]
     param(
@@ -706,9 +754,26 @@ function Invoke-PnEnsureClaimed {
         if (-not $inConfig) { continue }
         $t = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $Cache
         if ($null -eq $t) {
-            foreach ($ca in @($groupAlbums | Where-Object { $_.ClaimRelPath })) {
-                [void]$unresolved.Add([PSCustomObject]@{
-                    Album = $ca; Why = "source '$src' holds this album's claim but cannot be reached through its claim route" })
+            # A CLAIMED album always waits for its route. An UNCLAIMED one waits too when the
+            # probe got NO ANSWER, as opposed to a verdict that the source cannot claim (the
+            # WinSCP seam caches a verdict in ClaimCapable; an outage leaves it $null -- the
+            # rule Assemble uses, Get-PnClaimContext). Left out of this list, it went down the
+            # pre-claims path: pulled from CompletedPath and deleted there, claim-free, past any
+            # pipeline that claimed it meanwhile -- and a pull that then found it gone was
+            # charged to it, the source having no claim route to prove it down.
+            $probeOutage = $false
+            if ($src -ne $script:PnRetrySource) {
+                try {
+                    $cand = $TransferSet.Source($src)
+                    $probeOutage = ((Test-PnTransferClaims -Transfer $cand) -and $null -ne $cand.PSObject.Properties['ClaimCapable'] -and
+                                    $null -eq $cand.ClaimCapable)
+                }
+                catch { $probeOutage = $false }
+            }
+            foreach ($ca in @($groupAlbums | Where-Object { $_.ClaimRelPath -or $probeOutage })) {
+                $routeWhy = $(if ($ca.ClaimRelPath) { "source '$src' holds this album's claim but cannot be reached through its claim route" }
+                              else { "source '$src' cannot be reached through its claim route to claim this album" })
+                [void]$unresolved.Add([PSCustomObject]@{ Album = $ca; Why = $routeWhy; Kind = 'route' })
             }
             continue
         }
@@ -723,7 +788,20 @@ function Invoke-PnEnsureClaimed {
             $ps })
         $probe = @(for ($pi = 0; $pi -lt $groupAlbums.Count; $pi++) {
             [PSCustomObject]@{ Slot = $probeSlots[$pi]; RelPath = [string]$groupAlbums[$pi].RelPath } })
-        $states = $t.SlotStates($identity.Name, $Manifest.BatchId, $probe)
+        # A THROW IS SILENCE (spec A), never a fault of the phase. The WinSCP seam caches a
+        # passed capability probe, so on a box that dies mid-batch Get-PnClaimingTransfer still
+        # hands back its transfer and the session open inside SlotStates throws. Uncaught, that
+        # ended Pull before step 5 could ask the claim touch and record the outage -- so a dead
+        # box was never ceded. Every album here reads 'unknown'; step 5 judges the source.
+        $states = $null
+        try { $states = $t.SlotStates($identity.Name, $Manifest.BatchId, $probe) }
+        catch {
+            $threw = Get-PnSeamFaultText -ErrorRecord $_
+            foreach ($a in $groupAlbums) {
+                [void]$unresolved.Add([PSCustomObject]@{ Album = $a; Why = "could not read its claim state on '$src' (the claim command threw: $threw)"; Kind = 'unknown' })
+            }
+            continue
+        }
 
         $toClaim = New-Object System.Collections.ArrayList
         for ($pi = 0; $pi -lt $groupAlbums.Count; $pi++) {
@@ -751,7 +829,7 @@ function Invoke-PnEnsureClaimed {
                 Set-PnAlbumCeded -Config $Config -Manifest $Manifest -Album $a -Reason 'it is neither on its stack nor in this pipeline''s claim'
                 continue
             }
-            [void]$unresolved.Add([PSCustomObject]@{ Album = $a; Why = "could not read its claim state on '$src' ($st)" })
+            [void]$unresolved.Add([PSCustomObject]@{ Album = $a; Why = "could not read its claim state on '$src' ($st)"; Kind = 'unknown' })
         }
 
         if ($toClaim.Count -gt 0) {
@@ -762,8 +840,14 @@ function Invoke-PnEnsureClaimed {
                 $next++
             }
             Save-PnNextClaimIndex -Config $Config -BatchId $Manifest.BatchId -Next $next
-            $r = $t.ClaimAlbums($identity.Name, $identity.Token, $Manifest.BatchId,
-                                @($items | ForEach-Object { [PSCustomObject]@{ Slot = $_.Slot; RelPath = $_.RelPath } }))
+            # A throw is silence, as for SlotStates above: no verdict, so each album reads
+            # 'unknown'. The slots stay spent -- a slot number is never reused in a batch.
+            $r = $null
+            try {
+                $r = $t.ClaimAlbums($identity.Name, $identity.Token, $Manifest.BatchId,
+                                    @($items | ForEach-Object { [PSCustomObject]@{ Slot = $_.Slot; RelPath = $_.RelPath } }))
+            }
+            catch { $r = [PSCustomObject]@{ Status = 'threw'; Detail = (Get-PnSeamFaultText -ErrorRecord $_); Verdicts = @{} } }
             # A non-ok status leaves every verdict UNKNOWN, which the loop below counts per album.
             foreach ($it in $items) {
                 $v = [string]$r.Verdicts[$it.Slot]
@@ -775,8 +859,10 @@ function Invoke-PnEnsureClaimed {
                     Set-PnAlbumCeded -Config $Config -Manifest $Manifest -Album $it.Album -Reason 'another pipeline claimed it first'
                 }
                 else {
+                    # An explicit FAILED/XDEV/NESTED is about this album; UNKNOWN or no verdict is silence.
                     [void]$unresolved.Add([PSCustomObject]@{
-                        Album = $it.Album; Why = "claiming it on '$src' answered $v ($($r.Status) $($r.Detail))".TrimEnd() })
+                        Album = $it.Album; Why = "claiming it on '$src' answered $v ($($r.Status) $($r.Detail))".TrimEnd()
+                        Kind = $(if ([string]::IsNullOrEmpty($v) -or $v -eq 'UNKNOWN') { 'unknown' } else { 'album' }) })
                 }
             }
         }
@@ -799,7 +885,17 @@ function Invoke-PnCommitChunk {
         $src = [string]$grp.Name
         $t = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $Cache
         $r = $null
-        if ($null -ne $t) { $r = $t.CommitAlbums($identity.Name, $Manifest.BatchId, [string[]]@($grp.Group | ForEach-Object { [string]$_.ClaimSlot })) }
+        if ($null -ne $t) {
+            # A throw leaves every verdict UNKNOWN (silence, spec A) instead of ending Pull with
+            # this chunk's bookkeeping undone; see the note at SlotStates in Invoke-PnEnsureClaimed.
+            # A commit that landed before the throw reads TOMB at the next ensure-claimed.
+            try { $r = $t.CommitAlbums($identity.Name, $Manifest.BatchId, [string[]]@($grp.Group | ForEach-Object { [string]$_.ClaimSlot })) }
+            catch {
+                $r = $null
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Message (
+                    "the commit on '$src' threw, so none of its $(@($grp.Group).Count) album(s) has a verdict: $(Get-PnSeamFaultText -ErrorRecord $_)")
+            }
+        }
         $done = 0
         foreach ($a in @($grp.Group)) {
             $v = 'UNKNOWN'
@@ -881,98 +977,315 @@ function Invoke-PnPullDelete {
 }
 
 function Invoke-PnPullFailure {
-    # Returns '' when the album was retired from this batch, or the transient message.
+    <#
+        Counts one ALBUM-LEVEL pull failure (spec A: Pull only calls this for those) and,
+        when the batch's budget is spent, gives the album up. Returns '' when the album was
+        retired from this batch, or the transient message.
+
+        A GIVE-UP (spec C, D, 2026-09-30). The claim is released or moved THERE AND THEN --
+        it used to sit in this pipeline's slot until Pull's cleanup, kept fresh by the claim
+        touch so no other pipeline could reap it. Give-up k within PullCoolOffHours goes back
+        to the stack and cools off ladder[k] hours; the give-up after the last step moves it
+        to .pn-failed. The old "evidence" rule (another album from this source committed) is
+        gone: route failures are never counted now, which is stronger evidence than it gave.
+
+        A source with no claim route of its own (the retry source) cannot move the album:
+        every give-up is a cool-off where it is, the last step repeating, and the counter is
+        what keeps it out of selection meanwhile.
+
+        THE COUNTER IS CLEARED ONLY ON THE PATH THAT MOVED THE ALBUM. The .pn-failed move
+        takes it out of the source listing, so there the counter guards nothing and would
+        only strand. Everywhere else the album is still on its stack, and the counter's
+        GiveUps and NotBefore are what keep it on the ladder: clearing it would hand an
+        album that fails every time a fresh ladder, for ever. Invoke-PnStaleAttemptSweep
+        (State.ps1) is what stops a kept counter living for ever.
+    #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][object]$TransferSet,
         [Parameter(Mandatory)][object]$Manifest, [Parameter(Mandatory)][object]$Album,
-        [Parameter(Mandatory)][hashtable]$Cache, [string]$Why = 'pull failed'
+        [Parameter(Mandatory)][hashtable]$Cache, [string]$Why = 'pull failed',
+        # Spec A: 'album' (an explicit answer about it) or 'unknown' (silence from a source
+        # that still answers). Only for the log: Pull decides what reaches this function.
+        [ValidateSet('album', 'unknown')][string]$Kind = 'album'
     )
     # Counted against THIS release, not the path. See Get-PnAlbumRelease.
     $rel = Get-PnAlbumRelease -TrackCount ([int]$Album.TrackCount) -Bytes ([long]$Album.Bytes)
     # And per stack. See Get-PnPullAttemptKey.
-    $pullKey = Get-PnPullAttemptKey -Source (Get-PnAlbumSource -Album $Album) -RelPath $Album.RelPath
-    $n = Add-PnAttempt -Config $Config -Key $pullKey -Phase 'pull' -Release $rel
-    Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId `
-        -Album $Album.RelPath -Message "$Why (attempt $n)"
-    if (-not (Test-PnAttemptExceeded -Config $Config -Key $pullKey -Phase 'pull' -Release $rel)) {
+    $src     = Get-PnAlbumSource -Album $Album
+    $pullKey = Get-PnPullAttemptKey -Source $src -RelPath $Album.RelPath
+    $n   = Add-PnAttempt -Config $Config -Key $pullKey -Phase 'pull' -Release $rel
+    $max = [int]$Config.MaxTransientAttempts
+    $kindText = $(if ($Kind -eq 'album') { 'the stack answered about this album' } else { 'no answer, from a source that still answers its claim touch' })
+    $spent = (Test-PnAttemptExceeded -Config $Config -Key $pullKey -Phase 'pull' -Release $rel)
+    # The source is NAMED, quoted: `trace -Source` finds a source's lines by "'<source>'".
+    Write-PnDecision -Config $Config -Level 'WARN' -Event 'attempt' -Batch $Manifest.BatchId -Album $Album.RelPath `
+        -What "pull attempt $n of $max from '$src' failed and is counted against this album" `
+        -Cause "$Why ($kindText)" `
+        -Next $(if ($spent) { 'this batch gives up on it now' } else { 'retried in the next Pull pass' })
+    if (-not $spent) {
         return "pull failed: $($Album.RelPath)"
     }
 
-    $src = Get-PnAlbumSource -Album $Album
-    $t = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $Cache
-    # Did anything at the SOURCE end up excluding this album from future selection? Only
-    # the .pn-failed move does. See the note beside Clear-PnAttempt at the end.
-    $excludedAtSource = $false
-    if ($null -ne $t -and $Album.ClaimSlot) {
-        # EXHAUSTED, AND IT HOLDS STACK SPACE (spec 5.11). Evidence the link works -- another
-        # album from this source committed in this batch -- sends it to .pn-failed, bounded
-        # by retention. No evidence reads as a link fault and it goes back for anyone to try.
+    $t       = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $Cache
+    $canMove = ($null -ne $t -and [bool]$Album.ClaimSlot)
+    $g       = Set-PnPullGiveUp -Config $Config -Key $pullKey -Release $rel
+    $steps   = @(Get-PnPullCoolOffLadder -Config $Config).Count
+    $until   = $g.NotBeforeUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm')
+
+    $local = Get-PnSourceStagePath -InputDir $Config.PnInputDir -Source $src -RelPath $Album.RelPath
+    if (Test-Path -LiteralPath $local) { Remove-Item -LiteralPath $local -Recurse -Force -ErrorAction SilentlyContinue }
+
+    # NOT "in this batch": the count outlives a batch that ceded the album or sat it out, and
+    # a 2.50.x counter carries its old total into its first give-up here.
+    $over  = $(if ($n -gt $max) { " (more than MaxTransientAttempts ${max}: a counter from before 2.51.0, or the setting was lowered)" } else { '' })
+    $cause = "$n counted failure(s) since it last pulled or was given up on$over; the last: $Why"
+
+    if ($canMove -and $g.Exhausted) {
         $identity = Get-PnPipelineIdentity -Config $Config
-        $evidence = (@(@($Manifest.Albums) | Where-Object { (Get-PnAlbumSource -Album $_) -eq $src -and $_.Committed }).Count -gt 0)
-        $local = Get-PnSourceStagePath -InputDir $Config.PnInputDir -Source $src -RelPath $Album.RelPath
-        if (Test-Path -LiteralPath $local) { Remove-Item -LiteralPath $local -Recurse -Force -ErrorAction SilentlyContinue }
-        if ($evidence) {
+        $verdict = 'no answer'; $extra = ''
+        try {
             $f = $t.FailAlbums($identity.Name, $Manifest.BatchId, [string[]]@([string]$Album.ClaimSlot))
             $v = $f.Verdicts[[string]$Album.ClaimSlot]
-            Write-PnLog -Config $Config -Level 'ERROR' -Event 'pull' -Batch $Manifest.BatchId -Album $Album.RelPath -Message (
-                "unpullable after $n attempt(s) while other albums from '$src' pulled: moved to .pn-failed/$($v.Extra) " +
-                "($($v.Verdict)); it is deleted after $([int]$Config['StackFailedRetentionDays']) day(s)")
+            if ($null -ne $v) { $verdict = [string]$v.Verdict; $extra = [string]$v.Extra }
+        }
+        catch { $verdict = "threw: $(Get-PnSeamFaultText -ErrorRecord $_)" }
+        $gaveUpCause = "give-up $($g.GiveUps): it failed in $($g.GiveUps) batches, past the last cool-off ($steps step(s)); $cause"
+        if ($verdict -eq 'MOVED') {
+            $ret  = [int]$Config['StackFailedRetentionDays']
+            $keep = $(if ($ret -gt 0) { "deleted after $ret day(s) (StackFailedRetentionDays)" } else { 'kept for examination (StackFailedRetentionDays = 0)' })
+            Write-PnDecision -Config $Config -Level 'ERROR' -Event 'pn-failed' -Batch $Manifest.BatchId -Album $Album.RelPath `
+                -What "moved to .pn-failed/$extra on '$src' (MOVED)" -Cause $gaveUpCause `
+                -Next "it is $keep; move it back by hand to retry it"
             Add-PnPendingAlert -Config $Config -Message (
-                "Album unpullable, moved to .pn-failed on '$src': $($Album.RelPath). Deleted after $([int]$Config['StackFailedRetentionDays']) day(s) unless moved back by hand.")
-            $excludedAtSource = $true
+                "Album unpullable in $($g.GiveUps) batch(es), moved to .pn-failed on '$src': $($Album.RelPath). It is $keep.")
+            # It left CompletedPath, so the counter guards nothing and would only strand.
+            Clear-PnAttempt -Config $Config -Key $pullKey
         }
         else {
-            $b = $t.ReleaseAlbums($identity.Name, $Manifest.BatchId, [string[]]@([string]$Album.ClaimSlot), (Get-PnClaimCap -Config $Config))
-            $v = $b.Verdicts[[string]$Album.ClaimSlot]
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Album $Album.RelPath -Message (
-                "unpullable after $n attempt(s), but nothing from '$src' has pulled in this batch, which looks like a link " +
-                "fault: released back to the stack ($($v.Verdict)$($v.Extra))")
+            # NOT MOVED (FAILED: the slot is still there; GONE: not in our slot any more;
+            # or no answer). The counter STAYS -- Set-PnPullGiveUp already set its cool-off at
+            # the last step -- because clearing it would hand an album that is still on the
+            # stack a fresh ladder. The slot, if still ours, is released with the others.
+            if ($verdict -ne 'GONE') { Add-PnManifestProperty -Manifest $Album -Name 'ReleasePending' -Value $true }
+            Write-PnDecision -Config $Config -Level 'ERROR' -Event 'pn-failed' -Batch $Manifest.BatchId -Album $Album.RelPath `
+                -What "could NOT be moved to .pn-failed on '$src' ($verdict)" -Cause $gaveUpCause `
+                -Next "it cools off $($g.Hours)h (not selected on this box before $until) and is moved at its next give-up"
         }
     }
+    elseif ($canMove) {
+        $identity = Get-PnPipelineIdentity -Config $Config
+        $released = $false
+        $verdict  = 'no answer'
+        try {
+            $b = $t.ReleaseAlbums($identity.Name, $Manifest.BatchId, [string[]]@([string]$Album.ClaimSlot), (Get-PnClaimCap -Config $Config))
+            $v = $b.Verdicts[[string]$Album.ClaimSlot]
+            if ($null -ne $v) { $verdict = [string]$v.Verdict }
+            $released = (@('RELEASED', 'GONE') -contains $verdict)
+        }
+        catch { $released = $false; $verdict = "threw: $(Get-PnSeamFaultText -ErrorRecord $_)" }
+        if (-not $released) { Add-PnManifestProperty -Manifest $Album -Name 'ReleasePending' -Value $true }
+        $where = $(if ($released) { "released back to '$src' ($verdict)" } else { "its release on '$src' did not land ($verdict), so it is retried every pass" })
+        Write-PnDecision -Config $Config -Level 'WARN' -Event 'giveup' -Batch $Manifest.BatchId -Album $Album.RelPath `
+            -What "this batch gave up on it (give-up $($g.GiveUps) of $steps before .pn-failed)" `
+            -Cause $cause `
+            -Next "$where; it cools off $($g.Hours)h and is not selected on this box before $until"
+    }
     else {
-        Add-PnPendingAlert -Config $Config -Message "Album unpullable, skipping: $($Album.RelPath)"
+        if ($Album.ClaimSlot) { Add-PnManifestProperty -Manifest $Album -Name 'ReleasePending' -Value $true }
+        Write-PnDecision -Config $Config -Level 'WARN' -Event 'giveup' -Batch $Manifest.BatchId -Album $Album.RelPath `
+            -What "this batch gave up on it (give-up $($g.GiveUps))" `
+            -Cause "$cause; '$src' has no claim route to move it" `
+            -Next "it stays where it is and cools off $($g.Hours)h, not selected on this box before $until"
+        if ($g.Exhausted) {
+            Add-PnPendingAlert -Config $Config -Message (
+                "Album unpullable from '$src' in $($g.GiveUps) batch(es); it is retried every $($g.Hours)h: $($Album.RelPath)")
+        }
     }
     Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $Album.RelPath -Source $src -Status 'quarantined'
-
-    # THE COUNTER HAS NOTHING LEFT TO GUARD -- BUT ONLY ON THE PATH THAT MOVED THE ALBUM.
-    #
-    # An exhausted counter excludes this album from every future batch (Batch.ps1's
-    # per-album filter, via Test-PnAttemptExceeded) -- which is exactly right while the
-    # album is still sitting in CompletedPath. The .pn-failed move takes it out of the
-    # source listing, so there the counter is genuinely redundant and clearing it is free.
-    #
-    # THE OTHER TWO PATHS LEAVE THE ALBUM EXACTLY WHERE IT WAS, and clearing the counter
-    # there is an unbounded retry loop, not a tidy-up:
-    #   * released back to the stack -- deliberately offered to ANOTHER pipeline, because
-    #     nothing from this source pulled and that looks like a link fault. Clearing the
-    #     counter makes THIS box re-claim and re-fail it on the very next batch, for ever.
-    #   * skipped (no claiming seam: the retry source, or a stack that does not support
-    #     claims) -- nothing anywhere excludes it, so a permanently unpullable album is
-    #     re-selected every batch, burns MaxTransientAttempts pulls each time and pushes
-    #     one "Album unpullable, skipping" alert per batch until somebody mutes ntfy.
-    # Invoke-PnStaleAttemptSweep (Private/State.ps1) is what stops those counters living
-    # for ever; it is age-bounded precisely so a live counter is never swept.
-    #
-    # Leaving a REDUNDANT one was not merely untidy. Test-PnAnyAttemptRecorded is ONE
-    # directory listing standing in for a per-album MD5 and Test-Path over the whole
-    # source, and its premise is that the state directory is empty on a healthy pipeline.
-    # A single stranded counter falsifies that for ever. MEASURED 2026-09-21 over 3,000
-    # albums: 2.28 ms per Assemble poll with an empty StateDir, 5,394 ms with one stranded
-    # file -- a 2,365x penalty, every poll.
-    if ($excludedAtSource) { Clear-PnAttempt -Config $Config -Key $pullKey }
     return ''
+}
+
+function Invoke-PnCedeDownSource {
+    <#
+        Spec B. A source still down at the end of a Pull pass, first found down at least
+        SourceDownCedeMinutes ago, is CEDED out of the batch: its pending, uncommitted albums
+        go back for any pipeline -- uncounted, since an outage is no verdict on an album --
+        and the batch stops waiting for it. Before this a dead box held the whole batch for
+        as long as it stayed dead (2026-09-30: hours, while its chunks drained into
+        quarantine). 0 turns this off. Returns source -> albums ceded.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][object]$TransferSet,
+        [Parameter(Mandatory)][object]$Manifest, [Parameter(Mandatory)][hashtable]$Down,
+        # Sources whose outage this pass found: their DOWN line was just written, so no
+        # "still DOWN" line for them this pass.
+        [AllowEmptyCollection()][string[]]$Fresh = @(),
+        [datetime]$Now = (Get-Date),
+        # Pull's claiming-transfer cache; a fresh one when a caller passes none.
+        [hashtable]$Cache = @{}
+    )
+    $out = @{}
+    $budget = [int]$Config['SourceDownCedeMinutes']
+    foreach ($src in @($Down.Keys | Sort-Object)) {
+        $since = Get-PnSourceDownSince -Manifest $Manifest -Source $src
+        if ($null -eq $since) { continue }
+        $mins      = ($Now.ToUniversalTime() - $since).TotalMinutes
+        $sinceText = $since.ToLocalTime().ToString('HH:mm')
+        if ($budget -le 0 -or $mins -lt $budget) {
+            if ($Fresh -contains $src) { continue }
+            # ONE line per down source per pass (spec H), not one per album: the per-album
+            # lines were written as not-charged when each failure was judged.
+            $nextText = $(if ($budget -le 0) { 'the batch waits for it (SourceDownCedeMinutes = 0)' }
+                          else { "ceded out of this batch at $($since.AddMinutes($budget).ToLocalTime().ToString('HH:mm')) if it has not answered by then" })
+            Write-PnDecision -Config $Config -Level 'WARN' -Event 'outage' -Batch $Manifest.BatchId `
+                -What ("'{0}' is still DOWN after {1:n0} min{2}" -f $src, $mins, $(if ($budget -gt 0) { " of its $budget-min budget" } else { '' })) `
+                -Cause "down since $sinceText; this pass: $($Down[$src])" `
+                -Next $nextText
+            continue
+        }
+        # NOT an album whose staged copy IS the album (Test-PnStagedCopyIsAlbum): its source
+        # deleted the original after the pull verified, so ceding -- which discards the local
+        # copy -- would lose it. It waits on nothing; Stage takes it. A source that does not
+        # claim is 'down' only when its transfer throws (a full disk under the retry source),
+        # so this is exactly the case where its earlier, finished pulls are sitting here.
+        $gone = @(@($Manifest.Albums) | Where-Object {
+            [string](Get-PnAlbumSource -Album $_) -eq $src -and $_.Status -eq 'pending' -and -not $_.Committed -and
+            -not (Test-PnStagedCopyIsAlbum -Config $Config -TransferSet $TransferSet -Album $_ -Cache $Cache) })
+        foreach ($a in $gone) {
+            Set-PnAlbumCeded -Config $Config -Manifest $Manifest -Album $a -Event 'cede' `
+                -Reason ("'{0}' has not answered for {1:n0} min (SourceDownCedeMinutes = {2})" -f $src, $mins, $budget) `
+                -Next 'back on its stack for any pipeline when the claim is released; its attempts are untouched'
+            # Released at Pull's cleanup or by the next pass; see Invoke-PnRetryPendingRelease.
+            if ($a.ClaimSlot) { Add-PnManifestProperty -Manifest $a -Name 'ReleasePending' -Value $true }
+        }
+        [void](Clear-PnSourceDown -Manifest $Manifest -Source $src)
+        Save-PnManifest -Config $Config -Manifest $Manifest
+        Write-PnDecision -Config $Config -Level 'WARN' -Event 'cede' -Batch $Manifest.BatchId `
+            -What "ceded $($gone.Count) album(s) from '$src' out of this batch" `
+            -Cause ("it has not answered since {0} ({1:n0} min >= SourceDownCedeMinutes {2}); last: {3}" -f $sinceText, $mins, $budget, $Down[$src]) `
+            -Next 'the batch carries on without them; their claims are released now or at the end of Pull, uncounted, so any pipeline can take them when the source answers'
+        if ($gone.Count -gt 0) {
+            Add-PnPendingAlert -Config $Config -Message (
+                "'$src' has not answered since $sinceText; $($gone.Count) album(s) were ceded out of batch " +
+                "$($Manifest.BatchId) so it could carry on. They are picked up again when '$src' answers.")
+        }
+        $out[$src] = $gone.Count
+    }
+    return $out
+}
+
+function Close-PnSourceOutage {
+    <#
+        A source that answers again: clears its SourceDown record and, if there was one, says
+        how long it was down and what proved it is back (spec H). No record, no line.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][object]$Manifest,
+        [Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Proof
+    )
+    $since = Get-PnSourceDownSince -Manifest $Manifest -Source $Source
+    if (-not (Clear-PnSourceDown -Manifest $Manifest -Source $Source)) { return }
+    $for = $(if ($null -ne $since) { '{0:n0} min' -f ((Get-Date).ToUniversalTime() - $since).TotalMinutes } else { 'an unknown time' })
+    Write-PnDecision -Config $Config -Level 'INFO' -Event 'outage' -Batch $Manifest.BatchId `
+        -What "'$Source' is UP again after $for down" -Cause $Proof `
+        -Next 'its albums are pulled again from this pass on'
+}
+
+function Invoke-PnRetryPendingRelease {
+    <#
+        Spec C. An album given up or ceded while its claim route was down could not have its
+        claim released then; it carries ReleasePending. Every Pull pass tries those first,
+        so the album is back on its stack the moment the route answers, not at the end of
+        Pull. RELEASED and GONE both mean the slot is empty (GONE: released already).
+        Returns how many landed. If the source is still down when Pull ends, the last net is
+        the next Assemble: its reconcile returns every claim this pipeline still holds from a
+        finished batch, and another pipeline's reaper takes an idle one after
+        ClaimReleaseMinutes.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][object]$TransferSet,
+        [Parameter(Mandatory)][object]$Manifest
+    )
+    $held = @(@($Manifest.Albums) | Where-Object { $_.PSObject.Properties['ReleasePending'] -and $_.ReleasePending -and $_.ClaimSlot })
+    if ($held.Count -eq 0) { return 0 }
+    $identity = $null
+    $landed = 0
+    $changed = $false
+    # A source with no claim route right now is skipped without a line: that IS its outage,
+    # and the outage lines already say so once per pass.
+    foreach ($grp in @($held | Group-Object -Property { Get-PnAlbumSource -Album $_ })) {
+        $src = [string]$grp.Name
+        $t = $null
+        try {
+            $cand = $TransferSet.Source($src)
+            if ((Test-PnTransferClaims -Transfer $cand) -and $cand.SupportsClaims()) { $t = $cand }
+        }
+        catch { $t = $null }
+        if ($null -eq $t) { continue }
+        if ($null -eq $identity) { $identity = Get-PnPipelineIdentity -Config $Config }
+        $r = $null
+        $failure = ''
+        try {
+            $r = $t.ReleaseAlbums($identity.Name, $Manifest.BatchId,
+                                  [string[]]@($grp.Group | ForEach-Object { [string]$_.ClaimSlot }), (Get-PnClaimCap -Config $Config))
+        }
+        catch { $failure = "the release command threw: $(Get-PnSeamFaultText -ErrorRecord $_)" }
+        $verdicts = $(if ($null -ne $r -and $null -ne $r.Verdicts) { $r.Verdicts } else { @{} })
+        if (-not $failure -and $null -ne $r -and [string]$r.Status -and [string]$r.Status -ne 'ok') {
+            $failure = "the release command answered $($r.Status) $($r.Detail)".TrimEnd()
+        }
+        foreach ($a in @($grp.Group)) {
+            $v = $verdicts[[string]$a.ClaimSlot]
+            if ($null -ne $v -and @('RELEASED', 'GONE') -contains [string]$v.Verdict) {
+                $a.ReleasePending = $false; $landed++; $changed = $true
+                Write-PnDecision -Config $Config -Level 'INFO' -Event 'release' -Batch $Manifest.BatchId -Album $a.RelPath `
+                    -What "its claim on '$src' is released ($($v.Verdict))" `
+                    -Cause 'the release could not land when the album was given up or ceded' `
+                    -Next 'it is back on its stack for any pipeline'
+                continue
+            }
+            # ONCE PER ALBUM (spec H table), not every pass: a source down for an hour would
+            # otherwise repeat this line twelve times. ReleaseWarned rides in the manifest so a
+            # restart does not repeat it either.
+            if ($a.PSObject.Properties['ReleaseWarned'] -and $a.ReleaseWarned) { continue }
+            Add-PnManifestProperty -Manifest $a -Name 'ReleaseWarned' -Value $true; $changed = $true
+            $said = $(if ($failure) { $failure } elseif ($null -ne $v) { "the stack answered $($v.Verdict)" } else { 'the release command did not confirm it' })
+            Write-PnDecision -Config $Config -Level 'WARN' -Event 'release' -Batch $Manifest.BatchId -Album $a.RelPath `
+                -What "its claim release on '$src' is still pending" -Cause $said `
+                -Next 'tried again every Pull pass and by the cleanup at the end of Pull; the next Assemble reconciles it if Pull ends first'
+        }
+    }
+    if ($changed) { Save-PnManifest -Config $Config -Manifest $Manifest }
+    return $landed
 }
 
 function Invoke-PnPullCleanup {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][object]$TransferSet,
-        [Parameter(Mandatory)][object]$Manifest, [Parameter(Mandatory)][hashtable]$Cache
+        [Parameter(Mandatory)][object]$Manifest, [Parameter(Mandatory)][hashtable]$Cache,
+        # Sources the Pull pass that ends here found DOWN (name -> why). NOT ASKED: a call to a
+        # stack that did not answer minutes ago cannot land, and it is not free -- MEASURED
+        # 2026-09-30 on box1 (verify-midtransfer-death.ps1), a claim call to a box that
+        # accepts TCP and never answers costs ~3 min, half of the ~6 min pass that cedes.
+        # Its claims are the next Assemble's reconcile; ReleasePending stays set until then.
+        [hashtable]$Down = @{}
     )
     $identity = $null
     foreach ($grp in @(@($Manifest.Albums) | Where-Object { $_.ClaimSlot } | Group-Object -Property { Get-PnAlbumSource -Album $_ })) {
         $src = [string]$grp.Name
+        if ($Down.ContainsKey($src)) {
+            $held = @($grp.Group | Where-Object { -not $_.Committed }).Count
+            Write-PnDecision -Config $Config -Level 'WARN' -Event 'release' -Batch $Manifest.BatchId `
+                -What "claim cleanup on '$src' skipped at the end of Pull ($held uncommitted claim(s) still held there)" `
+                -Cause "it is down in this pass: $($Down[$src])" `
+                -Next "the next Assemble's reconcile returns them once '$src' answers; another pipeline's reaper takes an idle one after ClaimReleaseMinutes"
+            continue
+        }
         # PER STACK: one stack that throws must not stop the others being cleaned.
         try {
             $t = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $Cache
@@ -981,6 +1294,14 @@ function Invoke-PnPullCleanup {
             $done = [string[]]@($grp.Group | Where-Object { $_.Committed } | ForEach-Object { [string]$_.ClaimSlot })
             $keep = [string[]]@($grp.Group | Where-Object { $_.Status -eq 'pending' -and -not $_.Committed } | ForEach-Object { [string]$_.ClaimSlot })
             $r = $t.CleanClaimBatch($identity.Name, $Manifest.BatchId, $done, $keep, (Get-PnClaimCap -Config $Config))
+            # The cleanup released every slot it was not told to keep, which includes every
+            # album still flagged ReleasePending on this stack (spec C). A slot it could not
+            # return (STUCK) is the next Assemble's reconcile to finish; Pull is over.
+            if ([string]$r.Status -eq 'ok') {
+                foreach ($a in @($grp.Group)) {
+                    if ($a.PSObject.Properties['ReleasePending'] -and $a.ReleasePending) { $a.ReleasePending = $false }
+                }
+            }
             if (@($r.Left).Count -gt 0) {
                 Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Message (
                     "$(@($r.Left).Count) committed album(s) on '$src' still hold files that would not delete; " +
@@ -994,10 +1315,12 @@ function Invoke-PnPullCleanup {
         }
         catch { Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Message "could not clean up this batch's claims on '$src' (the next Assemble retries): $($_.Exception.Message)" }
     }
+    # The cleared ReleasePending flags, on disk.
+    Save-PnManifest -Config $Config -Manifest $Manifest
 
     # The stacks the loop above never visits: no recorded claim of this batch is on them. The
     # second pass of Invoke-PnReleaseUnrecordedClaims -- the first ran when Pull started.
-    Invoke-PnReleaseUnrecordedClaims -Config $Config -TransferSet $TransferSet -Manifest $Manifest
+    Invoke-PnReleaseUnrecordedClaims -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Down $Down
 }
 
 function Invoke-PnReleaseUnrecordedClaims {
@@ -1020,7 +1343,10 @@ function Invoke-PnReleaseUnrecordedClaims {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][object]$TransferSet,
-        [Parameter(Mandatory)][object]$Manifest
+        [Parameter(Mandatory)][object]$Manifest,
+        # Sources the Pull pass calling this found DOWN (name -> why): not asked. See
+        # Invoke-PnPullCleanup's -Down.
+        [hashtable]$Down = @{}
     )
     $withClaims = @{}
     foreach ($a in @(@($Manifest.Albums) | Where-Object { $_.ClaimSlot })) {
@@ -1029,6 +1355,9 @@ function Invoke-PnReleaseUnrecordedClaims {
     $identity = $null
     foreach ($src in @($TransferSet.SourceNames())) {
         if ($src -eq $script:PnRetrySource -or $withClaims.ContainsKey([string]$src)) { continue }
+        # No line: this check finds nothing on a healthy stack, and the pass already said
+        # the source is down. The next Assemble's reconcile covers what it would have found.
+        if ($Down.ContainsKey([string]$src)) { continue }
         try {
             $t = $TransferSet.Source($src)
             if (-not (Test-PnTransferClaims -Transfer $t)) { continue }
