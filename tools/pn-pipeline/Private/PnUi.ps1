@@ -48,6 +48,7 @@ public class PnUi {
     // so the asynchronous form is the better fit as well as the safe one.
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int c);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     // SendMessageTIMEOUT, and never plain SendMessage. SendMessage blocks the CALLING
     // thread until the TARGET window's thread dispatches the message, and a window that
@@ -269,6 +270,81 @@ function Get-PnForegroundInfo {
     [void][PnUi]::GetWindowText($h, $t, 512)
     $name = try { (Get-Process -Id $p -ErrorAction Stop).ProcessName } catch { 'unknown' }
     return "hwnd=$h pid=$p ($name) title='$($t.ToString())'"
+}
+
+function Assert-PnWindowMaximized {
+    <#
+        Makes a window maximised and waits until it has SETTLED there. Returns Maximized
+        (what IsZoomed says at the end), Changed (whether it had to act) and WaitedMs.
+
+        WHY (2026-09-30). The click points are fixed DIP offsets from the window's edges,
+        measured with Platinum Notes maximised at the console's resolution, and PN scales
+        its whole layout with its WINDOW SIZE -- so an un-maximised window moves every
+        button away from where the click lands. Since the queue reset restarts PN before
+        each processing run, it came back un-maximised every time.
+
+        SETTLED means IsZoomed AND two consecutive window rects equal. A maximise is
+        animated and PN re-lays itself out: the rect read the instant IsZoomed flips can
+        still be growing. The request is sent once more halfway through the wait, because
+        the async form posts it and a PN still starting up can drop it.
+
+        The Win32 calls come in as scriptblocks so the waiting logic is testable without a
+        window; Set-PnMaximized supplies the real ones.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][scriptblock]$IsZoomed,
+        [Parameter(Mandatory)][scriptblock]$Maximize,
+        [Parameter(Mandatory)][scriptblock]$GetRect,
+        [Parameter(Mandatory)][scriptblock]$Sleep,
+        [int]$TimeoutMs = 5000,
+        [int]$StepMs = 200
+    )
+    if (& $IsZoomed) { return [PSCustomObject]@{ Maximized = $true; Changed = $false; WaitedMs = 0 } }
+
+    & $Maximize
+    $again  = $false
+    $waited = 0
+    $prev   = $null
+    while ($waited -lt $TimeoutMs) {
+        & $Sleep $StepMs
+        $waited += $StepMs
+        if (& $IsZoomed) {
+            $rect = [string](& $GetRect)
+            if ($null -ne $prev -and $rect -eq $prev) {
+                return [PSCustomObject]@{ Maximized = $true; Changed = $true; WaitedMs = $waited }
+            }
+            $prev = $rect
+            continue
+        }
+        $prev = $null
+        if (-not $again -and $waited -ge ($TimeoutMs / 2)) { & $Maximize; $again = $true }
+    }
+    return [PSCustomObject]@{ Maximized = [bool](& $IsZoomed); Changed = $true; WaitedMs = $waited }
+}
+
+function Set-PnMaximized {
+    <#
+        Maximises Platinum Notes' window before a click; see Assert-PnWindowMaximized.
+        ShowWindowAsync, never ShowWindow: PN's UI thread can be blocked, and a synchronous
+        ShowWindow into a blocked thread was measured still waiting after 8s (the note on
+        ShowWindowAsync above). IsZoomed and GetWindowRect only read state.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][IntPtr]$Handle)
+
+    Initialize-PnUiType
+    # Closures over $Handle hold only interop calls: GetNewClosure rebinds to a module
+    # where this module's private functions are invisible (see Invoke-PnAddFolder).
+    return Assert-PnWindowMaximized `
+        -IsZoomed { [PnUi]::IsZoomed($Handle) }.GetNewClosure() `
+        -Maximize { [void][PnUi]::ShowWindowAsync($Handle, 3) }.GetNewClosure() `
+        -GetRect  {
+            $r = New-Object PnUi+RECT
+            [void][PnUi]::GetWindowRect($Handle, [ref]$r)
+            "$($r.L),$($r.T),$($r.R),$($r.B)"
+        }.GetNewClosure() `
+        -Sleep    { param($ms) Start-Sleep -Milliseconds $ms }
 }
 
 function Set-PnForeground {

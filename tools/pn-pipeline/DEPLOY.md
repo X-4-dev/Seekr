@@ -1075,6 +1075,18 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.50.6.** Nothing to do. One fix:
+
+- **Platinum Notes is maximised before every click.** The click points are fixed offsets
+  from the window's edges, measured with PN maximised at the console's resolution, and PN
+  scales its whole layout with its window size. Since the queue reset restarts PN before
+  each processing run, it came back un-maximised every time. PN is now launched maximised,
+  and ADD FOLDER and START both maximise it (if needed) after bringing it forward and
+  before reading its position. They wait until the maximise has finished and the window's
+  size has stopped changing. A window that had to be maximised logs an INFO line. One that
+  would not maximise logs a WARN and is clicked anyway, as with the foreground check.
+  `diagnose-clicks.ps1`'s "maximised" line should now read True during a batch.
+
 **Upgrading to 2.50.5.** Nothing to do. Two changes:
 
 - **Every shell command PN sends has the keep-alive, not only the listing.** Claims,

@@ -170,7 +170,9 @@ function Invoke-PnAddFolder {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Path,
-        [int]$DialogTimeoutSeconds = 20
+        [int]$DialogTimeoutSeconds = 20,
+        # For the log. Optional so Test-PnHandover.ps1 and a console can call this bare.
+        [hashtable]$Config
     )
 
     if (-not (Test-Path -LiteralPath $Path)) { throw "Staging root does not exist: $Path" }
@@ -186,6 +188,9 @@ function Invoke-PnAddFolder {
         Write-Warning ("Could not confirm Platinum Notes is in the foreground; clicking anyway. " +
                        "Foreground is: $(Get-PnForegroundInfo)")
     }
+    # AFTER the foreground work (whose last resort is a minimise and restore), BEFORE the
+    # geometry is read: the offsets below were measured on a maximised window.
+    Invoke-PnEnsureMaximized -Handle $win.Handle -Config $Config -Button 'ADD FOLDER'
 
     $geo = Get-PnWindowGeometry -Handle $win.Handle
     # Measured against the real window: ADD FOLDER sits 146.7 DIP right of the left
@@ -261,9 +266,35 @@ function Invoke-PnAddFolder {
     if (-not $closed) { throw "The Browse For Folder dialog did not accept $Path." }
 }
 
+function Invoke-PnEnsureMaximized {
+    <#
+        Maximises Platinum Notes before a click and says so in the log: INFO when it had to
+        act (so a PN that keeps coming back un-maximised is visible), WARN when it could
+        not. Clicks anyway either way, like the foreground check: a missed click is caught
+        by the dialog and output checks after it, and refusing would stop a click that
+        might well land.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][IntPtr]$Handle, [hashtable]$Config, [string]$Button = 'the button')
+    $max = Set-PnMaximized -Handle $Handle
+    $msg = ''; $level = ''
+    if (-not $max.Maximized) {
+        $level = 'WARN'
+        $msg = ("could not maximise Platinum Notes before clicking $Button (still not maximised after " +
+                "$($max.WaitedMs) ms); clicking anyway, but the click points were measured on a maximised window")
+    }
+    elseif ($max.Changed) {
+        $level = 'INFO'
+        $msg = "Platinum Notes was not maximised; maximised it before clicking $Button ($($max.WaitedMs) ms)"
+    }
+    if (-not $msg) { return }
+    if ($null -ne $Config) { Write-PnLog -Config $Config -Level $level -Event 'process' -Message $msg }
+    elseif ($level -eq 'WARN') { Write-Warning $msg }
+}
+
 function Invoke-PnStartButton {
     [CmdletBinding()]
-    param()
+    param([hashtable]$Config)
 
     [void](Assert-PnDpiAware)
     $win = Get-PnMainWindow
@@ -273,6 +304,7 @@ function Invoke-PnStartButton {
         Write-Warning ("Could not confirm Platinum Notes is in the foreground; clicking START anyway. " +
                        "Foreground is: $(Get-PnForegroundInfo)")
     }
+    Invoke-PnEnsureMaximized -Handle $win.Handle -Config $Config -Button 'START'
 
     $geo = Get-PnWindowGeometry -Handle $win.Handle
     $x = [int]($geo.Right - (146.7 * $geo.Scale))
@@ -385,17 +417,19 @@ function New-PnRealWorker {
             # ADD FOLDER on the staging ROOT, not the individual files: this is what
             # gives PN an input tree to mirror. AudioPaths is still the expected-count
             # source, because it is the manifest's view of what should come back.
-            Invoke-PnAddFolder -Path $InputRoot
+            Invoke-PnAddFolder -Path $InputRoot -Config $this.Config
             Start-Sleep -Seconds 2
-            Invoke-PnStartButton
+            Invoke-PnStartButton -Config $this.Config
         }
         catch {
             # Nothing was enqueued: the handover itself failed.
             return [PSCustomObject]@{ Success = $false; Started = $false; Reason = "pn control failed: $($_.Exception.Message)" }
         }
 
+        # A plain scriptblock resolves $cfgForClick up the call stack, as $cfgForBeat does below.
+        $cfgForClick = $this.Config
         $started = Wait-PnProcessingStarted -CountOutputs $countOut -FirstOutputTimeoutSeconds 180 -Retry {
-            Invoke-PnStartButton
+            Invoke-PnStartButton -Config $cfgForClick
         }
         if (-not $started.Started -and $preExisting -eq 0) {
             # Nothing at all appeared, twice. That is a control failure, not a batch of
@@ -814,7 +848,9 @@ function Invoke-PnApplicationLaunch {
     if (-not (Test-Path -LiteralPath $Config.PnExePath)) {
         throw "Platinum Notes not found at $($Config.PnExePath)"
     }
-    $proc = Start-Process -FilePath $Config.PnExePath -PassThru
+    # Maximized: a request for the first window only, which an application can override
+    # with its own saved placement -- so every click also maximises (Invoke-PnEnsureMaximized).
+    $proc = Start-Process -FilePath $Config.PnExePath -PassThru -WindowStyle Maximized
 
     # The pipe is created when the main window first activates, so it doubles as a
     # readiness signal even though the pipeline no longer enqueues through it.
