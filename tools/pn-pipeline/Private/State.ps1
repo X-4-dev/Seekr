@@ -231,6 +231,125 @@ function Clear-PnPullAttempt {
     }
 }
 
+function Get-PnPullCoolOffLadder {
+    <#
+        PullCoolOffHours as numbers (spec D). Get-PnConfig validates the key; this falls back
+        to the default for a hand-built config that has none, so no caller has to.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $h = @(@($Config['PullCoolOffHours']) | Where-Object { $null -ne $_ } | ForEach-Object { [double]$_ } | Where-Object { $_ -gt 0 })
+    if ($h.Count -eq 0) { $h = @([double]1, [double]6, [double]24) }
+    return $h
+}
+
+function Set-PnPullGiveUp {
+    <#
+        A batch has given up on this album (MaxTransientAttempts failed pulls): record the
+        give-up and when it may be selected again (spec D).
+
+        The batch count is RESET to 0 so the next batch that selects it gets its full
+        MaxTransientAttempts; GiveUps is what carries across batches. Give-up k within the
+        ladder cools off ladder[k] hours; past the end, Exhausted is true (the caller moves
+        the album to .pn-failed where it can) and the cool-off repeats the last step, which
+        is what bounds an album that cannot be moved.
+
+        Against THIS release, like every pull counter: Resolve-PnAttemptTable hands back an
+        empty table for a different release at the same path, so it starts at give-up 1.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$Key,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Release,
+        [datetime]$Now = (Get-Date)
+    )
+    $t = Resolve-PnAttemptTable -Config $Config -Key $Key -Release $Release
+    $g = 0
+    if ($t.ContainsKey('GiveUps')) { $g = [int]$t['GiveUps'] }
+    $g++
+    $ladder    = @(Get-PnPullCoolOffLadder -Config $Config)
+    $exhausted = ($g -gt $ladder.Count)
+    $hours     = $(if ($exhausted) { $ladder[$ladder.Count - 1] } else { $ladder[$g - 1] })
+    $notBefore = $Now.ToUniversalTime().AddHours($hours)
+
+    $t['GiveUps']   = $g
+    $t['pull']      = 0
+    $t['NotBefore'] = $notBefore.ToString('o')
+    $t['Key']       = $Key
+    if (-not [string]::IsNullOrEmpty($Release)) { $t['Release'] = $Release }
+    Save-PnAttemptTable -Config $Config -Key $Key -Table $t
+    return [PSCustomObject]@{ GiveUps = $g; Exhausted = $exhausted; Hours = [double]$hours; NotBeforeUtc = $notBefore }
+}
+
+function Get-PnPullCoolOffIndex {
+    <#
+        Every album cooling off right now: "<Key>|<Release>" -> NotBefore (UTC). ONE read of
+        the counter files per selection (spec F), replacing an MD5 and a Test-Path per album
+        that ran whenever any counter existed -- MEASURED 2026-09-21 at 5,394 ms per poll
+        over 3,000 albums with a single counter present. Its cost is per COUNTER FILE, not
+        per album, and a healthy StateDir holds few.
+
+        Only a FUTURE NotBefore counts. A counter from 2.50.x (an exhausted 'pull' count and
+        no NotBefore) does not exclude its album any more: under the ladder, that album's
+        next exhausted failure is simply give-up 1.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config, [datetime]$Now = (Get-Date))
+    $idx = @{}
+    $dir = [string]$Config['StateDir']
+    if ([string]::IsNullOrWhiteSpace($dir) -or -not (Test-Path -LiteralPath $dir)) { return $idx }
+    $nowUtc = $Now.ToUniversalTime()
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter 'attempts-*.psd1' -File -ErrorAction SilentlyContinue)) {
+        $t = $null
+        try { $t = Import-PowerShellDataFile -LiteralPath $f.FullName } catch { continue }
+        if ($null -eq $t -or -not $t.ContainsKey('NotBefore') -or -not $t.ContainsKey('Key')) { continue }
+        $nb = ConvertFrom-PnManifestTime -Text ([string]$t['NotBefore'])
+        if ($null -eq $nb -or $nb -le $nowUtc) { continue }
+        $idx["$([string]$t['Key'])|$([string]$t['Release'])"] = $nb
+    }
+    return $idx
+}
+
+function Test-PnPullCoolingOff {
+    # One hashtable lookup; see Get-PnPullCoolOffIndex. @{} keys compare case-insensitively.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Source,
+        [Parameter(Mandatory)][string]$RelPath,
+        [Parameter(Mandatory)][int]$TrackCount,
+        [Parameter(Mandatory)][long]$Bytes
+    )
+    if ($Index.Count -eq 0) { return $false }
+    $k = (Get-PnPullAttemptKey -Source $Source -RelPath $RelPath) + '|' + (Get-PnAlbumRelease -TrackCount $TrackCount -Bytes $Bytes)
+    return $Index.ContainsKey($k)
+}
+
+function Clear-PnSourcePullAttempt {
+    <#
+        Every pull counter of ONE stack (spec G, `retry -Source`): after a known outage, the
+        operator's way to make that stack's penalised albums selectable at once. Found by the
+        Key each counter records, like Clear-PnPullAttempt; per-stack keys are
+        'pull|<source>|<relpath>'.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Source)
+    $n = 0
+    $dir = [string]$Config['StateDir']
+    if ([string]::IsNullOrWhiteSpace($dir) -or -not (Test-Path -LiteralPath $dir)) { return $n }
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter 'attempts-pull_*.psd1' -File -ErrorAction SilentlyContinue)) {
+        $table = $null
+        try { $table = Import-PowerShellDataFile -LiteralPath $f.FullName } catch { continue }
+        $parts = @(([string]$table['Key']) -split '\|', 3)
+        if ($parts.Count -eq 3 -and $parts[0] -eq 'pull' -and $parts[1] -ieq $Source) {
+            [System.IO.File]::Delete($f.FullName)
+            $n++
+        }
+    }
+    return $n
+}
+
 function Clear-PnAttempt {
     [CmdletBinding()]
     param(
