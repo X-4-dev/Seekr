@@ -175,7 +175,8 @@ Describe 'Assemble stops ignoring an album that merely shares a name' {
             $t = New-PnTransfer -Config $c -Kind 'Local'
             $a = @($t.ListAlbums() | Where-Object { $_.RelPath -eq 'Artist\Album' })[0]
             $relA = Get-PnAlbumRelease -TrackCount $a.TrackCount -Bytes $a.Bytes
-            foreach ($i in 1..3) { Add-PnAttempt -Config $c -Key 'Artist\Album' -Phase 'pull' -Release $relA | Out-Null }
+            # Given up on and cooling off (2.51.0): the cool-off must not hide release B.
+            $null = Set-PnPullGiveUp -Config $c -Key 'Artist\Album' -Release $relA
 
             # Release B arrives at the same path: three tracks, quite different bytes.
             Remove-Item -LiteralPath $dir -Recurse -Force
@@ -205,7 +206,8 @@ Describe 'Assemble stops ignoring an album that merely shares a name' {
             $t = New-PnTransfer -Config $c -Kind 'Local'
             $a = @($t.ListAlbums() | Where-Object { $_.RelPath -eq 'Artist\Album' })[0]
             $rel = Get-PnAlbumRelease -TrackCount $a.TrackCount -Bytes $a.Bytes
-            foreach ($i in 1..3) { Add-PnAttempt -Config $c -Key 'Artist\Album' -Phase 'pull' -Release $rel | Out-Null }
+            # A give-up (2.51.0): the cool-off, not a spent count, is what refuses it now.
+            $null = Set-PnPullGiveUp -Config $c -Key 'Artist\Album' -Release $rel
 
             $res = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
             return [PSCustomObject]@{ Success = $res.Success; Outcome = $res.Outcome }

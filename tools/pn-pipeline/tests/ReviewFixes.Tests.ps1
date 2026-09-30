@@ -166,8 +166,9 @@ Describe 'The attempt filter does not stat every album in the source' {
         $calls | Should -Be 0 -Because 'an empty state directory answers for every album at once'
     }
 
-    It 'still quarantines by record once something has failed' {
-        $cfg = @{ StateDir = (Join-Path $TestDrive ('b' + [guid]::NewGuid().ToString('n')))
+    It 'still leaves out an album cooling off after a give-up' {
+        $d = Join-Path $TestDrive ('b' + [guid]::NewGuid().ToString('n'))
+        $cfg = @{ StateDir = (Join-Path $d 'state'); LogDir = (Join-Path $d 'logs')
                   BatchTargetTracks = 500; BatchMaxGB = 60; MaxTransientAttempts = 3 }
         New-Item -ItemType Directory -Path $cfg.StateDir -Force | Out-Null
 
@@ -177,7 +178,8 @@ Describe 'The attempt filter does not stat every album in the source' {
             # no release fingerprint belongs to no album and quarantines nothing, because
             # `Artist\Album` is not unique over time.
             $rel = Get-PnAlbumRelease -TrackCount 1 -Bytes ([long]1)
-            1..3 | ForEach-Object { $null = Add-PnAttempt -Config $c -Key 'Bad\Album' -Phase 'pull' -Release $rel }
+            # A give-up (2.51.0): a future NotBefore is what excludes it now, not a spent count.
+            $null = Set-PnPullGiveUp -Config $c -Key 'Bad\Album' -Release $rel
 
             $t = [PSCustomObject]@{}
             $t | Add-Member ScriptMethod BeginSourceScan { }

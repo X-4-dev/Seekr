@@ -102,3 +102,75 @@ Describe 'Clear-PnSourcePullAttempt' {
         $r.Left | Should -Be 1
     }
 }
+
+Describe 'Selection skips cooling albums, through the index' {
+    BeforeAll { . "$PSScriptRoot\ClaimTestHelpers.ps1" }
+    BeforeEach {
+        $script:root = Join-Path $TestDrive ('sel' + [guid]::NewGuid().ToString('n').Substring(0, 6))
+        $stack = Join-Path $script:root 'stack1'
+        $script:cfg = @{
+            Root = $script:root; BatchesDir = (Join-Path $script:root 'batches'); FailedDir = (Join-Path $script:root 'failed')
+            StateDir = (Join-Path $script:root 'state'); LogDir = (Join-Path $script:root 'logs')
+            PnInputDir = (Join-Path $script:root 'in'); PnOutputDir = (Join-Path $script:root 'out')
+            NtfyUrl = ''; BatchTargetTracks = 500; BatchMaxGB = 60; DiskMarginGB = 0; MaxTransientAttempts = 3
+            CleanEmptySourceDirs = $true; MaxAlbumDisambiguation = 20; PipelineName = 'pnA'; ClaimReleaseMinutes = 30
+            PullChunkGB = 10; StackFailedRetentionDays = 7; PullCoolOffHours = @(1, 6, 24)
+            Sources = @(@{ Name = 'stack1'; CompletedPath = $stack; LocalCompletedRoot = $stack })
+        }
+        foreach ($d in @($script:cfg.BatchesDir, $script:cfg.FailedDir, $script:cfg.StateDir, $script:cfg.LogDir, $script:cfg.PnInputDir, $script:cfg.PnOutputDir)) {
+            New-Item -ItemType Directory -Path $d -Force | Out-Null
+        }
+        foreach ($a in 'Cool', 'Past', 'Legacy', 'Fresh') { New-PnTestAlbum -Path (Join-Path $stack "$a\Album") }
+    }
+
+    It 'leaves out only the album still cooling, on the <Route> route, with no per-album file probe' -ForEach @(
+        @{ Route = 'inventory' }, @{ Route = 'walk' }
+    ) {
+        $paths = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; route = $Route } {
+            param($c, $route)
+            # New-PnTestAlbum writes two 100-byte tracks.
+            $rel = Get-PnAlbumRelease -TrackCount 2 -Bytes 200
+            $null = Set-PnPullGiveUp -Config $c -Key (Get-PnPullAttemptKey -Source 'stack1' -RelPath 'Cool\Album') -Release $rel
+            $null = Set-PnPullGiveUp -Config $c -Key (Get-PnPullAttemptKey -Source 'stack1' -RelPath 'Past\Album') -Release $rel -Now (Get-Date).AddHours(-2)
+            $lk = Get-PnPullAttemptKey -Source 'stack1' -RelPath 'Legacy\Album'
+            Save-PnAttemptTable -Config $c -Key $lk -Table @{ pull = 9; Release = $rel; Key = $lk }
+            Mock Test-PnAttemptExceeded { throw 'selection must not probe counters album by album' }
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                # The Local seam has NO TryGetSourceInventory, so it always walks. The
+                # inventory route needs one, in the shape ConvertFrom-PnFindAggregate returns.
+                if ($route -eq 'inventory') {
+                    $set.Source('stack1') | Add-Member ScriptMethod TryGetSourceInventory {
+                        [PSCustomObject]@{ Unparsed = 0; Files = 8; Albums = @(foreach ($n in 'Cool', 'Past', 'Legacy', 'Fresh') {
+                            [PSCustomObject]@{ RelPath = "$n\Album"; TrackCount = 2; Bytes = [long]200; LastWriteTime = (Get-Date).AddDays(-1) } }) }
+                    } -Force
+                }
+                $sel = Get-PnBatchSelection -Config $c -TransferSet $set
+                [PSCustomObject]@{
+                    Route = [string]$sel.Source
+                    Paths = @($sel.Units | ForEach-Object { @($_.Albums) } | ForEach-Object { [string]$_.RelPath } | Sort-Object) }
+            } finally { $set.Dispose() }
+        }
+        $paths.Route | Should -Be $Route -Because 'each case must exercise the route it names'
+        $paths.Paths | Should -Be @('Fresh\Album', 'Legacy\Album', 'Past\Album')
+    }
+
+    It 'logs a cooloff line when a source''s skipped count changes, and not on every poll' {
+        $lines = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $script:PnCoolOffLogged = @{}
+            $rel = Get-PnAlbumRelease -TrackCount 2 -Bytes 200
+            $null = Set-PnPullGiveUp -Config $c -Key (Get-PnPullAttemptKey -Source 'stack1' -RelPath 'Cool\Album') -Release $rel
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                foreach ($i in 1..3) { $null = Get-PnBatchSelection -Config $c -TransferSet $set }   # three idle polls
+                $null = Set-PnPullGiveUp -Config $c -Key (Get-PnPullAttemptKey -Source 'stack1' -RelPath 'Fresh\Album') -Release $rel
+                $null = Get-PnBatchSelection -Config $c -TransferSet $set                            # the count changes
+            } finally { $set.Dispose() }
+            @(Get-PnDecisionLine -Config $c -Event 'cooloff')
+        }
+        $lines.Count | Should -Be 2 -Because 'once when 1 album was skipped, once when it became 2'
+        $lines[0].Message | Should -Match "^skipped 1 album\(s\) on 'stack1' that are cooling off; cause: .+; next: the first is selectable again at "
+        $lines[1].Message | Should -Match '^skipped 2 album'
+    }
+}

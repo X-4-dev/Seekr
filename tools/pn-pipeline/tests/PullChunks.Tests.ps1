@@ -658,13 +658,14 @@ Describe 'Pull attempt counters, per stack' {
         @($r.Outcomes)[-1] | Should -Be 'ok'
     }
 
-    It 'an exhausted counter on one stack does not hide the same release on another' {
+    It 'a cool-off on one stack does not hide the same release on another' {
         New-PnTestAlbum -Path (Join-Path $script:stack1 'Artist\Album') -Size 100
         New-PnTestAlbum -Path (Join-Path $script:stack2 'Artist\Album') -Size 100
         $m = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)
             $rel = Get-PnAlbumRelease -TrackCount 2 -Bytes ([long]200)
-            1..2 | ForEach-Object { $null = Add-PnAttempt -Config $c -Key (Get-PnPullAttemptKey -Source 'stack1' -RelPath 'Artist\Album') -Phase 'pull' -Release $rel }
+            # A give-up (2.51.0): the cool-off, not a spent count, is what excludes it.
+            $null = Set-PnPullGiveUp -Config $c -Key (Get-PnPullAttemptKey -Source 'stack1' -RelPath 'Artist\Album') -Release $rel
             $set = New-PnTransferSet -Config $c -Kind 'Local'
             try { (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest }
             finally { $set.Dispose() }

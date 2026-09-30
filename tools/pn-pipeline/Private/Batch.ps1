@@ -336,7 +336,7 @@ function Get-PnBatchSelection {
         #   - Test-PnStageableRelPath  a name Windows cannot represent. PERMANENT until
         #                              somebody renames it at the source, so it fires
         #                              hardest on the hosts that can never drain.
-        #   - Test-PnAttemptExceeded   a pull-attempt counter that is spent.
+        #   - Test-PnPullCoolingOff    an album cooling off after a give-up (spec D).
         # A source whose whole remainder is either of those answers successfully and
         # yields zero units from a directory that is NOT empty.
         #
@@ -437,6 +437,50 @@ function Get-PnBatchSelection {
     }
 }
 
+# Source -> the skipped count last logged as `cooloff` (spec H). Assemble polls every
+# PollIntervalSeconds while idle; logging the same count each time would bury the line.
+$script:PnCoolOffLogged = @{}
+
+function Write-PnCoolOffSummary {
+    <#
+        Says that selection skipped cooling albums on a source, and when the first comes back
+        (spec H) -- only when that source's count CHANGES. Without it a box whose albums are
+        all cooling off logs "nothing to assemble", identical to an empty stack.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][AllowEmptyString()][string]$Source,
+        [Parameter(Mandatory)][int]$Skipped, [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index
+    )
+    $prev = -1
+    if ($script:PnCoolOffLogged.ContainsKey($Source)) { $prev = [int]$script:PnCoolOffLogged[$Source] }
+    if ($Skipped -eq $prev) { return }
+    $script:PnCoolOffLogged[$Source] = $Skipped
+    if ($Skipped -le 0) {
+        if ($prev -gt 0) {
+            Write-PnDecision -Config $Config -Level 'INFO' -Event 'cooloff' -What "no album on '$Source' is cooling off any more" `
+                -Cause 'every cool-off there has expired or been cleared' -Next 'all its albums are selectable again'
+        }
+        return
+    }
+    # This source's entries, by Get-PnPullAttemptKey's own rule: per-stack keys are
+    # 'pull|<source>|<relpath>' (then '|<release>' in the index); a single-source config
+    # ('default') and the retry source key on the bare path.
+    $bare = ([string]::IsNullOrWhiteSpace($Source) -or $Source -eq 'default' -or $Source -eq $script:PnRetrySource)
+    $prefix = "pull|$Source|"
+    $mine = @($Index.GetEnumerator() | Where-Object {
+        $k = [string]$_.Key
+        if ($bare) { -not $k.StartsWith('pull|', [StringComparison]::OrdinalIgnoreCase) }
+        else { $k.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) } })
+    if ($mine.Count -eq 0) { $mine = @($Index.GetEnumerator()) }
+    $first = @($mine | Sort-Object Value | Select-Object -First 1)[0]
+    $when  = $first.Value.ToLocalTime().ToString('yyyy-MM-dd HH:mm')
+    Write-PnDecision -Config $Config -Level 'INFO' -Event 'cooloff' `
+        -What "skipped $Skipped album(s) on '$Source' that are cooling off" `
+        -Cause 'a batch gave up on each of them after MaxTransientAttempts failed pulls (see their giveup lines)' `
+        -Next "the first is selectable again at $when; pn-pipeline.ps1 retry -Source '$Source' clears them all"
+}
+
 function Get-PnSourceSelection {
     <#
         Picks the units ONE SOURCE contributes, by whichever route it supports, and
@@ -496,22 +540,26 @@ function Get-PnSourceSelection {
             $albums = @($albums | Where-Object { Test-PnStageableRelPath -RelPath $_.RelPath })
         }
 
-        # Filter BEFORE grouping: a quarantined album must not carry its unit into the
-        # batch, and a unit left with no albums must not appear at all.
+        # Filter BEFORE grouping: a cooling album must not carry its unit into the batch,
+        # and a unit left with no albums must not appear at all.
         #
-        # Gated on there being any attempt records at all. The per-album check is an MD5
-        # and a Test-Path, and this path applies it to the WHOLE source rather than to the
-        # few units a walk would have scanned -- thousands of hashes per poll to answer
-        # "no" every time. One directory listing answers for all of them.
-        if (Test-PnAnyAttemptRecorded -Config $Config) {
+        # ONE index per listing (spec F), not an MD5 and a Test-Path per album: that ran over
+        # the whole source whenever any counter existed -- 5,394 ms per poll over 3,000
+        # albums with one counter (2026-09-21). Against THIS release, like every counter.
+        #
+        # $beforeCool, NOT $listed: $listed above is the raw count from BEFORE every filter,
+        # returned as Listed, and Get-PnBatchSelection's EmptySources reads it to decide
+        # whether a departed stack is empty. Reassigning it here would read a stack whose
+        # remainder is all unstageable as empty and retire it.
+        $cooling    = Get-PnPullCoolOffIndex -Config $Config
+        $beforeCool = @($albums).Count
+        if ($cooling.Count -gt 0) {
             $albums = @($albums | Where-Object {
-                # Against THIS release. An exhausted counter excludes an album from every
-                # future batch, so keying it on the path alone made a counter left by a
-                # release that is long gone silently hide a different album for ever.
-                -not (Test-PnAttemptExceeded -Config $Config -Key (Get-PnPullAttemptKey -Source $Source -RelPath $_.RelPath) -Phase 'pull' `
-                        -Release (Get-PnAlbumRelease -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)))
+                -not (Test-PnPullCoolingOff -Index $cooling -Source $Source -RelPath $_.RelPath `
+                        -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes))
             })
         }
+        Write-PnCoolOffSummary -Config $Config -Source $Source -Skipped ($beforeCool - @($albums).Count) -Index $cooling
 
         # Stamped at the only point that knows which connection produced this listing.
         # Everything downstream -- Pull's transfer and local directory, Prune's sweep,
@@ -628,8 +676,12 @@ function Get-PnBoundedBatchUnit {
 
     $scanned = 0
 
-    # Asked once, not once per album. See Test-PnAnyAttemptRecorded.
-    $anyAttempts = Test-PnAnyAttemptRecorded -Config $Config
+    # Built once, not once per album. See Get-PnPullCoolOffIndex.
+    $cooling = Get-PnPullCoolOffIndex -Config $Config
+    # Cooling albums skipped so far, for the cooloff line. SO FAR: the walk stops once the
+    # batch is full, so this is a lower bound -- still the right trigger for the line,
+    # which only says that a source's cooling albums changed.
+    $walkSkipped = 0
 
     # Collected as the walk descends, so Get-PnBatchSelection can report them the same way
     # the inventory path does. Reset per call: this is a report of THIS enumeration.
@@ -660,18 +712,15 @@ function Get-PnBoundedBatchUnit {
         $albums = @($albums | Where-Object { Test-PnStageableRelPath -RelPath $_.RelPath })
         if ($albums.Count -eq 0) { continue }
 
-        # The attempt filter has to run HERE, not over a finished listing: a unit
-        # quarantined by record would otherwise sit at the head of the enumeration and
-        # consume batch slots on every cycle. Skipped wholesale when nothing has ever
-        # failed, which is one listing instead of a hash and a stat per album.
-        if ($anyAttempts) {
+        # The cool-off filter has to run HERE, not over a finished listing: a cooling unit
+        # would otherwise sit at the head of the enumeration and consume batch slots.
+        if ($cooling.Count -gt 0) {
+            $before = @($albums).Count
             $albums = @($albums | Where-Object {
-                # Against THIS release. An exhausted counter excludes an album from every
-                # future batch, so keying it on the path alone made a counter left by a
-                # release that is long gone silently hide a different album for ever.
-                -not (Test-PnAttemptExceeded -Config $Config -Key (Get-PnPullAttemptKey -Source $Source -RelPath $_.RelPath) -Phase 'pull' `
-                        -Release (Get-PnAlbumRelease -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)))
+                -not (Test-PnPullCoolingOff -Index $cooling -Source $Source -RelPath $_.RelPath `
+                        -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes))
             })
+            $walkSkipped += ($before - @($albums).Count)
         }
         if ($albums.Count -eq 0) { continue }
 
@@ -710,6 +759,7 @@ function Get-PnBoundedBatchUnit {
     }
     finally { $Transfer.EndSourceScan() }
 
+    Write-PnCoolOffSummary -Config $Config -Source $Source -Skipped $walkSkipped -Index $cooling
     return @($chosen)
 }
 
