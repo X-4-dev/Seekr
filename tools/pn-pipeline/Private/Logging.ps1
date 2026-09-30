@@ -167,6 +167,54 @@ function Write-PnLog {
     Write-Verbose $line
 }
 
+# SPEC H (docs/superpowers/specs/2026-09-30-pn-quarantine-throughput-design.md): one Event
+# name per mechanism, so filtering the log by event shows everything that mechanism did.
+# NOT housekeep, ship or quarantine: Send-PnDailySummaryIfDue counts those (Notify.ps1).
+$script:PnDecisionEvents = @('attempt', 'not-charged', 'outage', 'cede', 'giveup', 'pn-failed', 'release', 'cooloff', 'operator')
+
+function Write-PnDecision {
+    <#
+        One line for one decision: "<what>; cause: <evidence>; next: <consequence>".
+
+        WHY A HELPER, NOT A CONVENTION (operator, 2026-09-30: "visibility has been a
+        problem"). That day's log said "cannot be reached through its claim route" 40 times
+        and never why; learning why took a diagnostic script, a WinSCP session log and a
+        timing loop. A convention would have let that line be written again. This refuses a
+        decision with no cause or no next, so the reason and the consequence are always on
+        the line that records the decision.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][ValidateSet('INFO','WARN','ERROR')][string]$Level,
+        [Parameter(Mandatory)][string]$Event,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$What,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Cause,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Next,
+        [string]$Batch = '',
+        [string]$Album = ''
+    )
+    if ($script:PnDecisionEvents -notcontains $Event) {
+        throw "Write-PnDecision: Event '$Event' is not one of $($script:PnDecisionEvents -join ', ') (spec H)."
+    }
+    foreach ($p in @(@{ N = 'what'; V = $What }, @{ N = 'cause'; V = $Cause }, @{ N = 'next'; V = $Next })) {
+        if ([string]::IsNullOrWhiteSpace([string]$p.V)) { throw "Write-PnDecision: a decision needs its $($p.N) (spec H)." }
+    }
+    Write-PnLog -Config $Config -Level $Level -Event $Event -Batch $Batch -Album $Album `
+        -Message ("{0}; cause: {1}; next: {2}" -f $What.Trim(), $Cause.Trim(), $Next.Trim())
+}
+
+function Get-PnDecisionLine {
+    # Today's log lines as records, optionally one Event and/or one Album. For tests and
+    # diagnostics; `trace` (Get-PnLogTrail) reads across days.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config, [string]$Event = '', [string]$Album = '')
+    $file = [System.IO.Path]::Combine($Config.LogDir, ("pipeline-{0}.log" -f (Get-Date).ToString('yyyy-MM-dd')))
+    if (-not (Test-Path -LiteralPath $file)) { return @() }
+    return @(Get-Content -LiteralPath $file -Encoding UTF8 | ForEach-Object { ConvertFrom-PnLogLine -Line $_ } |
+             Where-Object { $null -ne $_ -and (-not $Event -or $_.Event -eq $Event) -and (-not $Album -or $_.Album -eq $Album) })
+}
+
 function Invoke-PnLogPrune {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
