@@ -686,8 +686,11 @@ function Get-PnSeamFaultText {
     # argument(s): ...'), once per ScriptMethod hop; the operator needs the cause.
     [CmdletBinding()]
     param([Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$ErrorRecord)
+    # By TEXT as well as type, as SupportsClaims peels them (Transfer.ps1): a hop through a
+    # function arrives as a RuntimeException carrying the same 'Exception calling' text.
     $ex = $ErrorRecord.Exception
-    while ($ex -is [System.Management.Automation.MethodInvocationException] -and $null -ne $ex.InnerException) { $ex = $ex.InnerException }
+    while ($null -ne $ex.InnerException -and ($ex -is [System.Management.Automation.MethodInvocationException] -or
+                                              $ex.Message -like 'Exception calling "*')) { $ex = $ex.InnerException }
     return [string]$ex.Message
 }
 
@@ -1046,7 +1049,7 @@ function Invoke-PnPullFailure {
             $v = $f.Verdicts[[string]$Album.ClaimSlot]
             if ($null -ne $v) { $verdict = [string]$v.Verdict; $extra = [string]$v.Extra }
         }
-        catch { $verdict = "threw: $($_.Exception.Message)" }
+        catch { $verdict = "threw: $(Get-PnSeamFaultText -ErrorRecord $_)" }
         $gaveUpCause = "give-up $($g.GiveUps): it failed in $($g.GiveUps) batches, past the last cool-off ($steps step(s)); $cause"
         if ($verdict -eq 'MOVED') {
             $ret  = [int]$Config['StackFailedRetentionDays']
@@ -1080,7 +1083,7 @@ function Invoke-PnPullFailure {
             if ($null -ne $v) { $verdict = [string]$v.Verdict }
             $released = (@('RELEASED', 'GONE') -contains $verdict)
         }
-        catch { $released = $false; $verdict = "threw: $($_.Exception.Message)" }
+        catch { $released = $false; $verdict = "threw: $(Get-PnSeamFaultText -ErrorRecord $_)" }
         if (-not $released) { Add-PnManifestProperty -Manifest $Album -Name 'ReleasePending' -Value $true }
         $where = $(if ($released) { "released back to '$src' ($verdict)" } else { "its release on '$src' did not land ($verdict), so it is retried every pass" })
         Write-PnDecision -Config $Config -Level 'WARN' -Event 'giveup' -Batch $Manifest.BatchId -Album $Album.RelPath `

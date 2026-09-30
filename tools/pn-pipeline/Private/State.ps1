@@ -547,6 +547,12 @@ function Invoke-PnStaleAttemptSweep {
     $days = [int]$Config['StackFailedRetentionDays']
     if ($days -lt 1) { $days = 7 }
     $window = [math]::Max($days * 2, 7)
+    # AND PAST THE LONGEST COOL-OFF, plus a week for the album to be selected again and give
+    # up once more. A give-up counter is written once and then sits untouched while its album
+    # cools off; a PullCoolOffHours step longer than the window swept it mid-cool-off, so the
+    # album came back early, its GiveUps were lost, and it never climbed to .pn-failed.
+    $longest = [double](@(Get-PnPullCoolOffLadder -Config $Config) | Measure-Object -Maximum).Maximum
+    $window  = [math]::Max($window, [int][math]::Ceiling($longest / 24) + 7)
     $cut    = $(if ($null -ne $Now) { $Now } else { Get-Date }).AddDays(-$window)
 
     foreach ($f in @(Get-ChildItem -LiteralPath $Config.StateDir -File -ErrorAction SilentlyContinue |

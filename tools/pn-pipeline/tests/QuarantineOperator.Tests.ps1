@@ -75,6 +75,23 @@ Describe 'retry -Source' {
         $left | Should -Be 1
     }
 
+    It 'refuses -Album together with -Source instead of clearing every counter of the source' {
+        $dir = Join-Path $TestDrive 'ras'
+        $p = New-QoConfig -Dir $dir
+        $r = InModuleScope PnPipeline -Parameters @{ p = $p } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Initialize-PnDirectories -Config $c
+            foreach ($rel in 'A\One', 'A\Two') { $null = Set-PnPullGiveUp -Config $c -Key (Get-PnPullAttemptKey -Source 'ovf-1' -RelPath $rel) -Release 't1b1' }
+            $threw = $null
+            try { Invoke-PnCommand -ConfigPath $p -Command retry -Album 'A\One' -Source 'ovf-1' -TransferKind Local -Quiet }
+            catch { $threw = $_.Exception.Message }
+            [PSCustomObject]@{ Threw = $threw; Cooling = (Get-PnPullCoolOffIndex -Config $c).Count }
+        }
+        $r.Threw   | Should -Match 'ONE of -Album, -Batch or -Source'
+        $r.Cooling | Should -Be 2 -Because 'a refused command changes nothing'
+    }
+
     It 'refuses a single-source config''s default name, which has no per-source counters' {
         $p = New-QoConfig -Dir (Join-Path $TestDrive 'rd')
         { Invoke-PnCommand -ConfigPath $p -Command retry -Source 'default' -TransferKind Local -Quiet } | Should -Throw '*-Album*'

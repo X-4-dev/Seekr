@@ -168,6 +168,14 @@ function Invoke-PnCommand {
             # exhausted therefore had NO operator command that could clear it -- the
             # counter sat at 10 in a file `retry` never names -- and the only way out was
             # to delete state files by hand and ship the albums manually.
+            #
+            # ONE TARGET. -Batch, -Source and -Album are checked in that order, so a second
+            # one was silently ignored -- and `retry -Album X -Source Y`, read as "X's counter
+            # on Y", cleared every counter Y has, handing each cooling album a fresh ladder.
+            $targets = @(@($Batch, $Source, $Album) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($targets.Count -gt 1) {
+                throw 'The retry command takes ONE of -Album, -Batch or -Source (-Album clears that album''s counters on every source).'
+            }
             if (-not [string]::IsNullOrWhiteSpace($Batch)) {
                 $m = Get-PnManifest -Config $Config -BatchId $Batch
                 if ($null -eq $m) {

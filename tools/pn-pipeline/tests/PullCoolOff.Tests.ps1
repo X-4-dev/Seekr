@@ -106,6 +106,25 @@ Describe 'Get-PnPullCoolOffIndex and Test-PnPullCoolingOff' {
     }
 }
 
+Describe 'The stale-counter sweep and the ladder' {
+    It 'keeps a give-up counter that is still cooling off past the sweep''s usual window' {
+        $r = InModuleScope PnPipeline -Parameters @{ d = (Join-Path $TestDrive 'sw') } {
+            param($d)
+            New-Item -ItemType Directory -Path $d -Force | Out-Null
+            # 14-day window from StackFailedRetentionDays 7; a 30-day last step outlives it.
+            $c = @{ StateDir = $d; StackFailedRetentionDays = 7; PullCoolOffHours = @(1, 720) }
+            $k = Get-PnPullAttemptKey -Source 'stack1' -RelPath 'A\B'
+            $null = Set-PnPullGiveUp -Config $c -Key $k -Release 't2b200' -Now (Get-Date).AddDays(-20)
+            $null = Set-PnPullGiveUp -Config $c -Key $k -Release 't2b200' -Now (Get-Date).AddDays(-20)
+            (Get-Item (Get-PnAttemptPath -Config $c -Key $k)).LastWriteTime = (Get-Date).AddDays(-20)
+            $s = Invoke-PnStaleAttemptSweep -Config $c
+            [PSCustomObject]@{ Removed = $s.Removed; Cooling = (Get-PnPullCoolOffIndex -Config $c).Count }
+        }
+        $r.Removed | Should -Be 0
+        $r.Cooling | Should -Be 1 -Because 'its NotBefore is 10 days away still'
+    }
+}
+
 Describe 'Clear-PnSourcePullAttempt' {
     It 'removes every pull counter of one stack and nothing else' {
         $r = InModuleScope PnPipeline -Parameters @{ d = (Join-Path $TestDrive 'clr') } {
