@@ -189,8 +189,35 @@ Describe 'Selection skips cooling albums, through the index' {
             @(Get-PnDecisionLine -Config $c -Event 'cooloff')
         }
         $lines.Count | Should -Be 2 -Because 'once when 1 album was skipped, once when it became 2'
-        $lines[0].Message | Should -Match "^skipped 1 album\(s\) on 'stack1' that are cooling off; cause: .+; next: the first is selectable again at "
+        $lines[0].Message | Should -Match "^skipped 1 album\(s\) on 'stack1' that are cooling off; cause: .+; next: the first of them is selectable again at .+; pn-pipeline.ps1 retry -Source 'stack1' clears them all$"
         $lines[1].Message | Should -Match '^skipped 2 album'
+    }
+
+    It 'dates the cooloff line from the albums it skipped, not from any other cool-off in the index' {
+        # 'Gone' cools off sooner but is no longer on the stack; the line used to report its
+        # time, the earliest in the whole index, as when a skipped album came back.
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $script:PnCoolOffLogged = @{}
+            $rel = Get-PnAlbumRelease -TrackCount 2 -Bytes 200
+            $g = Set-PnPullGiveUp -Config $c -Key (Get-PnPullAttemptKey -Source 'stack1' -RelPath 'Cool\Album') -Release $rel
+            $null = Set-PnPullGiveUp -Config $c -Key (Get-PnPullAttemptKey -Source 'stack1' -RelPath 'Gone\Album') -Release $rel -Now (Get-Date).AddMinutes(-40)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try { $null = Get-PnBatchSelection -Config $c -TransferSet $set } finally { $set.Dispose() }
+            [PSCustomObject]@{ Lines = @(Get-PnDecisionLine -Config $c -Event 'cooloff'); Expected = $g.NotBeforeUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm') }
+        }
+        $r.Lines.Count | Should -Be 1
+        $r.Lines[0].Message | Should -Match "^skipped 1 album\(s\) on 'stack1' that are cooling off; .+ selectable again at $([regex]::Escape($r.Expected));"
+    }
+
+    It 'names retry -Album, not retry -Source, for a source retry -Source refuses' {
+        $msg = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $script:PnCoolOffLogged = @{}
+            Write-PnCoolOffSummary -Config $c -Source 'retry' -Skipped 1 -NextUtc ([datetime]::UtcNow.AddHours(1))
+            @(Get-PnDecisionLine -Config $c -Event 'cooloff')[0].Message
+        }
+        $msg | Should -Match 'retry -Album <path> clears one$'
     }
 }
 

@@ -389,6 +389,23 @@ function Test-PnPullCoolingOff {
     return $Index.ContainsKey($k)
 }
 
+function Get-PnPullCoolOffUntil {
+    # The album's NotBefore (UTC) when it is cooling off, else $null. The lookup
+    # Test-PnPullCoolingOff makes, for a caller that also needs WHEN it comes back.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Source,
+        [Parameter(Mandatory)][string]$RelPath,
+        [Parameter(Mandatory)][int]$TrackCount,
+        [Parameter(Mandatory)][long]$Bytes
+    )
+    if ($Index.Count -eq 0) { return $null }
+    $k = (Get-PnPullAttemptKey -Source $Source -RelPath $RelPath) + '|' + (Get-PnAlbumRelease -TrackCount $TrackCount -Bytes $Bytes)
+    if ($Index.ContainsKey($k)) { return $Index[$k] }
+    return $null
+}
+
 function Clear-PnSourcePullAttempt {
     <#
         Every pull counter of ONE stack (spec G, `retry -Source`): after a known outage, the

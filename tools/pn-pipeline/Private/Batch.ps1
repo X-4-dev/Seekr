@@ -453,7 +453,12 @@ function Write-PnCoolOffSummary {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][AllowEmptyString()][string]$Source,
-        [Parameter(Mandatory)][int]$Skipped, [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index
+        [Parameter(Mandatory)][int]$Skipped,
+        # The earliest NotBefore (UTC) among the albums THIS selection skipped. Taken from
+        # them, not from the index: the index also holds other sources' albums (the retry
+        # source and 'default' share the bare key shape) and cooling albums no longer listed,
+        # and "the first is selectable again at" read either one's time.
+        [AllowNull()][Nullable[datetime]]$NextUtc = $null
     )
     $prev = -1
     if ($script:PnCoolOffLogged.ContainsKey($Source)) { $prev = [int]$script:PnCoolOffLogged[$Source] }
@@ -466,22 +471,17 @@ function Write-PnCoolOffSummary {
         }
         return
     }
-    # This source's entries, by Get-PnPullAttemptKey's own rule: per-stack keys are
-    # 'pull|<source>|<relpath>' (then '|<release>' in the index); a single-source config
-    # ('default') and the retry source key on the bare path.
-    $bare = ([string]::IsNullOrWhiteSpace($Source) -or $Source -eq 'default' -or $Source -eq $script:PnRetrySource)
-    $prefix = "pull|$Source|"
-    $mine = @($Index.GetEnumerator() | Where-Object {
-        $k = [string]$_.Key
-        if ($bare) { -not $k.StartsWith('pull|', [StringComparison]::OrdinalIgnoreCase) }
-        else { $k.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) } })
-    if ($mine.Count -eq 0) { $mine = @($Index.GetEnumerator()) }
-    $first = @($mine | Sort-Object Value | Select-Object -First 1)[0]
-    $when  = $first.Value.ToLocalTime().ToString('yyyy-MM-dd HH:mm')
+    # "Of them": the walk can stop before it has seen every cooling album on the source.
+    $first = $(if ($null -ne $NextUtc) { "the first of them is selectable again at $(([datetime]$NextUtc).ToLocalTime().ToString('yyyy-MM-dd HH:mm'))" }
+               else { 'pn-pipeline.ps1 status shows when the first is selectable again' })
+    # retry -Source refuses the bare-keyed sources ('default', the retry source): name the
+    # command that clears theirs.
+    $bare  = ([string]::IsNullOrWhiteSpace($Source) -or $Source -eq 'default' -or $Source -eq $script:PnRetrySource)
+    $clear = $(if ($bare) { "pn-pipeline.ps1 retry -Album <path> clears one" } else { "pn-pipeline.ps1 retry -Source '$Source' clears them all" })
     Write-PnDecision -Config $Config -Level 'INFO' -Event 'cooloff' `
         -What "skipped $Skipped album(s) on '$Source' that are cooling off" `
         -Cause 'a batch gave up on each of them after MaxTransientAttempts failed pulls (see their giveup lines)' `
-        -Next "the first is selectable again at $when; pn-pipeline.ps1 retry -Source '$Source' clears them all"
+        -Next "$first; $clear"
 }
 
 function Get-PnSourceSelection {
@@ -560,13 +560,17 @@ function Get-PnSourceSelection {
         # remainder is all unstageable as empty and retire it.
         $cooling    = $CoolOff
         $beforeCool = @($albums).Count
+        # A hashtable, so the filter scriptblock can update it: the earliest skipped NotBefore.
+        $coolNext   = @{ Utc = $null }
         if ($cooling.Count -gt 0) {
             $albums = @($albums | Where-Object {
-                -not (Test-PnPullCoolingOff -Index $cooling -Source $Source -RelPath $_.RelPath `
-                        -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes))
+                $until = Get-PnPullCoolOffUntil -Index $cooling -Source $Source -RelPath $_.RelPath `
+                            -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)
+                if ($null -ne $until -and ($null -eq $coolNext.Utc -or $until -lt $coolNext.Utc)) { $coolNext.Utc = $until }
+                $null -eq $until
             })
         }
-        Write-PnCoolOffSummary -Config $Config -Source $Source -Skipped ($beforeCool - @($albums).Count) -Index $cooling
+        Write-PnCoolOffSummary -Config $Config -Source $Source -Skipped ($beforeCool - @($albums).Count) -NextUtc $coolNext.Utc
 
         # Stamped at the only point that knows which connection produced this listing.
         # Everything downstream -- Pull's transfer and local directory, Prune's sweep,
@@ -691,6 +695,8 @@ function Get-PnBoundedBatchUnit {
     # batch is full, so this is a lower bound -- still the right trigger for the line,
     # which only says that a source's cooling albums changed.
     $walkSkipped = 0
+    # And the earliest NotBefore among them (a hashtable, so the filter can update it).
+    $walkNext = @{ Utc = $null }
 
     # Collected as the walk descends, so Get-PnBatchSelection can report them the same way
     # the inventory path does. Reset per call: this is a report of THIS enumeration.
@@ -726,8 +732,10 @@ function Get-PnBoundedBatchUnit {
         if ($cooling.Count -gt 0) {
             $before = @($albums).Count
             $albums = @($albums | Where-Object {
-                -not (Test-PnPullCoolingOff -Index $cooling -Source $Source -RelPath $_.RelPath `
-                        -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes))
+                $until = Get-PnPullCoolOffUntil -Index $cooling -Source $Source -RelPath $_.RelPath `
+                            -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)
+                if ($null -ne $until -and ($null -eq $walkNext.Utc -or $until -lt $walkNext.Utc)) { $walkNext.Utc = $until }
+                $null -eq $until
             })
             $walkSkipped += ($before - @($albums).Count)
         }
@@ -768,7 +776,7 @@ function Get-PnBoundedBatchUnit {
     }
     finally { $Transfer.EndSourceScan() }
 
-    Write-PnCoolOffSummary -Config $Config -Source $Source -Skipped $walkSkipped -Index $cooling
+    Write-PnCoolOffSummary -Config $Config -Source $Source -Skipped $walkSkipped -NextUtc $walkNext.Utc
     return @($chosen)
 }
 
