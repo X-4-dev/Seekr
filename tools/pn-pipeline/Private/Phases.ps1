@@ -818,10 +818,17 @@ function Invoke-PnPullPhase {
     #    config still has. A batch whose only remaining work was a ceded source moves on.
     $cededBy = Invoke-PnCedeDownSource -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Down $stackDown `
                    -Fresh @($freshDown.Keys) -Now (Get-Date)
+    #    NOT every 'pending' album is waiting: a source that does not claim (the retry source)
+    #    leaves a pulled album pending and uncommitted by design -- its staged copy IS the
+    #    album, and Stage takes it from there. Only a claimed album needs its commit.
     $left = @(@($Manifest.Albums) | Where-Object { $_.Status -eq 'pending' -and -not $_.Committed } | Where-Object {
+        $srcName  = [string](Get-PnAlbumSource -Album $_)
         $inConfig = $true
-        try { $null = $TransferSet.Source((Get-PnAlbumSource -Album $_)) } catch { $inConfig = $false }
-        $inConfig })
+        try { $null = $TransferSet.Source($srcName) } catch { $inConfig = $false }
+        $inConfig -and -not (
+            $null -eq (Get-PnClaimingTransfer -TransferSet $TransferSet -Source $srcName -Cache $claimCache) -and
+            (Test-PnLocalCopyComplete -LocalDir (Get-PnSourceStagePath -InputDir $Config.PnInputDir -Source $srcName -RelPath $_.RelPath) `
+                                      -TrackCount ([int]$_.TrackCount))) })
     if ($transient -and $left.Count -eq 0) { $transient = '' }
 
     # THE PASS SUMMARY (spec H): one line that says what this pass did and why it is or is

@@ -255,3 +255,54 @@ Describe 'A release that did not land (Review Focus 5)' {
         $r.Lines[0].Message | Should -Match "^its claim release on 'stack1' is still pending; cause: the release command threw: connection reset; next: "
     }
 }
+
+Describe 'What "still pending" counts' {
+    It 'does not wait on a retry album whose staged copy is complete' {
+        # The retry source does not claim: its album's staged copy IS the album, and it stays
+        # 'pending' and uncommitted by design (Stage takes it from there). Counted as pending,
+        # it kept the phase transient for one more poll after a dead source was ceded, and
+        # the pass summary reported it as still pending beside "Pull is complete".
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 'p1')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                # A complete staged copy: two 100-byte tracks, as New-PnTestAlbum writes.
+                $staged = Join-Path $c.PnInputDir '_src_retry\Retried\Album'
+                New-Item -ItemType Directory -Path $staged -Force | Out-Null
+                foreach ($tr in '01.mp3', '02.mp3') { [IO.File]::WriteAllBytes((Join-Path $staged $tr), (New-Object byte[] 100)) }
+                $m.Albums = @($m.Albums) + @([PSCustomObject]@{ RelPath = 'Retried\Album'; TrackCount = 2; Bytes = [long]200
+                    Status = 'pending'; Source = 'retry'; ClaimSlot = $null; ClaimRelPath = $null; Committed = $false })
+                $null = Set-PnSourceDown -Manifest $m -Source 'stack1' -Why 'earlier' -Now (Get-Date).AddMinutes(-31)
+                Save-PnManifest -Config $c -Manifest $m
+                Set-DeadLink -Set $set
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m
+                                   Summary = @(Get-PnDecisionLine -Config $c -Event 'pull' | Where-Object { $_.Message -like 'pass summary:*' }) }
+            } finally { $set.Dispose() }
+        }
+        $retried = @($r.Manifest.Albums | Where-Object { $_.Source -eq 'retry' })
+        $retried.Count | Should -Be 1
+        $retried[0].Status | Should -Be 'pending' -Because 'this is the case being tested: pending, and not waiting on anything'
+        $r.Pull.Outcome | Should -Be 'ok' -Because 'the only unfinished work was the ceded source'
+        $r.Summary[-1].Message | Should -Match ', 0 still pending; down: stack1; Pull is complete$'
+    }
+
+    It 'still waits on a claimed album that is not committed' {
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 'p2')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                Set-DeadLink -Set $set
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p
+                                   Summary = @(Get-PnDecisionLine -Config $c -Event 'pull' | Where-Object { $_.Message -like 'pass summary:*' }) }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'transient'
+        $r.Summary[-1].Message | Should -Match ', 2 still pending; '
+    }
+}
