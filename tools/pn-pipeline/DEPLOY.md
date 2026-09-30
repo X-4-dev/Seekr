@@ -1075,6 +1075,23 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.50.5.** Nothing to do. Two changes:
+
+- **Every shell command PN sends has the keep-alive, not only the listing.** Claims,
+  slot-state reads, commits, releases, the claim touch, reconcile, the claim listing, reaps,
+  cleanup, the empty-folder sweep, the batch delete, the ship-temp sweep, the capability
+  probes, and Ship's rename all print their answer at the end, so on a slow host any of
+  them could be abandoned while working. They now all go through one path
+  (`Invoke-PnShellCommand`). The tick is a third of the endpoint's `SshTimeoutSeconds`,
+  between 1s and 10s. Verified on the overflow storagebox: a 130s claim-shaped command
+  completed with 12 ticks and its verdicts intact.
+- **The diagnostics report what failed and how long it took.** `diagnose-gather.ps1` sends
+  its commands the way production does, times every step, prints the host's load, and runs
+  each step on its own, so one dropped session no longer hides the rest.
+  `verify-claims.ps1` reports a racer that died with its real error, instead of PowerShell's
+  "cannot remove the job … child job", and stops waiting at the gate for a racer that
+  already failed.
+
 **Upgrading to 2.50.4.** Nothing to do. One fix:
 
 - **A slow listing is no longer given up on.** On 2026-09-30 an overflow storagebox under

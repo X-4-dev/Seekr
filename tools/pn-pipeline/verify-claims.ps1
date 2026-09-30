@@ -43,6 +43,41 @@ function Check {
     catch { Write-Host "  FAIL  $What -- $($_.Exception.Message)" -ForegroundColor Red; $script:fails++ }
 }
 
+# THE RACERS ARE JOBS, AND A JOB THAT DIES MUST SAY WHY. `Receive-Job -Wait -AutoRemoveJob`
+# rethrew a racer's failure as PowerShell's own "cannot remove the job because it does not
+# exist or because it is a child job", which named nothing (2026-09-30, box1: the host was
+# refusing logins past its per-account limit). Each job is waited for, its state and errors
+# are printed and counted as a FAIL, and it is removed -- always.
+function Wait-VerifyGate {
+    # Until every job is at the gate -- or has already finished, which only a failure does
+    # before the gate opens. Waiting the full deadline for a dead job cost three minutes.
+    param([object[]]$Jobs, [string]$Gate, [int]$Minutes = 3)
+    $deadline = (Get-Date).AddMinutes($Minutes)
+    while ((Get-Date) -lt $deadline) {
+        if (@(Get-ChildItem -Path "$Gate.ready-*" -ErrorAction SilentlyContinue).Count -ge $Jobs.Count) { return }
+        if (@($Jobs | Where-Object { $_.State -ne 'Running' -and $_.State -ne 'NotStarted' }).Count -gt 0) { return }
+        Start-Sleep -Milliseconds 100
+    }
+}
+function Receive-VerifyJob {
+    param([Parameter(Mandatory)][object]$Job, [Parameter(Mandatory)][string]$What)
+    try {
+        $null = Wait-Job -Job $Job
+        $out = @(Receive-Job -Job $Job -ErrorAction SilentlyContinue -ErrorVariable jobErrors)
+        # .Message, not the object: a Reason's ToString() adds its type name, and the same
+        # error then printed twice.
+        $why = @(@($jobErrors | ForEach-Object { $_.Exception.Message }) +
+                 @($Job.ChildJobs | ForEach-Object { if ($_.JobStateInfo.Reason) { $_.JobStateInfo.Reason.Message } }) |
+                 Where-Object { $_ } | ForEach-Object { ([string]$_) -replace '\s+', ' ' } | Select-Object -Unique)
+        if ($Job.State -ne 'Completed' -or $why.Count -gt 0) {
+            Write-Host ("  FAIL  {0} ended {1}: {2}" -f $What, $Job.State, $(if ($why.Count) { $why -join ' || ' } else { 'no error recorded' })) -ForegroundColor Red
+            $script:fails++
+        }
+        return $out
+    }
+    finally { Remove-Job -Job $Job -Force -ErrorAction SilentlyContinue }
+}
+
 $built = & $m { param($p, $s, $r) New-PnVerifyTransfer -ConfigPath $p -Source $s -ScratchRoot $r } $ConfigPath $Source $ScratchRoot
 $t = $built.Transfer
 
@@ -92,11 +127,10 @@ try {
     $modPath = Join-Path $here 'PnPipeline.psd1'
     $j1 = Start-Job -ScriptBlock $job -ArgumentList $modPath, (Resolve-Path $ConfigPath).Path, $Source, $ScratchRoot, 'verifyA', ('a' * 32), $items, $gate
     $j2 = Start-Job -ScriptBlock $job -ArgumentList $modPath, (Resolve-Path $ConfigPath).Path, $Source, $ScratchRoot, 'verifyB', ('b' * 32), $items, $gate
-    $deadline = (Get-Date).AddMinutes(3)
-    while (@(Get-ChildItem -Path "$gate.ready-*" -ErrorAction SilentlyContinue).Count -lt 2 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    Wait-VerifyGate -Jobs @($j1, $j2) -Gate $gate
     [IO.File]::WriteAllText("$gate.go", '')
-    $wonA = @(Receive-Job -Job $j1 -Wait -AutoRemoveJob | ForEach-Object { [string]$_ })
-    $wonB = @(Receive-Job -Job $j2 -Wait -AutoRemoveJob | ForEach-Object { [string]$_ })
+    $wonA = @(Receive-VerifyJob -Job $j1 -What 'claimer A' | ForEach-Object { [string]$_ })
+    $wonB = @(Receive-VerifyJob -Job $j2 -What 'claimer B' | ForEach-Object { [string]$_ })
     Remove-Item -Path "$gate*" -Force -ErrorAction SilentlyContinue
     Check "two racing claimers won $Albums albums between them" { ($wonA.Count + $wonB.Count) -eq $Albums }
     Check 'no album was won by both' { @($wonA | Where-Object { $wonB -contains $_ }).Count -eq 0 }
@@ -106,10 +140,11 @@ try {
 
     # 2. The inventory hides claims; the sweep leaves the claim tree intact.
     [void]$sess.ExecuteCommand("mkdir -p $q/Visible/Album $q/Empty/Shell && head -c 10 /dev/zero > $q/Visible/Album/01.mp3; mkdir -p $q/.pn-claim/verifyA/VERIFY/.committed/a9999; echo PN_OK")
-    $invOut = [string]$sess.ExecuteCommand((& $m { param($r) Get-PnSourceInventoryCommand -Root $r } $ScratchRoot)).Output
+    # Sent exactly as Assemble sends them: through Invoke-PnShellCommand, keep-alive and all.
+    $invOut = [string](& $m { param($s, $r) (Invoke-PnShellCommand -Session $s -Command (Get-PnSourceInventoryCommand -Root $r)).Output } $sess $ScratchRoot)
     $inv = @(& $m { param($o, $r) ConvertFrom-PnFindAggregate -Output $o -Root $r } $invOut $ScratchRoot)
     Check 'the inventory lists only the unclaimed album' { $inv.Count -eq 1 -and $inv[0].RelPath -eq 'Visible\Album' }
-    [void]$sess.ExecuteCommand((& $m { param($r) Get-PnSweepCommand -Root $r } $ScratchRoot))
+    $null = & $m { param($s, $r) Invoke-PnShellCommand -Session $s -Command (Get-PnSweepCommand -Root $r) } $sess $ScratchRoot
     Check 'the sweep removed an ordinary empty directory' { ([string]$sess.ExecuteCommand("[ -d $q/Empty ] && echo Y || echo N").Output).Trim() -eq 'N' }
     Check 'the sweep left the empty tombstone under .pn-claim' { ([string]$sess.ExecuteCommand("[ -d $q/.pn-claim/verifyA/VERIFY/.committed/a9999 ] && echo Y || echo N").Output).Trim() -eq 'Y' }
 
@@ -140,11 +175,10 @@ try {
     $gate2 = Join-Path $env:TEMP ('pn-claimgate-' + [guid]::NewGuid().ToString('N'))
     $k1 = Start-Job -ScriptBlock $commitJob -ArgumentList $modPath, (Resolve-Path $ConfigPath).Path, $Source, $ScratchRoot, $slotsA, $gate2, 'commit'
     $k2 = Start-Job -ScriptBlock $commitJob -ArgumentList $modPath, (Resolve-Path $ConfigPath).Path, $Source, $ScratchRoot, $slotsA, $gate2, 'reap'
-    $deadline = (Get-Date).AddMinutes(3)
-    while (@(Get-ChildItem -Path "$gate2.ready-*" -ErrorAction SilentlyContinue).Count -lt 2 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    Wait-VerifyGate -Jobs @($k1, $k2) -Gate $gate2
     [IO.File]::WriteAllText("$gate2.go", '')
-    $null = Receive-Job -Job $k1 -Wait -AutoRemoveJob
-    $null = Receive-Job -Job $k2 -Wait -AutoRemoveJob
+    $null = Receive-VerifyJob -Job $k1 -What 'committer'
+    $null = Receive-VerifyJob -Job $k2 -What 'reaper'
     Remove-Item -Path "$gate2*" -Force -ErrorAction SilentlyContinue
     $bad = [string]$sess.ExecuteCommand(
         "cd $q; bad=0; for s in $($slotsA -join ' '); do n=`$(expr `"`${s#a}`" + 0); rel=A`$n/Album; " +

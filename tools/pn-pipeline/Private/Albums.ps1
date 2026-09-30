@@ -550,32 +550,100 @@ function Get-PnSourceInventoryCommand {
              "\( $names \) -printf 'A|%s|%T@|%h\n' -o " +
              "-type f -printf 'F|%s|%T@|%h\n'")
 
-    return "if [ -d $quoted ]; then $(Get-PnKeepAliveCommand -Body "$find | $awk"); else echo PN_NO_ROOT; fi"
+    # Sent through Invoke-PnShellCommand, which wraps it in the keep-alive.
+    return "if [ -d $quoted ]; then $find | $awk; echo PN_OK; else echo PN_NO_ROOT; fi"
 }
 
 function Get-PnKeepAliveCommand {
     <#
-        Runs Body with a PN_TICK line every TickSeconds until it finishes, then prints Body's
-        output and PN_OK.
+        Wraps Body so the channel hears a PN_TICK line every TickSeconds while Body runs, then
+        gets Body's whole output. Nothing is added to that output: Body's own sentinels are
+        still what says it reached its end, so a truncated reply stays detectable.
 
-        MEASURED 2026-09-30 on an overflow storagebox at load ~190: the listing's find took
-        115-120s server-side. awk prints nothing until END, so WinSCP heard nothing for
-        SshTimeoutSeconds (30), reported "Host is not communicating" and gave up at ~95s --
-        on every listing while the host was busy. The ticks keep the channel talking.
+        WHY (2026-09-30, overflow storagebox, load ~190). WinSCP gives up on a channel silent
+        for SshTimeoutSeconds, and every PN command prints its answer at the END -- awk sums,
+        sentinels last, verdicts collected. The listing's find ran 115-120s and failed every
+        time. A 130s command wrapped like this completed; the same command silent threw at 98s.
 
-        Body's output is HELD in a variable until the ticker has stopped. Printed as it
-        came, a tick could land inside a row, because awk writes in blocks, not lines.
-        ConvertFrom-PnFindAggregate skips every PN_* line, so ticks cost nothing there.
-
-        The ticker's sleep has its own stdio: an orphaned sleep still holding stdout would
-        keep an exec channel open for up to TickSeconds after the command ended. Killing
-        it prints nothing on stderr, which Assemble would otherwise log as a WARN on every
-        listing (checked in bash and sh). Body's own stderr is untouched.
+        HOW, and each part is a trap avoided:
+          * Body becomes a FUNCTION defined at top level and is captured as $(pn_body). The
+            claim templates are full of `case x in *) ...;; esac` -- an unbalanced ')' that
+            older shells mis-read inside $( ) written out literally. A trailing ';' is
+            stripped first: `{ ...; ; }` is a syntax error.
+          * Body's output is HELD until the ticker has stopped. Printed as it came, a tick
+            could land inside a row: awk writes in blocks, not lines.
+          * The ticker sleeps ONE second at a time and ticks every TickSeconds. A killed
+            ticker leaves its current sleep behind; at 1s that orphan is gone almost at once
+            instead of holding a process slot for 10s after every command, which matters on
+            a host with a per-account process limit. The sleep has its own stdio, so it can
+            never hold an exec channel open either.
+          * The ticker is killed only if $! CHANGED. WinSCP keeps one shell per session, so
+            $! can still name an earlier job; if the ticker's fork failed (the same process
+            limit), a blind kill would hit that PID, which by then could be anything.
+          * Killing it prints nothing on stderr (bash and sh checked), which Assemble would
+            otherwise log as a WARN on every listing. Body's own stderr is untouched.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Body, [ValidateRange(1, 3600)][int]$TickSeconds = 10)
-    return ("( while sleep $TickSeconds </dev/null >/dev/null 2>&1; do echo PN_TICK; done ) & pn_k=`$!; " +
-            "pn_o=`$($Body); kill `$pn_k 2>/dev/null; wait `$pn_k 2>/dev/null; printf '%s\n' `"`$pn_o`"; echo PN_OK")
+    $b = $Body.TrimEnd()
+    while ($b.EndsWith(';')) { $b = $b.Substring(0, $b.Length - 1).TrimEnd() }
+    return ("pn_body() { $b ; }; pn_p=`$!; " +
+            "( pn_n=0; while sleep 1 </dev/null >/dev/null 2>&1; do pn_n=`$((pn_n+1)); " +
+            "if [ `$pn_n -ge $TickSeconds ]; then echo PN_TICK; pn_n=0; fi; done ) & pn_k=`$!; " +
+            "pn_o=`$(pn_body); " +
+            "if [ `"`$pn_k`" != `"`$pn_p`" ]; then kill `$pn_k 2>/dev/null; wait `$pn_k 2>/dev/null; fi; " +
+            "printf '%s\n' `"`$pn_o`"")
+}
+
+function Get-PnKeepAliveSeconds {
+    <#
+        How often to tick: a third of WinSCP's no-data window (SshTimeoutSeconds), so at
+        least two ticks land inside it; no slower than 10s, no faster than 1s. A missing or
+        zero timeout reads as WinSCP's default, 30.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $window = [int]$Config['SshTimeoutSeconds']
+    if ($window -le 0) { $window = 30 }
+    return [math]::Max(1, [math]::Min(10, [int][math]::Floor($window / 3)))
+}
+
+function Invoke-PnShellCommand {
+    <#
+        THE way PN runs a shell command over WinSCP: inside the keep-alive, with the ticks
+        taken back out, so no parser anywhere ever sees one. Returns Output, ErrorOutput,
+        ExitCode and Ticks. A throw goes through untouched: every caller's outage handling
+        depends on seeing it.
+
+        The tick comes from the session (PnTickSeconds, stamped by the transfer that opened
+        it from its own SshTimeoutSeconds), else from -TickSeconds, else 10.
+
+        The one command path that cannot call this is Ship's worker runspace, where module
+        functions do not exist; PushAlbums hands it the same wrapper as a template instead.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][object]$Session,
+        [Parameter(Mandatory)][string]$Command,
+        [int]$TickSeconds = 0
+    )
+    $tick = $TickSeconds
+    if ($tick -le 0 -and $null -ne $Session.PSObject.Properties['PnTickSeconds']) { $tick = [int]$Session.PnTickSeconds }
+    if ($tick -le 0) { $tick = 10 }
+
+    $r = $Session.ExecuteCommand((Get-PnKeepAliveCommand -Body $Command -TickSeconds $tick))
+    $ticks = 0
+    $kept = New-Object System.Collections.ArrayList
+    foreach ($line in ([string]$r.Output -split "`r?`n")) {
+        if ($line.Trim() -eq 'PN_TICK') { $ticks++; continue }
+        [void]$kept.Add($line)
+    }
+    return [PSCustomObject]@{
+        Output      = (@($kept) -join "`n").TrimEnd("`n")
+        ErrorOutput = [string]$r.ErrorOutput
+        ExitCode    = $r.ExitCode
+        Ticks       = $ticks
+    }
 }
 
 function Get-PnSweepCommand {

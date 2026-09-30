@@ -178,7 +178,8 @@ Describe 'The WinSCP seam honours a pinned scan session' {
 
         $t.Opens | Should -Be 1
         @($sess.Commands).Count | Should -Be 1 -Because 'the whole backlog costs ONE round trip'
-        @($sess.Commands)[0]    | Should -Match "^if \[ -d '/completed' \]"
+        # Inside the keep-alive since 2.50.5: the listing is the wrapper's body.
+        @($sess.Commands)[0]    | Should -Match ([regex]::Escape("pn_body() { if [ -d '/completed' ]"))
         @($sess.Commands)[0]    | Should -Match "find '/completed'"
         @($sess.Commands)[0]    | Should -Match '\-type f'
         # Pipe-separated, NOT tab: a tab does not survive ExecuteCommand. See the
@@ -316,7 +317,7 @@ Describe 'The WinSCP seam honours a pinned scan session' {
             param([string]$Cmd)
             $this.Tries++
             # find itself is perfectly capable here; only the source path is absent.
-            if ($Cmd -match '^find /dev/null') {
+            if ($Cmd -match 'find /dev/null -maxdepth') {
                 return [PSCustomObject]@{ ExitCode = 0; ErrorOutput = ''; Output = "PN_CAP_OK`n" }
             }
             return [PSCustomObject]@{
@@ -340,7 +341,7 @@ Describe 'The WinSCP seam honours a pinned scan session' {
         $sess | Add-Member -MemberType ScriptMethod -Name ExecuteCommand -Value {
             param([string]$Cmd)
             # ^find: the listing itself mentions /dev/null too (its keep-alive's redirects).
-            if ($Cmd -match '^find /dev/null') {
+            if ($Cmd -match 'find /dev/null -maxdepth') {
                 return [PSCustomObject]@{ ExitCode = 0; ErrorOutput = ''; Output = "PN_CAP_OK`n" }
             }
             if (-not $this.Present) {
@@ -384,7 +385,7 @@ Describe 'The WinSCP seam honours a pinned scan session' {
         $sess | Add-Member -MemberType ScriptMethod -Name ExecuteCommand -Value {
             param([string]$Cmd)
             $this.Tries++
-            if ($Cmd -match '^find /dev/null') { throw 'Session has unexpectedly closed' }
+            if ($Cmd -match 'find /dev/null -maxdepth') { throw 'Session has unexpectedly closed' }
             return [PSCustomObject]@{ ExitCode = 0; ErrorOutput = ''; Output = "1|10|1755000000|/completed/A/Al" }
         } -Force
 

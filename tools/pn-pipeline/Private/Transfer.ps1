@@ -1354,6 +1354,17 @@ function Get-PnPushWork {
                 $cap = [int]$Item.MaxDisambiguation
                 if ($cap -lt 1) { $cap = 20 }
                 $q = { param($v) "'" + ($v -replace "'", "'\''") + "'" }
+                # Invoke-PnShellCommand, as far as a worker runspace can have it: module
+                # functions do not exist here, so PushAlbums hands over the keep-alive as a
+                # template (ShellWrap) and this fills it and takes the ticks back out. No
+                # template (a caller from before 2.50.5, a test) sends the command bare.
+                $sh = {
+                    param($c)
+                    $send = $c
+                    if ($Item.PSObject.Properties['ShellWrap'] -and $Item.ShellWrap) { $send = ([string]$Item.ShellWrap).Replace('@@PN_BODY@@', $c) }
+                    $o = [string]$Session.ExecuteCommand($send).Output
+                    (@($o -split "`r?`n" | Where-Object { $_.Trim() -ne 'PN_TICK' }) -join "`n")
+                }
                 $cut    = ([string]$Item.Remote).LastIndexOf('/')
                 $parent = ([string]$Item.Remote).Substring(0, $cut)
                 $temp   = "$parent/$leaf"
@@ -1417,7 +1428,7 @@ function Get-PnPushWork {
                     foreach ($cand in $cands) {
                         $cmd = "if mv -T -- $(& $q $temp) $(& $q $cand) 2>/dev/null; then echo PN_MOVED; " +
                                "elif [ -e $(& $q $cand) ]; then echo PN_HELD; else echo PN_FAILED; fi"
-                        $out = [string]$Session.ExecuteCommand($cmd).Output
+                        $out = [string](& $sh $cmd)
                         if ($out -match 'PN_MOVED') {
                             $why = & $verify $cand
                             if ($why) { return (& $no $why) }
@@ -1432,7 +1443,7 @@ function Get-PnPushWork {
                             # duplicate in beets' inbox. Our temp is then redundant.
                             $sameRelease = ((& $verify $cand) -eq '')
                             if ($sameRelease) {
-                                try { [void]$Session.ExecuteCommand("rm -rf -- $(& $q $temp); echo PN_OK") } catch { }
+                                try { $null = & $sh "rm -rf -- $(& $q $temp); echo PN_OK" } catch { }
                                 return [PSCustomObject]@{ Success = $true; Reason = ''; RemotePath = $cand }
                             }
                             continue
@@ -1568,7 +1579,16 @@ function New-PnWinScpTransfer {
         $opts    = New-PnSessionOptions -Config $this.Config
         $session = New-Object WinSCP.Session
         $session.Open($opts)
-        return $session
+        return $this.StampTick($session)
+    }
+
+    # Every session this transfer opens carries its keep-alive interval, so each command
+    # sent on it -- by whichever caller, on whichever session -- ticks inside THIS
+    # endpoint's no-data window (Invoke-PnShellCommand reads it).
+    $obj | Add-Member -MemberType ScriptMethod -Name StampTick -Value {
+        param([object]$Session)
+        $Session | Add-Member -MemberType NoteProperty -Name PnTickSeconds -Value (Get-PnKeepAliveSeconds -Config $this.Config) -Force
+        return $Session
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name ToRemote -Value {
@@ -1673,7 +1693,7 @@ function New-PnWinScpTransfer {
             $root = ([string]$this.Config.CompletedPath).TrimEnd('/')
             $cmd  = Get-PnSourceInventoryCommand -Root $root
 
-            $r   = $s.ExecuteCommand($cmd)
+            $r   = Invoke-PnShellCommand -Session $s -Command $cmd
             $out = [string]$r.Output
 
             # Sentinels, not ExitCode -- see Get-PnSourceInventoryCommand for why that is
@@ -1735,7 +1755,7 @@ function New-PnWinScpTransfer {
             # for the life of the watcher (2026-09-30). The same rule as the outer catch.
             $capable = $true
             try {
-                $probe   = $s.ExecuteCommand("find /dev/null -maxdepth 0 -printf 'PN_CAP_OK\n'")
+                $probe   = Invoke-PnShellCommand -Session $s -Command "find /dev/null -maxdepth 0 -printf 'PN_CAP_OK\n'"
                 $capable = ([string]$probe.Output -match 'PN_CAP_OK')
             }
             catch { $capable = $true }
@@ -1757,7 +1777,7 @@ function New-PnWinScpTransfer {
         if ($own) { $s = $this.OpenSession() }
         try {
             $root = ([string]$this.Config.CompletedPath).TrimEnd('/')
-            $r    = $s.ExecuteCommand((Get-PnSweepCommand -Root $root))
+            $r    = Invoke-PnShellCommand -Session $s -Command (Get-PnSweepCommand -Root $root)
             $out  = [string]$r.Output
 
             if ($out -match '(^|\r?\n)PN_NO_ROOT\s*($|\r?\n)') { return $null }
@@ -1937,6 +1957,8 @@ function New-PnWinScpTransfer {
             $i | Add-Member -NotePropertyName AudioExtensions   -NotePropertyValue (Get-PnAudioExtension) -Force
             $i | Add-Member -NotePropertyName MaxDisambiguation -NotePropertyValue $cap -Force
             $i | Add-Member -NotePropertyName UseShellRename    -NotePropertyValue ([bool]$shellRename) -Force
+            # The keep-alive as a template, for the worker runspace (see Get-PnPushWork).
+            $i | Add-Member -NotePropertyName ShellWrap         -NotePropertyValue (Get-PnKeepAliveCommand -Body '@@PN_BODY@@' -TickSeconds (Get-PnKeepAliveSeconds -Config $this.Config)) -Force
         }
         return Invoke-PnParallelTransfer -Config $this.Config -Items $Items `
                    -OnItemDone $OnItemDone -Work (Get-PnPushWork)
@@ -1999,7 +2021,7 @@ function New-PnWinScpTransfer {
 
                 $seen = @{}
                 try {
-                    $r = $s.ExecuteCommand($cmd)
+                    $r = Invoke-PnShellCommand -Session $s -Command $cmd
                     foreach ($line in ([string]$r.Output -split "`r?`n")) {
                         if ($line -notmatch '^(GONE|LEFT)\|(\d+)$') { continue }
                         $idx = [int]$Matches[2] - 1
@@ -2313,7 +2335,7 @@ function New-PnWinScpTransfer {
         param([string]$PipelineName, [string]$Token)
         $s = $this.OpenSession()
         try {
-            $out = [string]$s.ExecuteCommand((Get-PnShipSweepCommand -Root ([string]$this.Config.MusicDownloadPath) -PipelineName $PipelineName -Token $Token)).Output
+            $out = [string](Invoke-PnShellCommand -Session $s -Command (Get-PnShipSweepCommand -Root ([string]$this.Config.MusicDownloadPath) -PipelineName $PipelineName -Token $Token)).Output
             return @($out -split "`r?`n" | Where-Object { $_ -match '/\.pn-ship\+' }).Count
         }
         finally { $s.Dispose() }

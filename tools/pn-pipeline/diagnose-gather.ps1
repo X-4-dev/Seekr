@@ -115,48 +115,72 @@ $pnModule = Get-Module PnPipeline
         $endpoint = Get-PnEndpointConfig -Config $cfg -Endpoint ([hashtable]$s)
         $root     = ([string]$endpoint.CompletedPath).TrimEnd('/')
 
+        # EVERY STEP IS TIMED, SENT AS PRODUCTION SENDS IT, AND FAILS ON ITS OWN (2026-09-30).
+        # On an overloaded storagebox a step can take minutes, or lose its session part-way:
+        # this script sent bare commands in one try block, so a dropped session on the file
+        # count hid the inventory entirely, and nothing said how long anything took -- the one
+        # figure that explained the day. The session comes from the transfer itself (same
+        # options, same keep-alive interval), and each command goes through
+        # Invoke-PnShellCommand, as Assemble's do.
         $session = $null
+        $sw = [Diagnostics.Stopwatch]::StartNew()
         try {
-            Import-PnWinScpAssembly -Config $endpoint
-            $opts    = New-PnSessionOptions -Config $endpoint
-            $session = New-Object WinSCP.Session
-            $session.Open($opts)
+            $session = (New-PnWinScpTransfer -Config $endpoint).OpenSession()
+            Write-Host ("  -- session opened in {0:n1}s (keep-alive every {1}s)" -f $sw.Elapsed.TotalSeconds, $session.PnTickSeconds)
         }
         catch {
-            Write-Host ("  SESSION FAILED: {0}" -f $_.Exception.Message)
+            $e = $_.Exception; while ($null -ne $e.InnerException -and $e.Message -like 'Exception calling "*') { $e = $e.InnerException }
+            Write-Host ("  SESSION FAILED after {0:n1}s: {1}" -f $sw.Elapsed.TotalSeconds, (ConvertTo-PnProbeFaultText -Text $e.Message -Max 600))
             if ($null -ne $session) { try { $session.Dispose() } catch { } }
             continue
         }
 
-        try {
-            # WHICH BOX ANSWERED. The whole point: a name can be right, a config can
-            # look right, and the session can still land somewhere else.
-            $who = $session.ExecuteCommand('hostname; id -un; echo "--"; ls -ld ' +
-                                           ("'" + ($root -replace "'", "'\''") + "'"))
-            Write-Host '  -- who answered --'
-            foreach ($line in ([string]$who.Output -split "`r?`n")) {
-                if (-not [string]::IsNullOrWhiteSpace($line)) { Write-Host ("    {0}" -f $line.Trim()) }
+        # One step: its reply, or $null after saying why and how long it took to fail.
+        $step = {
+            param([string]$Label, [string]$Command)
+            $t0 = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                $res = Invoke-PnShellCommand -Session $session -Command $Command
+                Write-Host ("  -- {0}: {1:n1}s, {2} keep-alive tick(s)" -f $Label, $t0.Elapsed.TotalSeconds, $res.Ticks)
+                return $res
             }
-            if (-not [string]::IsNullOrWhiteSpace([string]$who.ErrorOutput)) {
-                Write-Host ("    stderr: {0}" -f ([string]$who.ErrorOutput).Trim())
+            catch {
+                $e = $_.Exception; while ($null -ne $e.InnerException -and $e.Message -like 'Exception calling "*') { $e = $e.InnerException }
+                Write-Host ("  -- {0}: FAILED after {1:n1}s: {2}: {3}" -f $Label, $t0.Elapsed.TotalSeconds, $e.GetType().Name,
+                    (ConvertTo-PnProbeFaultText -Text $e.Message -Max 600))
+                return $null
+            }
+        }
+        $qRoot = "'" + ($root -replace "'", "'\''") + "'"
+
+        try {
+            # WHICH BOX ANSWERED, and how busy it is. The whole point: a name can be right, a
+            # config can look right, and the session can still land somewhere else.
+            $who = & $step 'who answered' ('hostname; id -un; echo "load: $(cut -d'' '' -f1-3 /proc/loadavg 2>/dev/null)"; echo "--"; ls -ld ' + $qRoot)
+            if ($null -ne $who) {
+                foreach ($line in ([string]$who.Output -split "`r?`n")) {
+                    if (-not [string]::IsNullOrWhiteSpace($line)) { Write-Host ("    {0}" -f $line.Trim()) }
+                }
+                if (-not [string]::IsNullOrWhiteSpace([string]$who.ErrorOutput)) {
+                    Write-Host ("    stderr: {0}" -f ([string]$who.ErrorOutput).Trim())
+                }
             }
 
             # A plain count, independent of find -printf and of awk, so a zero from
             # the inventory can be checked against something simpler.
-            $tally = $session.ExecuteCommand(
-                'find ' + ("'" + ($root -replace "'", "'\''") + "'") +
-                ' -mindepth 1 -type f | wc -l')
-            Write-Host ("  -- plain file count: {0}" -f ([string]$tally.Output).Trim())
-            if (-not [string]::IsNullOrWhiteSpace([string]$tally.ErrorOutput)) {
-                Write-Host ("    stderr: {0}" -f ([string]$tally.ErrorOutput).Trim())
+            $tally = & $step 'plain file count' ('find ' + $qRoot + ' -mindepth 1 -type f | wc -l')
+            if ($null -ne $tally) {
+                Write-Host ("    files: {0}" -f ([string]$tally.Output).Trim())
+                if (-not [string]::IsNullOrWhiteSpace([string]$tally.ErrorOutput)) {
+                    Write-Host ("    stderr: {0}" -f ([string]$tally.ErrorOutput).Trim())
+                }
             }
 
-            # THE ACTUAL INVENTORY COMMAND, byte for byte what Assemble sends.
-            $cmd = Get-PnSourceInventoryCommand -Root $root
-            $r   = $session.ExecuteCommand($cmd)
+            # THE ACTUAL INVENTORY COMMAND, exactly as Assemble sends it.
+            $r = & $step 'inventory command' (Get-PnSourceInventoryCommand -Root $root)
+            if ($null -eq $r) { continue }
             $out = [string]$r.Output
 
-            Write-Host '  -- inventory command --'
             Write-Host ("    ExitCode   : {0}   (WinSCP reports 0 even for an explicit exit; do not trust it)" -f $r.ExitCode)
             Write-Host ("    stdout len : {0} chars" -f $out.Length)
             $stderr = [string]$r.ErrorOutput

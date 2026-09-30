@@ -57,7 +57,7 @@ Describe 'Executed in bash' -Skip:$script:NoBash {
         # reported "Host is not communicating" and gave up at ~95s. The ticks keep the
         # channel talking; the rows are held until the ticker has stopped, so a tick can
         # never land inside one (awk writes in blocks).
-        $body = "sleep 3; for i in `$(seq 1 2000); do printf '%d|1|1.0|/r/A%d\n' `$i `$i; done; echo 'PN_FILES 2000'"
+        $body = "sleep 3; for i in `$(seq 1 2000); do printf '%d|1|1.0|/r/A%d\n' `$i `$i; done; echo 'PN_FILES 2000'; echo PN_OK"
         $cmd  = InModuleScope PnPipeline -Parameters @{ b = $body } { param($b) Get-PnKeepAliveCommand -Body $b -TickSeconds 1 }
         # The harness sends stderr to /dev/null; this puts it in a file we can read instead.
         $errWin = Join-Path $TestDrive 'keepalive.err'
@@ -75,18 +75,50 @@ Describe 'Executed in bash' -Skip:$script:NoBash {
         ([string]$r.ErrorOutput).Trim() | Should -Be '' -Because 'a killed ticker must not print "Terminated", which Assemble logs as a WARN'
     }
 
-    It 'the listing still parses the same albums with the keep-alive around it' {
+    It 'Invoke-PnShellCommand hands back the reply without its ticks, and says how many there were' {
+        $body = "sleep 3; echo 'WON|1'; echo PN_OK"
+        $r = InModuleScope PnPipeline -Parameters @{ s = $script:sess; b = $body } {
+            param($s, $b) Invoke-PnShellCommand -Session $s -Command $b -TickSeconds 1 }
+        $r.Ticks | Should -BeGreaterOrEqual 2
+        ([string]$r.Output) | Should -Not -Match 'PN_TICK' -Because 'no parser downstream ever sees one'
+        @(([string]$r.Output) -split "`r?`n" | Where-Object { $_ }) | Should -Be @('WON|1', 'PN_OK')
+    }
+
+    It 'wraps a body with case patterns and a trailing semicolon, which $( ) alone would not parse everywhere' {
+        # The claim templates are full of `case x in *) ...;; esac;` -- an unbalanced ')' that
+        # older shells mis-read inside command substitution -- and every line ends in ';'.
+        $body = 'x=/a/../b; case "/$x/" in */../*) echo BAD;; *) echo GOOD;; esac; case "$x" in /*) echo ABS;; esac;'
+        $r = InModuleScope PnPipeline -Parameters @{ s = $script:sess; b = $body } {
+            param($s, $b) Invoke-PnShellCommand -Session $s -Command $b -TickSeconds 1 }
+        @(([string]$r.Output) -split "`r?`n" | Where-Object { $_ }) | Should -Be @('BAD', 'ABS')
+    }
+
+    It 'stops only its own ticker: a background job the shell already had keeps running' {
+        # WinSCP keeps ONE shell per session, so $! can still name an earlier job. If the
+        # ticker's fork ever failed, $! would be unchanged and a blind kill would hit that.
+        $wrapped = InModuleScope PnPipeline { Get-PnKeepAliveCommand -Body 'echo PN_OK' -TickSeconds 1 }
+        $out = [string]$script:sess.ExecuteCommand("sleep 5 & pn_mine=`$!; $wrapped; if kill -0 `$pn_mine 2>/dev/null; then echo MINE_ALIVE; fi; kill `$pn_mine 2>/dev/null").Output
+        $out | Should -Match 'MINE_ALIVE'
+    }
+
+    It 'leaves no ticker behind' {
+        $wrapped = InModuleScope PnPipeline { Get-PnKeepAliveCommand -Body 'sleep 2; echo PN_OK' -TickSeconds 1 }
+        $out = [string]$script:sess.ExecuteCommand("$wrapped; echo JOBS=`$(jobs -p | wc -l | tr -d ' ')").Output
+        $out | Should -Match 'JOBS=0'
+    }
+
+    It 'the listing still parses the same albums through the keep-alive' {
         $cmd = InModuleScope PnPipeline -Parameters @{ r = $script:root } { param($r) Get-PnSourceInventoryCommand -Root $r }
-        $cmd | Should -Match 'PN_TICK'
-        $out = $script:sess.ExecuteCommand($cmd).Output
+        $out = (InModuleScope PnPipeline -Parameters @{ s = $script:sess; c = $cmd } { param($s, $c) Invoke-PnShellCommand -Session $s -Command $c }).Output
         $out | Should -Match '(^|\n)PN_OK'
         @(InModuleScope PnPipeline -Parameters @{ o = $out; r = $script:root } {
             param($o, $r) ConvertFrom-PnFindAggregate -Output $o -Root $r }).Count | Should -Be 1
     }
 
-    It 'a missing root is still PN_NO_ROOT, with no ticker started' {
+    It 'a missing root is still PN_NO_ROOT through the keep-alive' {
         $cmd = InModuleScope PnPipeline -Parameters @{ r = ($script:root + '/nope') } { param($r) Get-PnSourceInventoryCommand -Root $r }
-        ([string]$script:sess.ExecuteCommand($cmd).Output).Trim() | Should -Be 'PN_NO_ROOT'
+        ((InModuleScope PnPipeline -Parameters @{ s = $script:sess; c = $cmd } { param($s, $c) Invoke-PnShellCommand -Session $s -Command $c }).Output).Trim() |
+            Should -Be 'PN_NO_ROOT'
     }
 
     It 'sweeps empty directories everywhere except under .pn-*' {

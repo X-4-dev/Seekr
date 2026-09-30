@@ -10,8 +10,9 @@
 function Invoke-PnRemoteText {
     [CmdletBinding()]
     param([Parameter(Mandatory)][object]$Session, [Parameter(Mandatory)][string]$Command)
-    $r = $Session.ExecuteCommand($Command)
-    return [string]$r.Output
+    # Inside the keep-alive: a claim command's verdicts all come at the end, so on a busy
+    # host a working command is silent long enough for WinSCP to give up on it.
+    return [string](Invoke-PnShellCommand -Session $Session -Command $Command).Output
 }
 
 function Invoke-PnRemoteTextSafe {
