@@ -1514,6 +1514,15 @@ function Get-PnPushWork {
     }
 }
 
+function ConvertTo-PnProbeFaultText {
+    # One log line: WinSCP's errors run over several lines, and a garbled reply can be long.
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string]$Text, [int]$Max = 240)
+    $one = ([regex]::Replace([string]$Text, '\s+', ' ')).Trim()
+    if ($one.Length -gt $Max) { $one = $one.Substring(0, $Max - 3) + '...' }
+    return $one
+}
+
 function New-PnWinScpTransfer {
     param([Parameter(Mandatory)][hashtable]$Config)
 
@@ -2149,14 +2158,35 @@ function New-PnWinScpTransfer {
         finally { if ($own) { $s.Dispose() } }
     }
 
+    # WHY the last probe got no answer, one line, '' once one answers. An outage is not a
+    # verdict, but it has a cause -- a refused key, a host-key mismatch, a shell channel the
+    # server will not open -- and Invoke-PnClaimMaintenance puts it in the refusal line.
+    # Dropped whole, all of those logged the same "got no answer" (2026-09-30).
+    $obj | Add-Member -MemberType NoteProperty -Name ClaimProbeFault -Value ''
+
     $obj | Add-Member -MemberType ScriptMethod -Name SupportsClaims -Value {
         if ($this.NoRemoteShell) { return $false }
         if ($null -ne $this.ClaimCapable) { return [bool]$this.ClaimCapable }
         try {
             $text = $this.WithClaimSession({ param($s, $root) Invoke-PnRemoteText -Session $s -Command (Get-PnClaimCapabilityCommand) })
         }
-        catch { return $false }   # an outage is not a verdict about the server; ask again next time
-        if ($text -notmatch 'PN_CAP_DONE') { return $false }
+        catch {
+            # an outage is not a verdict about the server; ask again next time
+            # Each ScriptMethod hop (WithClaimSession, OpenSession, ExecuteCommand) wraps the
+            # real error in 'Exception calling "X" with "n" argument(s)'. Peel those off -- by
+            # that text, not by type: a hop through a function arrives as a RuntimeException.
+            $e = $_.Exception
+            while ($null -ne $e.InnerException -and $e.Message -like 'Exception calling "*') { $e = $e.InnerException }
+            $this.ClaimProbeFault = ConvertTo-PnProbeFaultText -Text $e.Message
+            return $false
+        }
+        if ($text -notmatch 'PN_CAP_DONE') {
+            $quoted = ConvertTo-PnProbeFaultText -Text $text
+            if ($quoted) { $this.ClaimProbeFault = "the reply carried no PN_CAP_DONE: '$quoted'" }
+            else { $this.ClaimProbeFault = 'the reply was empty' }
+            return $false
+        }
+        $this.ClaimProbeFault = ''
         $this.ClaimCapable = ($text -match 'PN_CLAIM_CAP_OK')
         return [bool]$this.ClaimCapable
     }

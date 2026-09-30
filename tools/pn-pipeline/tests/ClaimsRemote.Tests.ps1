@@ -123,6 +123,41 @@ Describe 'WinSCP claim seam, canned replies' {
         $t.SupportsClaims() | Should -BeTrue
     }
 
+    It 'keeps WHY a probe got no answer, and forgets it once the probe answers' {
+        # The outage path used to swallow the exception whole: an unauthorised key, a host-key
+        # mismatch and a refused shell channel all logged the same "got no answer" (2026-09-30).
+        $sess = New-CannedSession -Reply { param($cmd, $n) if ($n -eq 1) { throw "Authentication failed.`nServer refused our key" } else { "PN_CLAIM_CAP_OK`nPN_CAP_DONE" } }
+        $t = New-RemoteTransfer -Root '/completed' -Session $sess
+        $t.SupportsClaims() | Should -BeFalse
+        $t.ClaimProbeFault | Should -Be 'Authentication failed. Server refused our key' -Because 'one line, whitespace collapsed'
+        $t.SupportsClaims() | Should -BeTrue
+        $t.ClaimProbeFault | Should -Be ''
+    }
+
+    It 'keeps WHY a probe got no answer when opening the session threw' {
+        $t = New-RemoteTransfer -Root '/completed' -Session $null
+        $t | Add-Member ScriptMethod OpenSession { throw 'Host key does not match configured key' } -Force
+        $t.SupportsClaims() | Should -BeFalse
+        $t.ClaimProbeFault | Should -Be 'Host key does not match configured key'
+    }
+
+    It 'quotes a reply that came back without PN_CAP_DONE' {
+        $sess = New-CannedSession -Reply { param($cmd, $n) "jailshell: mktemp: command not found`n" }
+        $t = New-RemoteTransfer -Root '/completed' -Session $sess
+        $t.SupportsClaims() | Should -BeFalse
+        $t.ClaimProbeFault | Should -Be "the reply carried no PN_CAP_DONE: 'jailshell: mktemp: command not found'"
+    }
+
+    It 'says so when that reply was empty, and caps a long one' {
+        $sess = New-CannedSession -Reply { param($cmd, $n) if ($n -eq 1) { '' } else { 'x' * 1000 } }
+        $t = New-RemoteTransfer -Root '/completed' -Session $sess
+        $null = $t.SupportsClaims()
+        $t.ClaimProbeFault | Should -Be 'the reply was empty'
+        $null = $t.SupportsClaims()
+        $t.ClaimProbeFault.Length | Should -BeLessOrEqual 300
+        $t.ClaimProbeFault | Should -Match "\.\.\.'$"
+    }
+
     It 'a touch that throws returns false and drops the touch session' {
         $sess = New-CannedSession -Reply { param($cmd, $n) throw 'gone' }
         $t = New-RemoteTransfer -Root '/completed' -Session $sess

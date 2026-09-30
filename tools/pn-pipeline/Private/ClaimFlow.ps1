@@ -175,6 +175,11 @@ function Invoke-PnClaimMaintenance {
             }
             else {
                 $ctx.Refused[$name] = 'cannot claim: the claim capability probe got no answer'
+                # WHAT it hit, when the seam knows: a refused key and a refused shell need
+                # different fixes. The class below keeps the varying text off the alert signature.
+                $fault = ''
+                if ($t.PSObject.Properties['ClaimProbeFault']) { $fault = [string]$t.ClaimProbeFault }
+                if ($fault) { $ctx.Refused[$name] += " ($fault)" }
                 $ctx.RefusedClass[$name] = 'outage'
                 $ctx.Checked[$name] = [PSCustomObject]@{
                     Reason = $ctx.Refused[$name]; Failures = 0; Minutes = 0; NextCheck = $Now; GaveUp = $false; Outage = $true }

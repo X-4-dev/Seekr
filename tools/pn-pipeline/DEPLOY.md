@@ -1075,6 +1075,14 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.50.2.** Nothing to do. One fix:
+
+- **An unanswered claim probe now says what it hit.** On 2026-09-30 the overflow boxes logged
+  only `cannot claim: the claim capability probe got no answer`. The session's own error was
+  swallowed, so a refused key, a host-key mismatch and a refused shell channel all read the
+  same. The line now ends with that error in brackets, or with the reply that lacked
+  `PN_CAP_DONE`. The alert still fires once per refused set, not per changing message.
+
 **Upgrading to 2.50.1.** Nothing to do. One fix:
 
 - **Housekeep no longer deadlocks on a Platinum Notes stuck on a track.** On 2026-09-29 PN

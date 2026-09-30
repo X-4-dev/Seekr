@@ -664,7 +664,8 @@ on the stacks.
   refused after that, not again until the watcher restarts. A copied claim is never re-checked
   during a run, because checking it means making a real claim that could copy again. A probe
   that gets no answer at all is an outage, not a refusal: it is asked again at the next Assemble
-  and never counts toward giving up. The log says `source '<name>' was NOT gathered from` at
+  and never counts toward giving up; since 2.50.2 its line quotes what the probe hit (the
+  session's error, or the reply that lacked its end marker). The log says `source '<name>' was NOT gathered from` at
   each check; ntfy alerts when the refused set changes, when re-checks give up, and when a stack
   works again. All of it is in the watcher's memory: **stop and start the watcher to try every
   stack again at once.**
@@ -797,6 +798,7 @@ Two habits the suite depends on, worth keeping when adding tests:
 | ----------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------- |
 | "Another PnPipeline watcher is already running" | The mutex is held                               | Check for a second `powershell.exe` running the watcher             |
 | Systemic stop: "no outputs found"               | PN's output folder or mirroring setting changed | Fix PN's settings so they match `PnOutputDir`, then re-enable       |
+| "NOT gathered from: cannot claim: the claim capability probe got no answer (...)" | The session to that source failed before the probe could run, or its reply was cut short | Read the text in brackets: `Authentication failed` = PN's key is not authorised there; a host-key error = the declared fingerprint is wrong; `the reply carried no PN_CAP_DONE` = the server's shell mangled the command. Asked again at every Assemble, never given up on |
 | Systemic stop: "could not empty ..."            | A file in the staging trees is locked           | Since 2.50.1 Housekeep stops a Platinum Notes still holding a staged file and retries, and the message names the file. If it still stops, something else holds that file: release it, then re-enable |
 | Orphaned output quarantined at Stage            | A previous batch died before Housekeep          | The current batch is unaffected. **Inspect it now if you want it**: since 2.29.0 the condemned sweep deletes `failed\orphaned-output-*` when this batch retires — it carries no album identity, so no batch could ever reprocess it |
 | Album in `failed\` with an `input\` folder      | Collect found fewer outputs than expected       | Nothing to do since 2.29.0 — the `retry` source offers it to the next batch on its own. `retry -Album` still forces it and clears both counters |

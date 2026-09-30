@@ -302,6 +302,34 @@ Describe 'A refused stack is re-checked on a backoff' {
         $r.Remembered | Should -Be 0 -Because 'an outage never enters the backoff, so it can never give up on the stack'
     }
 
+    It 'names what the unanswered probe hit in the refusal line, and alerts once while that text varies' {
+        # 2026-09-30: overflow boxes logged only "the claim capability probe got no answer";
+        # the session's own error -- which says whether it was the key, the host key or the
+        # shell -- was thrown away.
+        $r = InModuleScope PnPipeline -Parameters @{ r = $script:root; t0 = $script:t0 } {
+            param($r, $t0)
+            $c = @{ StateDir = (Join-Path $r 'state'); LogDir = (Join-Path $r 'logs'); PipelineName = 'pnA'
+                    ClaimReleaseMinutes = 30; StackFailedRetentionDays = 0; MaxAlbumDisambiguation = 20; NtfyUrl = '' }
+            New-Item -ItemType Directory -Path $c.StateDir, $c.LogDir -Force | Out-Null
+            $t = New-PnWinScpTransfer -Config @{ SshHost = 'h'; SshUser = 'u'; SshPassword = 'p'; AcceptAnySshHostKey = $true
+                                                 CompletedPath = '/completed'; MusicDownloadPath = '/music_download' }
+            $t | Add-Member NoteProperty N 0
+            $t | Add-Member ScriptMethod OpenSession { $this.N++; throw "Authentication failed (attempt $($this.N))" } -Force
+            $set = ConvertTo-PnTransferSet -InputObject $t
+            foreach ($m in 0..2) {
+                $ctx = Invoke-PnClaimMaintenance -Config $c -TransferSet $set -Now $t0.AddMinutes($m)
+                Write-PnClaimRefusals -Config $c -Context $ctx
+            }
+            [PSCustomObject]@{
+                Log    = @(Get-Content -LiteralPath (Join-Path $c.LogDir "pipeline-$(Get-Date -f yyyy-MM-dd).log") |
+                           Where-Object { $_ -match "source 'default' was NOT gathered from" })
+                Alerts = @(Get-Content -LiteralPath (Get-PnAlertQueuePath -Config $c) | Where-Object { $_ -match 'Claiming refused' }) }
+        }
+        $r.Log.Count | Should -Be 3
+        $r.Log[0] | Should -Match 'the claim capability probe got no answer \(Authentication failed \(attempt 1\)\); it did not answer'
+        $r.Alerts.Count | Should -Be 1 -Because 'the fault text varies, but the class stays outage'
+    }
+
     It 'is forgotten by a restart, which checks it again from the start of the schedule' {
         $cfg = New-RefusalConfig -Root $script:root
         Set-ForeignOwner -Config $cfg
