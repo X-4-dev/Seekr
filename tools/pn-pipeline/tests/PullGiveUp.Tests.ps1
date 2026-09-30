@@ -123,7 +123,7 @@ Describe 'The give-up path says what it decided and why (spec H)' {
         $recs.GiveUp.Count | Should -Be 1
         $recs.GiveUp[0].Level | Should -Be 'WARN'
         $recs.GiveUp[0].Batch | Should -Be 'B1'
-        $recs.GiveUp[0].Message | Should -Match '^this batch gave up on it \(give-up 1 of 2 before \.pn-failed\); cause: 2 failed pull\(s\) in this batch; the last: pull failed; next: released back to ''stack1'' \(RELEASED\); it cools off 1h and is not selected on this box before '
+        $recs.GiveUp[0].Message | Should -Match '^this batch gave up on it \(give-up 1 of 2 before \.pn-failed\); cause: 2 counted failure\(s\) since it last pulled or was given up on; the last: pull failed; next: released back to ''stack1'' \(RELEASED\); it cools off 1h and is not selected on this box before '
     }
 
     It 'logs the move to .pn-failed at ERROR with how many batches it failed in' {
@@ -161,5 +161,8 @@ Describe 'A 2.50.x counter (Review Focus 1)' {
         }
         (Get-GuCounter -W $w).GiveUps | Should -Be 1
         $w.Transfer.Released | Should -Be 1
+        # Its count is the 2.50.x total, not this batch's: the line must not claim otherwise.
+        $g = InModuleScope PnPipeline -Parameters @{ w = $w } { param($w) @(Get-PnDecisionLine -Config $w.Config -Event 'giveup')[0] }
+        $g.Message | Should -Match 'cause: 6 counted failure\(s\) since it last pulled or was given up on \(more than MaxTransientAttempts 2: a counter from before 2\.51\.0, or the setting was lowered\); the last: '
     }
 }

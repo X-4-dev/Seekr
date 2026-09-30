@@ -955,7 +955,10 @@ function Invoke-PnPullFailure {
     $local = Get-PnSourceStagePath -InputDir $Config.PnInputDir -Source $src -RelPath $Album.RelPath
     if (Test-Path -LiteralPath $local) { Remove-Item -LiteralPath $local -Recurse -Force -ErrorAction SilentlyContinue }
 
-    $cause = "$n failed pull(s) in this batch; the last: $Why"
+    # NOT "in this batch": the count outlives a batch that ceded the album or sat it out, and
+    # a 2.50.x counter carries its old total into its first give-up here.
+    $over  = $(if ($n -gt $max) { " (more than MaxTransientAttempts ${max}: a counter from before 2.51.0, or the setting was lowered)" } else { '' })
+    $cause = "$n counted failure(s) since it last pulled or was given up on$over; the last: $Why"
 
     if ($canMove -and $g.Exhausted) {
         $identity = Get-PnPipelineIdentity -Config $Config
