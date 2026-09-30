@@ -809,6 +809,8 @@ function New-PnManifest {
         Phase      = 'assembled'
         CreatedUtc = $Now.ToUniversalTime().ToString('o')
         Albums     = @($albums)
+        # When each source was first found down in this batch (spec B); see Set-PnSourceDown.
+        SourceDown = @()
     }
 }
 
@@ -855,6 +857,9 @@ function Save-PnManifest {
         Abandoned       = [bool]$Manifest.Abandoned
         AbandonedReason = [string]$Manifest.AbandonedReason
         Albums          = [object[]]@($Manifest.Albums)
+        # When each source was first found down in this batch (spec B). Named here or it
+        # would not survive a restart, and a restart would reset the outage budget.
+        SourceDown      = [object[]]@(@($Manifest.SourceDown) | Where-Object { $null -ne $_ })
     }
 
     # Depth 5 is enough for manifest -> Albums -> properties and keeps the file readable.
@@ -930,6 +935,11 @@ function Get-PnManifest {
     $albums = @()
     if ($null -ne $m.Albums) { $albums = [object[]]@($m.Albums) }
     $m | Add-Member -NotePropertyName Albums -NotePropertyValue $albums -Force
+
+    # Absent in manifests written before 2.51.0; a one-element array comes back bare.
+    $down = @()
+    if ($m.PSObject.Properties['SourceDown'] -and $null -ne $m.SourceDown) { $down = [object[]]@($m.SourceDown) }
+    $m | Add-Member -NotePropertyName SourceDown -NotePropertyValue $down -Force
 
     return $m
 }
@@ -1174,6 +1184,58 @@ function Add-PnManifestProperty {
     )
     if ($Manifest.PSObject.Properties[$Name]) { $Manifest.$Name = $Value }
     else { $Manifest | Add-Member -MemberType NoteProperty -Name $Name -Value $Value -Force }
+}
+
+function Get-PnSourceDownSince {
+    # When this source was first found down in this batch (UTC), or $null: none recorded,
+    # or a time that will not parse -- which must never be read as "long ago" and cede.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$Manifest, [Parameter(Mandatory)][string]$Source)
+    if (-not $Manifest.PSObject.Properties['SourceDown']) { return $null }
+    $e = @(@($Manifest.SourceDown) | Where-Object { $null -ne $_ -and [string]$_.Source -eq $Source }) | Select-Object -First 1
+    if ($null -eq $e) { return $null }
+    # A [datetime] is read as one. PowerShell 7's ConvertFrom-Json parses an 'o' string into
+    # [datetime] (Kind Utc); [string] on that renders it in invariant culture WITHOUT the Z,
+    # and the parse below would then read it as local time -- off by the UTC offset
+    # (Private/Progress.ps1, fixed bcf2e70, is the same trap). 5.1 keeps the string.
+    if ($e.SinceUtc -is [datetime]) { return ([datetime]$e.SinceUtc).ToUniversalTime() }
+    return (ConvertFrom-PnManifestTime -Text ([string]$e.SinceUtc))
+}
+
+function Set-PnSourceDown {
+    <#
+        Records that a source is down. The EARLIEST time is kept -- the budget runs from the
+        first time this batch found it down -- and the reason is refreshed. An entry whose
+        time will not parse is replaced by one dated now (Review Focus 4). Does not save.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][object]$Manifest, [Parameter(Mandatory)][string]$Source,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Why, [datetime]$Now = (Get-Date)
+    )
+    if (-not $Manifest.PSObject.Properties['SourceDown'] -or $null -eq $Manifest.SourceDown) {
+        Add-PnManifestProperty -Manifest $Manifest -Name 'SourceDown' -Value @()
+    }
+    $keep = @(@($Manifest.SourceDown) | Where-Object { $null -ne $_ -and [string]$_.Source -ne $Source })
+    $since = $Now.ToUniversalTime().ToString('o')
+    # RE-FORMATTED, never copied as [string]: see Get-PnSourceDownSince on the PS7 trap.
+    $prev = Get-PnSourceDownSince -Manifest $Manifest -Source $Source
+    if ($null -ne $prev) { $since = $prev.ToString('o') }
+    $entry = [PSCustomObject]@{ Source = $Source; SinceUtc = $since; Why = $Why }
+    $Manifest.SourceDown = [object[]]@($keep + $entry)
+    return $entry
+}
+
+function Clear-PnSourceDown {
+    # True when a record was removed: the source answers again. Does not save.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$Manifest, [Parameter(Mandatory)][string]$Source)
+    if (-not $Manifest.PSObject.Properties['SourceDown'] -or $null -eq $Manifest.SourceDown) { return $false }
+    $all  = @(@($Manifest.SourceDown) | Where-Object { $null -ne $_ })
+    $keep = @($all | Where-Object { [string]$_.Source -ne $Source })
+    if ($keep.Count -eq $all.Count) { return $false }
+    $Manifest.SourceDown = [object[]]$keep
+    return $true
 }
 
 function Set-PnManifestPhase {
