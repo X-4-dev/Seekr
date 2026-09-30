@@ -305,4 +305,145 @@ Describe 'What "still pending" counts' {
         $r.Pull.Outcome | Should -Be 'transient'
         $r.Summary[-1].Message | Should -Match ', 2 still pending; '
     }
+
+    It 'still waits on a claimed album whose claim route is down, even with its staged copy complete' {
+        # The route down makes the seam read as not claiming, so the "staged copy IS the album"
+        # rule (meant for the retry source) matched a claimed album whose copy is provisional
+        # until its commit: Pull reported complete with those albums uncommitted.
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 'p3')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                foreach ($a in @($m.Albums | Where-Object { $_.Source -eq 'stack1' })) {
+                    $staged = Get-PnSourceStagePath -InputDir $c.PnInputDir -Source 'stack1' -RelPath $a.RelPath
+                    New-Item -ItemType Directory -Path $staged -Force | Out-Null
+                    foreach ($tr in '01.mp3', '02.mp3') { [IO.File]::WriteAllBytes((Join-Path $staged $tr), (New-Object byte[] 100)) }
+                }
+                $set.Source('stack1') | Add-Member ScriptMethod SupportsClaims { $false } -Force
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m }
+            } finally { $set.Dispose() }
+        }
+        @($r.Manifest.Albums | Where-Object { $_.Source -eq 'stack1' -and $_.ClaimRelPath -and $_.Status -eq 'pending' -and -not $_.Committed }).Count |
+            Should -Be 2 -Because 'this is the case being tested: claimed, staged, not committed'
+        $r.Pull.Outcome | Should -Be 'transient'
+    }
+}
+
+Describe 'A dead box whose claim commands THROW (the WinSCP seam once its probe has passed)' {
+    BeforeAll {
+        InModuleScope PnPipeline {
+            # The WinSCP seam caches a passed SupportsClaims, then every claim command opens a
+            # session -- and on a dead box the open throws, where the Local fake answers.
+            function script:Set-ThrowingDeadBox {
+                param($Set)
+                Set-DeadLink -Set $Set
+                $t = $Set.Source('stack1')
+                $t | Add-Member ScriptMethod SlotStates { param($n, $b, $i) throw 'Connection failed.' } -Force
+                $t | Add-Member ScriptMethod ClaimAlbums { param($n, $tk, $b, $i) throw 'Connection failed.' } -Force
+                $t | Add-Member ScriptMethod CommitAlbums { param($n, $b, $s) throw 'Connection failed.' } -Force
+                $t | Add-Member ScriptMethod ReleaseAlbums { param($n, $b, $s, $cap) throw 'Connection failed.' } -Force
+                $t | Add-Member ScriptMethod CleanClaimBatch { param($n, $b, $d, $k, $cap) throw 'Connection failed.' } -Force
+            }
+        }
+    }
+
+    It 'is an outage, uncounted, not a fault of the phase' {
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 't1')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                Set-ThrowingDeadBox -Set $set
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Attempts = (Get-Attempts -Cfg $c -Manifest $m)
+                                   Since = (Get-PnSourceDownSince -Manifest $m -Source 'stack1')
+                                   NotCharged = @(Get-PnDecisionLine -Config $c -Event 'not-charged') }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'transient'
+        $r.Attempts['Down1'] | Should -Be 0
+        $r.Attempts['Down2'] | Should -Be 0
+        $r.Since | Should -Not -BeNullOrEmpty -Because 'the outage is recorded, so the cede budget runs'
+        $r.NotCharged[0].Message | Should -Match 'the claim command threw: Connection failed\.'
+    }
+
+    It 'is ceded past SourceDownCedeMinutes, and the batch moves on' {
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 't2')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $null = Set-PnSourceDown -Manifest $m -Source 'stack1' -Why 'earlier' -Now (Get-Date).AddMinutes(-31)
+                Save-PnManifest -Config $c -Manifest $m
+                Set-ThrowingDeadBox -Set $set
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m; Attempts = (Get-Attempts -Cfg $c -Manifest $m) }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'ok'
+        @($r.Manifest.Albums | Where-Object { $_.Source -eq 'stack1' -and $_.Status -eq 'ceded' }).Count | Should -Be 2
+        $r.Attempts['Down1'] | Should -Be 0
+    }
+
+    It 'does not end Pull when only the commit throws, and charges nothing while the touch is silent too' {
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 't3')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                # The link dies between the pull and the commit: pulls land, then nothing answers.
+                $t = $set.Source('stack1')
+                $t | Add-Member ScriptMethod CommitAlbums { param($n, $b, $s) throw 'Connection failed.' } -Force
+                $t | Add-Member ScriptMethod TouchClaim { param($Name, $BatchId) $false } -Force
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m; Attempts = (Get-Attempts -Cfg $c -Manifest $m)
+                                   Warn = @(Get-PnDecisionLine -Config $c -Event 'pull' | Where-Object { $_.Message -like "the commit on 'stack1' threw*" }) }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'transient'
+        $r.Attempts['Down1'] | Should -Be 0
+        @($r.Manifest.Albums | Where-Object { $_.Source -eq 'stack1' -and $_.Committed }).Count | Should -Be 0
+        $r.Warn.Count | Should -BeGreaterOrEqual 1
+        $r.Warn[0].Message | Should -Match 'none of its \d+ album\(s\) has a verdict: Connection failed\.$'
+    }
+}
+
+Describe 'Ceding a source that does not claim' {
+    It 'keeps an album whose staged copy is the only copy' {
+        # The retry source deletes its original once a pull verifies. Its transfer throwing
+        # (a full disk) for SourceDownCedeMinutes ceded every pending album of it -- and
+        # ceding discards the local copy, the only one left of those already pulled.
+        $cfg = New-OutageConfig -Root (Join-Path $TestDrive 'c1')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $staged = Get-PnSourceStagePath -InputDir $c.PnInputDir -Source 'retry' -RelPath 'Pulled\Album'
+                New-Item -ItemType Directory -Path $staged -Force | Out-Null
+                foreach ($tr in '01.mp3', '02.mp3') { [IO.File]::WriteAllBytes((Join-Path $staged $tr), (New-Object byte[] 100)) }
+                $m.Albums = @($m.Albums) + @(
+                    [PSCustomObject]@{ RelPath = 'Pulled\Album'; TrackCount = 2; Bytes = [long]200
+                        Status = 'pending'; Source = 'retry'; ClaimSlot = $null; ClaimRelPath = $null; Committed = $false },
+                    [PSCustomObject]@{ RelPath = 'NotYet\Album'; TrackCount = 2; Bytes = [long]200
+                        Status = 'pending'; Source = 'retry'; ClaimSlot = $null; ClaimRelPath = $null; Committed = $false })
+                $null = Set-PnSourceDown -Manifest $m -Source 'retry' -Why 'earlier' -Now (Get-Date).AddMinutes(-31)
+                Save-PnManifest -Config $c -Manifest $m
+                $set.Source('retry') | Add-Member ScriptMethod PullAlbums { param($Items, $OnItemDone, $OnPoll) throw 'There is not enough space on the disk.' } -Force
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m; Staged = $staged }
+            } finally { $set.Dispose() }
+        }
+        $pulled = @($r.Manifest.Albums | Where-Object { $_.RelPath -eq 'Pulled\Album' })[0]
+        $notYet = @($r.Manifest.Albums | Where-Object { $_.RelPath -eq 'NotYet\Album' })[0]
+        $notYet.Status | Should -Be 'ceded' -Because 'this is the case being tested: the source was ceded'
+        $pulled.Status | Should -Be 'pending'
+        Test-Path -LiteralPath (Join-Path $r.Staged '01.mp3') | Should -BeTrue -Because 'it is the only copy'
+    }
 }

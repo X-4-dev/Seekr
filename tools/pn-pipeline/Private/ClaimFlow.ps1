@@ -659,6 +659,38 @@ function Get-PnClaimingTransfer {
     return $t
 }
 
+function Test-PnStagedCopyIsAlbum {
+    <#
+        True when this pending album's complete staged copy IS the album: it was never claimed
+        and its source does not claim (the retry source, a stack without claims), so a
+        verified pull deleted it at the source. Such an album waits on nothing -- Stage takes
+        it -- and ceding it would discard the only copy.
+
+        A CLAIMED album is never one, even while its claim route is down (the seam then reads
+        as not claiming): its copy is provisional until the commit, as at Pull's resume.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][object]$TransferSet,
+        [Parameter(Mandatory)][object]$Album, [Parameter(Mandatory)][hashtable]$Cache
+    )
+    if ($Album.ClaimRelPath -or $Album.ClaimSlot) { return $false }
+    $src = [string](Get-PnAlbumSource -Album $Album)
+    if ($null -ne (Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $Cache)) { return $false }
+    return (Test-PnLocalCopyComplete -LocalDir (Get-PnSourceStagePath -InputDir $Config.PnInputDir -Source $src -RelPath $Album.RelPath) `
+                                     -TrackCount ([int]$Album.TrackCount))
+}
+
+function Get-PnSeamFaultText {
+    # A seam method's throw arrives wrapped ('Exception calling "ReleaseAlbums" with "4"
+    # argument(s): ...'), once per ScriptMethod hop; the operator needs the cause.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$ErrorRecord)
+    $ex = $ErrorRecord.Exception
+    while ($ex -is [System.Management.Automation.MethodInvocationException] -and $null -ne $ex.InnerException) { $ex = $ex.InnerException }
+    return [string]$ex.Message
+}
+
 function Set-PnAlbumCeded {
     [CmdletBinding()]
     param(
@@ -736,7 +768,20 @@ function Invoke-PnEnsureClaimed {
             $ps })
         $probe = @(for ($pi = 0; $pi -lt $groupAlbums.Count; $pi++) {
             [PSCustomObject]@{ Slot = $probeSlots[$pi]; RelPath = [string]$groupAlbums[$pi].RelPath } })
-        $states = $t.SlotStates($identity.Name, $Manifest.BatchId, $probe)
+        # A THROW IS SILENCE (spec A), never a fault of the phase. The WinSCP seam caches a
+        # passed capability probe, so on a box that dies mid-batch Get-PnClaimingTransfer still
+        # hands back its transfer and the session open inside SlotStates throws. Uncaught, that
+        # ended Pull before step 5 could ask the claim touch and record the outage -- so a dead
+        # box was never ceded. Every album here reads 'unknown'; step 5 judges the source.
+        $states = $null
+        try { $states = $t.SlotStates($identity.Name, $Manifest.BatchId, $probe) }
+        catch {
+            $threw = Get-PnSeamFaultText -ErrorRecord $_
+            foreach ($a in $groupAlbums) {
+                [void]$unresolved.Add([PSCustomObject]@{ Album = $a; Why = "could not read its claim state on '$src' (the claim command threw: $threw)"; Kind = 'unknown' })
+            }
+            continue
+        }
 
         $toClaim = New-Object System.Collections.ArrayList
         for ($pi = 0; $pi -lt $groupAlbums.Count; $pi++) {
@@ -775,8 +820,14 @@ function Invoke-PnEnsureClaimed {
                 $next++
             }
             Save-PnNextClaimIndex -Config $Config -BatchId $Manifest.BatchId -Next $next
-            $r = $t.ClaimAlbums($identity.Name, $identity.Token, $Manifest.BatchId,
-                                @($items | ForEach-Object { [PSCustomObject]@{ Slot = $_.Slot; RelPath = $_.RelPath } }))
+            # A throw is silence, as for SlotStates above: no verdict, so each album reads
+            # 'unknown'. The slots stay spent -- a slot number is never reused in a batch.
+            $r = $null
+            try {
+                $r = $t.ClaimAlbums($identity.Name, $identity.Token, $Manifest.BatchId,
+                                    @($items | ForEach-Object { [PSCustomObject]@{ Slot = $_.Slot; RelPath = $_.RelPath } }))
+            }
+            catch { $r = [PSCustomObject]@{ Status = 'threw'; Detail = (Get-PnSeamFaultText -ErrorRecord $_); Verdicts = @{} } }
             # A non-ok status leaves every verdict UNKNOWN, which the loop below counts per album.
             foreach ($it in $items) {
                 $v = [string]$r.Verdicts[$it.Slot]
@@ -814,7 +865,17 @@ function Invoke-PnCommitChunk {
         $src = [string]$grp.Name
         $t = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $Cache
         $r = $null
-        if ($null -ne $t) { $r = $t.CommitAlbums($identity.Name, $Manifest.BatchId, [string[]]@($grp.Group | ForEach-Object { [string]$_.ClaimSlot })) }
+        if ($null -ne $t) {
+            # A throw leaves every verdict UNKNOWN (silence, spec A) instead of ending Pull with
+            # this chunk's bookkeeping undone; see the note at SlotStates in Invoke-PnEnsureClaimed.
+            # A commit that landed before the throw reads TOMB at the next ensure-claimed.
+            try { $r = $t.CommitAlbums($identity.Name, $Manifest.BatchId, [string[]]@($grp.Group | ForEach-Object { [string]$_.ClaimSlot })) }
+            catch {
+                $r = $null
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Message (
+                    "the commit on '$src' threw, so none of its $(@($grp.Group).Count) album(s) has a verdict: $(Get-PnSeamFaultText -ErrorRecord $_)")
+            }
+        }
         $done = 0
         foreach ($a in @($grp.Group)) {
             $v = 'UNKNOWN'
@@ -1041,7 +1102,9 @@ function Invoke-PnCedeDownSource {
         # Sources whose outage this pass found: their DOWN line was just written, so no
         # "still DOWN" line for them this pass.
         [AllowEmptyCollection()][string[]]$Fresh = @(),
-        [datetime]$Now = (Get-Date)
+        [datetime]$Now = (Get-Date),
+        # Pull's claiming-transfer cache; a fresh one when a caller passes none.
+        [hashtable]$Cache = @{}
     )
     $out = @{}
     $budget = [int]$Config['SourceDownCedeMinutes']
@@ -1062,8 +1125,14 @@ function Invoke-PnCedeDownSource {
                 -Next $nextText
             continue
         }
+        # NOT an album whose staged copy IS the album (Test-PnStagedCopyIsAlbum): its source
+        # deleted the original after the pull verified, so ceding -- which discards the local
+        # copy -- would lose it. It waits on nothing; Stage takes it. A source that does not
+        # claim is 'down' only when its transfer throws (a full disk under the retry source),
+        # so this is exactly the case where its earlier, finished pulls are sitting here.
         $gone = @(@($Manifest.Albums) | Where-Object {
-            [string](Get-PnAlbumSource -Album $_) -eq $src -and $_.Status -eq 'pending' -and -not $_.Committed })
+            [string](Get-PnAlbumSource -Album $_) -eq $src -and $_.Status -eq 'pending' -and -not $_.Committed -and
+            -not (Test-PnStagedCopyIsAlbum -Config $Config -TransferSet $TransferSet -Album $_ -Cache $Cache) })
         foreach ($a in $gone) {
             Set-PnAlbumCeded -Config $Config -Manifest $Manifest -Album $a -Event 'cede' `
                 -Reason ("'{0}' has not answered for {1:n0} min (SourceDownCedeMinutes = {2})" -f $src, $mins, $budget) `
@@ -1144,13 +1213,7 @@ function Invoke-PnRetryPendingRelease {
             $r = $t.ReleaseAlbums($identity.Name, $Manifest.BatchId,
                                   [string[]]@($grp.Group | ForEach-Object { [string]$_.ClaimSlot }), (Get-PnClaimCap -Config $Config))
         }
-        catch {
-            # A seam method's throw arrives wrapped ("Exception calling "ReleaseAlbums" with
-            # "4" argument(s): ..."); the operator needs the cause, not the wrapper.
-            $ex = $_.Exception
-            if ($ex -is [System.Management.Automation.MethodInvocationException] -and $null -ne $ex.InnerException) { $ex = $ex.InnerException }
-            $failure = "the release command threw: $($ex.Message)"
-        }
+        catch { $failure = "the release command threw: $(Get-PnSeamFaultText -ErrorRecord $_)" }
         $verdicts = $(if ($null -ne $r -and $null -ne $r.Verdicts) { $r.Verdicts } else { @{} })
         if (-not $failure -and $null -ne $r -and [string]$r.Status -and [string]$r.Status -ne 'ok') {
             $failure = "the release command answered $($r.Status) $($r.Detail)".TrimEnd()

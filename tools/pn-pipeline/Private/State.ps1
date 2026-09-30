@@ -297,7 +297,8 @@ function ConvertFrom-PnAttemptText {
     <#
         A counter file read as TEXT, in the one shape Save-PnAttemptTable writes: '@{', then
         one `name = 'string'` or `name = <int>` per line, then '}'. $null for anything else
-        -- a torn write, a hand edit -- which the caller skips.
+        -- a torn write, a hand edit, a value with a line break -- for which the caller
+        falls back to the parser.
 
         WHY NOT Import-PowerShellDataFile. It runs the PowerShell parser, MEASURED 2026-09-30
         at ~2 ms per file (60 counters: 123 ms; 300: 604 ms), and the cool-off index reads
@@ -353,6 +354,13 @@ function Get-PnPullCoolOffIndex {
         # Most counters are not cooling (a failure or two, no give-up yet): skip them unparsed.
         if ($text.IndexOf('NotBefore', [StringComparison]::Ordinal) -lt 0) { continue }
         $t = ConvertFrom-PnAttemptText -Text $text
+        # The fast reader only knows one-line values. Save-PnAttemptTable does not escape a
+        # line break, so a value holding one (a Reason, a Key) is valid data the fast reader
+        # refuses -- and a skipped counter is an album that stops cooling off. The parser
+        # pays for that rare file only; a torn one fails here too and is skipped.
+        if ($null -eq $t) {
+            try { $t = Import-PowerShellDataFile -LiteralPath $f.FullName } catch { $t = $null }
+        }
         if ($null -eq $t -or -not $t.ContainsKey('NotBefore') -or -not $t.ContainsKey('Key')) { continue }
         # Inline, as ConvertFrom-PnManifestTime reads it: a function call per file is most of
         # the cost in 5.1.

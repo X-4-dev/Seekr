@@ -85,6 +85,25 @@ Describe 'Get-PnPullCoolOffIndex and Test-PnPullCoolingOff' {
     It 'is empty, and cheap, with no state directory' {
         InModuleScope PnPipeline { (Get-PnPullCoolOffIndex -Config @{ StateDir = 'Z:\nope\state' }).Count } | Should -Be 0
     }
+
+    It 'still holds a cooling counter whose value has a line break (the text reader refuses it)' {
+        # Save-PnAttemptTable does not escape a line break, so the fast one-line reader
+        # returns $null for this valid file. Skipped, the album stopped cooling off.
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $k = Get-PnPullAttemptKey -Source 'stack1' -RelPath 'A\B'
+            $null = Add-PnAttempt -Config $c -Key $k -Phase 'pull' -Release 't2b200' -Reason "first line`nsecond line"
+            $null = Set-PnPullGiveUp -Config $c -Key $k -Release 't2b200'
+            $file = @(Get-ChildItem -LiteralPath $c.StateDir -Filter 'attempts-*.psd1')[0].FullName
+            $idx = Get-PnPullCoolOffIndex -Config $c
+            [PSCustomObject]@{
+                FastReader = (ConvertFrom-PnAttemptText -Text ([IO.File]::ReadAllText($file)))
+                Cooling    = (Test-PnPullCoolingOff -Index $idx -Source 'stack1' -RelPath 'A\B' -TrackCount 2 -Bytes 200)
+            }
+        }
+        $r.FastReader | Should -BeNullOrEmpty -Because 'this is the case being tested: the fast reader cannot read it'
+        $r.Cooling | Should -BeTrue
+    }
 }
 
 Describe 'Clear-PnSourcePullAttempt' {
