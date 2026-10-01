@@ -858,6 +858,11 @@ class AlbumObservation:
     #: than clearing the index when the flag is off.
     track_tags: list = field(default_factory=list)
     files: list = field(default_factory=list)
+    #: A STUB: the album was still at the signature the caller sent, so
+    #: nothing but title, year, reldir and signature was read, and every
+    #: other field is empty for that reason alone. The scan never matches a
+    #: stub. False on every payload from an agent that predates stubs.
+    unchanged: bool = False
 
 
 @dataclass(slots=True)
@@ -896,13 +901,14 @@ def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
 
     `known_signatures` (album reldir -> signature) names albums whose tags
     the caller already holds at that signature: the incremental scan's
-    cache. An album still at its known signature is NOT tag-read -- its
-    `track_tags` come back empty, which callers already treat as "not
-    read", never as "no tracks". Everything else about it (signature,
-    manifest, sample tags) is observed as usual, because the scan's own
-    change filter reads those. Without this the filter ran AFTER the read,
-    and an incremental indexing scan parsed every file of every unchanged
-    album only to discard the result: the same ~10.5h as a full one.
+    cache. An album still at its known signature comes back as a STUB
+    (`unchanged=True`): title, year, reldir and signature, and nothing else
+    read -- no tags, no track index, no manifest. The scan's change filter
+    needs only the signature and drops the album before reading any other
+    field. Without this the filter ran AFTER the read, and an incremental
+    scan parsed every unchanged album only to discard the result: its track
+    tags at first (the same ~10.5h as a full scan, fixed 2026-09-29), then
+    its sample-file tags and manifest (fixed 2026-10-01).
 
     `with_track_tags` decides whether :func:`read_track_tags` runs, and it is
     deliberately a SEPARATE switch from `with_track_signal` even though both
@@ -951,6 +957,25 @@ def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
         raw = album_dir.name.strip()
         m = YEAR_DIR_RE.match(raw)
         title, year = (m.group(1).strip(), int(m.group(2))) if m else (raw, None)
+        reldir = album_dir.relative_to(root).as_posix()
+
+        # Still at the signature the caller holds: a STUB, and nothing else
+        # is read. The scan drops such an album before it reads any field,
+        # so the sample-file tags (57ms of the ~68ms an unchanged album cost,
+        # measured 2026-09-10), the track signal, the track tags and the
+        # manifest -- most of the payload -- were all thrown away. Title,
+        # year and reldir stay because an older server's deserialiser
+        # requires them; `unchanged` says, explicitly, that the empty fields
+        # mean "not read", where an empty manifest or tag list already means
+        # other things.
+        #
+        # tuple(): over the agent's wire a known signature is a JSON array.
+        known = (known_signatures or {}).get(reldir)
+        if known is not None and tuple(known) == signature:
+            albums.append(AlbumObservation(
+                title=title, year=year, reldir=reldir, signature=signature,
+                unchanged=True))
+            continue
 
         # ONE open of the sample file for all six answers. A multi-disc rip
         # keeps its audio in subdirectories, so there is no sample at this
@@ -970,12 +995,8 @@ def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
         # UNCAPPED, unlike the signal above: the cap is right for stage 3's
         # evidence sample and wrong for an index, which would silently lose
         # every track past the 24th.
-        reldir = album_dir.relative_to(root).as_posix()
-        # tuple(): over the agent's wire a known signature is a JSON array.
-        known = (known_signatures or {}).get(reldir)
-        unchanged = known is not None and tuple(known) == signature
         track_tags = (read_track_tags(album_dir, MutagenFile)
-                      if with_track_tags and not unchanged else [])
+                      if with_track_tags else [])
 
         albums.append(AlbumObservation(
             title=title, year=year,
@@ -1018,6 +1039,7 @@ def inventory_to_json(inv: ArtistInventory) -> dict:
                 "track_durations": a.track_durations,
                 "track_tags": [list(t) for t in a.track_tags],
                 "files": [list(f) for f in a.files],
+                "unchanged": a.unchanged,
             }
             for a in inv.albums
         ],
@@ -1050,6 +1072,7 @@ def inventory_from_json(payload: dict) -> ArtistInventory:
             track_durations=list(a.get("track_durations") or []),
             track_tags=[tuple(t) for t in (a.get("track_tags") or [])],
             files=[tuple(f) for f in (a.get("files") or [])],
+            unchanged=bool(a.get("unchanged")),
         ))
     return ArtistInventory(
         version=int(payload.get("version", 0)),

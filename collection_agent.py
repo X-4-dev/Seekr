@@ -247,8 +247,9 @@ class InventoryRequest(BaseModel):
     path: str
     track_signal: bool = True
     track_tags: bool = False
-    #: album reldir -> signature the server already holds tags for. Those
-    #: albums are not tag-read; see collectioninv.inventory_for_artist_dir.
+    #: album reldir -> signature the server already holds tags for. An album
+    #: still at it comes back as a stub (`unchanged`, nothing read but its
+    #: signature); see collectioninv.inventory_for_artist_dir.
     known_signatures: dict[str, list[int]] = {}
 
 
@@ -260,6 +261,11 @@ def inventory_post(body: InventoryRequest,
     A body rather than a parameter because the map is one entry per album,
     and a mega-folder is thousands of albums -- no URL survives that. GET
     stays, unchanged, for a server that predates this.
+
+    Albums still at their known signature come back as stubs. An older
+    server copes without knowing it: its change filter drops every one of
+    them on the signature before reading any other field, and the payload
+    version is unchanged, so the two images may be deployed in either order.
     """
     return _inventory(body.path, body.track_signal, body.track_tags,
                       body.known_signatures, x_api_key)

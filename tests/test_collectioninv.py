@@ -755,10 +755,13 @@ class InventoryTrackTagsTest(_TreeTest):
         by_title = {a.title: a for a in inv.albums}
         self.assertEqual(by_title["Kid A"].track_tags, [])
         self.assertEqual(len(by_title["Amnesiac"].track_tags), 1)
-        # Everything else about the known album is still observed: the
-        # signature and manifest are what the scan's own filter reads.
+        # The known album is a STUB now: its signature, which is what the
+        # scan's own filter reads, and nothing else. It used to carry its
+        # manifest too, shipped for nothing -- the scan drops the album
+        # before reading any field (see UnchangedStubTest).
         self.assertEqual(by_title["Kid A"].signature, kid_a)
-        self.assertTrue(by_title["Kid A"].files)
+        self.assertTrue(by_title["Kid A"].unchanged)
+        self.assertEqual(by_title["Kid A"].files, [])
 
     def test_an_album_whose_signature_moved_is_tag_read(self):
         self._write("Radiohead/Kid A/01.flac")
@@ -814,7 +817,135 @@ class InventoryTrackTagsTest(_TreeTest):
         self.assertEqual(back.albums[0].track_tags, [])
 
     def test_the_inventory_version_was_bumped(self):
+        # Still 2 after the unchanged-album stub, deliberately: the server
+        # refuses ANY version mismatch, so a bump would force both images
+        # to deploy in lock step, and the stub needs none -- see
+        # UnchangedStubTest.test_a_stub_carries_every_key_an_older_server_requires.
         self.assertEqual(collectioninv.INVENTORY_VERSION, 2)
+
+
+class UnchangedStubTest(_TreeTest):
+    """An album at its known signature comes back as a stub.
+
+    The server drops such an album before reading any field of it, so
+    everything but the signature was work thrown away: the sample-file tag
+    read (57ms of the ~68ms per album measured 2026-09-10) and the manifest,
+    which was most of the payload.
+    """
+
+    def _fake_tags(self):
+        calls: list = []
+
+        def fake(path, *_args, **_kw):
+            calls.append(Path(path).parent.name)
+            return collectioninv.FileTags(
+                artist_ids=["aid"], mb_release_group_ids=["rg"],
+                tag_album_ids=["alb"], genres=["Rock"], is_compilation=True,
+                release_keys={"barcode": "1", "catalognum": "C",
+                              "label": "L", "isrc": "I"})
+        return calls, fake
+
+    def _inventory(self, known, calls_fake=None):
+        calls, fake = calls_fake or self._fake_tags()
+        with patch.object(collectioninv, "require_deps",
+                          return_value=(None, None, None, _StubMutagen())), \
+                patch.object(collectioninv, "read_file_tags", fake):
+            inv = collectioninv.inventory_for_artist_dir(
+                self.root, "Radiohead", with_track_signal=False,
+                with_track_tags=True, known_signatures=known)
+        return {a.title: a for a in inv.albums}, calls, inv
+
+    def _two_albums(self):
+        self._write("Radiohead/Kid A (2000)/01.flac")
+        self._write("Radiohead/Kid A (2000)/cover.jpg")
+        self._write("Radiohead/Amnesiac (2001)/01.flac")
+        return collectioninv.album_signature(
+            self.root / "Radiohead/Kid A (2000)")
+
+    def test_a_known_album_is_a_stub_with_identity_and_nothing_else(self):
+        sig = self._two_albums()
+        albums, _calls, _inv = self._inventory(
+            {"Radiohead/Kid A (2000)": sig})
+        stub = albums["Kid A"]
+        self.assertTrue(stub.unchanged)
+        self.assertEqual((stub.title, stub.year, stub.reldir, stub.signature),
+                         ("Kid A", 2000, "Radiohead/Kid A (2000)", sig))
+        for empty in ("files", "artist_ids", "genres", "mb_release_group_ids",
+                      "tag_album_ids", "track_tags", "track_titles",
+                      "track_durations"):
+            self.assertEqual(getattr(stub, empty), [], empty)
+        for none in ("barcode", "catalognum", "label", "isrc"):
+            self.assertIsNone(getattr(stub, none), none)
+        self.assertFalse(stub.is_compilation)
+
+    def test_the_sample_file_is_not_read_for_a_known_album(self):
+        sig = self._two_albums()
+        _albums, calls, _inv = self._inventory(
+            {"Radiohead/Kid A (2000)": sig})
+        self.assertEqual(calls, ["Amnesiac (2001)"])
+
+    def test_a_changed_sibling_is_fully_observed(self):
+        sig = self._two_albums()
+        albums, _calls, _inv = self._inventory(
+            {"Radiohead/Kid A (2000)": sig})
+        full = albums["Amnesiac"]
+        self.assertFalse(full.unchanged)
+        self.assertTrue(full.files)
+        self.assertEqual(full.artist_ids, ["aid"])
+        self.assertEqual(full.barcode, "1")
+        self.assertEqual(len(full.track_tags), 1)
+
+    def test_a_moved_signature_is_not_a_stub(self):
+        self._two_albums()
+        albums, calls, _inv = self._inventory(
+            {"Radiohead/Kid A (2000)": (1, 999, 0)})
+        self.assertFalse(albums["Kid A"].unchanged)
+        self.assertIn("Kid A (2000)", calls)
+
+    def test_a_known_signature_as_a_json_list_still_makes_a_stub(self):
+        sig = self._two_albums()
+        albums, _calls, _inv = self._inventory(
+            {"Radiohead/Kid A (2000)": list(sig)})
+        self.assertTrue(albums["Kid A"].unchanged)
+
+    def test_a_full_scan_sends_no_cache_and_gets_no_stubs(self):
+        self._two_albums()
+        albums, calls, _inv = self._inventory(None)
+        self.assertFalse(any(a.unchanged for a in albums.values()))
+        self.assertEqual(len(calls), 2)
+
+    def test_the_flag_survives_the_agent_json_round_trip(self):
+        sig = self._two_albums()
+        _albums, _calls, inv = self._inventory(
+            {"Radiohead/Kid A (2000)": sig})
+        back = {a.title: a for a in collectioninv.inventory_from_json(
+            collectioninv.inventory_to_json(inv)).albums}
+        self.assertTrue(back["Kid A"].unchanged)
+        self.assertFalse(back["Amnesiac"].unchanged)
+        self.assertIsInstance(back["Kid A"].signature, tuple)
+        self.assertEqual(back["Kid A"].signature, sig)
+
+    def test_an_old_payload_without_the_flag_is_not_a_stub(self):
+        back = collectioninv.inventory_from_json({
+            "version": 2, "reldir": "A", "name": "A",
+            "albums": [{"title": "X", "year": None, "reldir": "A/X",
+                        "signature": [1, 2, 3]}],
+        })
+        self.assertFalse(back.albums[0].unchanged)
+
+    def test_a_stub_carries_every_key_an_older_server_requires(self):
+        """An older server -- one without this change -- must survive a new
+        agent: inventory_from_json indexes `title` and `reldir` with [] and
+        .get()s the rest, and the version must still match exactly."""
+        sig = self._two_albums()
+        _albums, _calls, inv = self._inventory(
+            {"Radiohead/Kid A (2000)": sig})
+        payload = collectioninv.inventory_to_json(inv)
+        self.assertEqual(payload["version"], 2)
+        stub = next(a for a in payload["albums"] if a["unchanged"])
+        self.assertEqual(stub["title"], "Kid A")
+        self.assertEqual(stub["reldir"], "Radiohead/Kid A (2000)")
+        self.assertEqual(stub["signature"], list(sig))
 
 
 if __name__ == "__main__":

@@ -199,8 +199,9 @@ class Storage(Protocol):
         for the one folder in a thousand it is about to add an artist for.
 
         ``known_signatures`` (album reldir -> signature) is the incremental
-        scan's cache: an album still at its known signature is not tag-read.
-        See ``collectioninv.inventory_for_artist_dir``.
+        scan's cache: an album still at its known signature comes back as a
+        stub (``unchanged=True``, nothing read but its signature) for the
+        scan to skip. See ``collectioninv.inventory_for_artist_dir``.
         """
         ...
 
