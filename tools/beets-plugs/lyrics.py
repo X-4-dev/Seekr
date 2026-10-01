@@ -21,6 +21,7 @@ import itertools
 import json
 import math
 import os
+import random
 import re
 import socket
 import sqlite3
@@ -29,7 +30,7 @@ import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import cache, cached_property, lru_cache, partial, total_ordering
 from html import unescape
@@ -109,14 +110,17 @@ class FoundLyrics(Lyrics):
 
 # Utilities.
 #: A title's version marker saying the recording has no vocals:
-#: "(Instrumental)", "[Inst.]", "- Instrumental Version", "(Off Vocal)".
+#: "(Instrumental)", "[Inst.]", "(Instr.)", "- Instrumental Version",
+#: "(Off Vocal)", "(track - no vocal)", "(without vocals)".
 #: Measured 2026-10-01: LRCLib's entries for such versions often carry the
 #: vocal song's lyrics (TWICE "Feel Special (instrumental)", Taylor Swift
-#: "Shake It Off (Instrumental)", BTS "Dynamite - Instrumental"), at the
-#: same length, so neither the name nor the duration check catches them.
+#: "Shake It Off (Instrumental)", BTS "Dynamite - Instrumental", Led
+#: Zeppelin "Friends (Track - No Vocal)"), at the same length, so neither
+#: the name nor the duration check catches them.
 INSTRUMENTAL_VERSION_PAT = re.compile(
     r"(?:[(\[]|\s-\s)[^()\[\]]*?"
-    r"\b(?:instrumentals?\b|inst(?:\.|\b)|off[\s-]?vocal)",
+    r"\b(?:instrumentals?\b|instr?(?:\.|\b)|off[\s-]?vocals?\b"
+    r"|(?:no|without)[\s-]vocals?\b)",
     re.IGNORECASE,
 )
 
@@ -161,6 +165,44 @@ def artist_dist(query: str, result: str | None) -> float:
         if main := m[1].strip():
             dist = min(dist, string_dist(main, result))
     return dist
+#: "Through the Night (밤편지)": a title with its translation in brackets.
+_BRACKETED_ALT = re.compile(r"^(.+?)\s*[(\[]([^()\[\]]+)[)\]]$")
+
+
+def _is_latin(text: str) -> bool:
+    """Whether every letter in ``text`` is Latin (accents included)."""
+    return not re.search(r"[^\W\d_A-Za-zÀ-ɏ]", text)
+
+
+def title_variants(title: str) -> list[str]:
+    """``title``, plus both halves of a two-script title such as "Through
+    the Night (밤편지)". A same-script one ("Song (Live)") stays whole."""
+    variants = [title]
+    if m := _BRACKETED_ALT.match(title.strip()):
+        outer, inner = m[1].strip(), m[2].strip()
+        if _is_latin(outer) != _is_latin(inner):
+            variants += [outer, inner]
+    return variants
+
+
+def title_dist(query: str, result: str | None) -> float:
+    """Distance between a searched title and the one a source names.
+
+    Sources title K-pop, J-pop and the like either way round: measured
+    2026-10-01, LRCLib's entries with lyrics for IU's "밤편지" are titled
+    "Through the Night (밤편지)", too far from "밤편지", while the ones flagged
+    instrumental (wrongly) are "밤편지 (Through the Night)", close enough: the
+    track got the [Instrumental] marker, which is final.
+    """
+    if result is None:
+        return string_dist(query, result)
+    return min(
+        string_dist(q, r)
+        for q in title_variants(query)
+        for r in title_variants(result)
+    )
+
+
 def search_pairs(item: Item) -> Iterable[tuple[str, list[str]]]:
     """Yield a pairs of artists and titles to search for.
     The first item in the pair is the name of the artist, the second
@@ -281,6 +323,96 @@ def has_synced_text(text: str | None) -> bool:
     detection over the whole text -- far too expensive for a per-item check.
     """
     return bool(text) and bool(SYNCED_LINE_PAT.search(text))
+
+
+#: LRC ID tags: "[ti:Any Colour You Like (1973)]", "[offset:0]".
+_LRC_ID_TAG = re.compile(
+    r"^\[(?:ti|ar|al|au|by|re|ve|length|offset|la|lang|#)\s*:[^\]\n]*\]$",
+    re.I,
+)
+#: Credit and file-info lines some sources put above the lyrics:
+#: "Artist: Daft Punk", "Title: Motherboard", KuGou's "作词 : 米津玄師".
+_HEADER_LINE = re.compile(
+    r"^(?:artist|album|title|by|lyrics?(?:\s+by)?|music(?:\s+by)?|composer"
+    r"|lyricist|written\s+by|作词|作曲|编曲|制作人|词|曲|演唱|原唱|监制|混音"
+    r"|作詞|編曲|작사|작곡|편곡)\s*[:：]",
+    re.I,
+)
+#: LRC timestamps at a line's start ("[00:23.54]", "[00:01.00][01:10.00]").
+_LEADING_TIMESTAMPS = re.compile(r"^(?:\[\d\d:\d\d[.:]\d{2,3}\]\s*)+")
+#: Genius watermarks its lyrics with look-alike characters, which other
+#: sources copy: odd spaces, zero-width characters, and Cyrillic letters
+#: in Latin text ("m\u0435", "qu\u0435", Lacrimosa's "Du warst \u0455\u043e
+#: sch\u00fcchtern"). Measured 2026-10-01: in ~2% of the texts of a
+#: 2,030-track run, through lrcmux and LRCLib as well.
+_ODD_SPACES = re.compile("[\u00a0\u2000-\u200a\u202f\u205f]")
+_ZERO_WIDTH = re.compile("[\u200b\u2060\ufeff]")
+_LOOKALIKES_FROM = (
+    "\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u0456\u0458\u0455"
+    "\u04bb\u0501\u051b\u051d\u04cf"
+    "\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422"
+    "\u0425\u0423\u0406\u0408\u0405"
+)
+_CYRILLIC_LOOKALIKES = str.maketrans(
+    _LOOKALIKES_FROM, "aeopcyxijshdqwlABEKMHOPCTXYIJS"
+)
+_CYRILLIC = re.compile("[\u0400-\u052f]")
+
+
+def _undo_lookalikes(line: str) -> str:
+    """``line`` with Cyrillic look-alikes made Latin, when it is Latin text
+    whose only Cyrillic letters are look-alikes. A Russian line always has
+    others, so it is left alone."""
+    cyrillic = _CYRILLIC.findall(line)
+    if (
+        cyrillic
+        and re.search("[A-Za-z]", line)
+        and all(c in _LOOKALIKES_FROM for c in cyrillic)
+    ):
+        return line.translate(_CYRILLIC_LOOKALIKES)
+    return line
+
+
+def clean_text(
+    text: str | None, synced: bool, title: str = "", artist: str = ""
+) -> str:
+    """A source's lyrics as worth storing, or ``""`` if none are left.
+
+    Drops what sources leave around the words: LRC ID tags, credit and
+    file-info header lines, a "<title> Lyrics" heading (and the artist
+    line under it), Windows line endings, Genius' look-alike characters,
+    stray whitespace, and the LRC timestamps when ``synced`` is false (a
+    plain text with timestamps is synced lyrics that beets would write as
+    such). Measured 2026-10-01: Daft Punk's "Motherboard" (an instrumental)
+    came back as "Artist: Daft Punk / Album: ... / Title: Motherboard", Pink
+    Floyd's "Any Colour You Like" as "[ti:...]" tags and the same lines.
+    A text with no letters at all ("♫") is no lyrics either.
+    """
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = _ZERO_WIDTH.sub("", _ODD_SPACES.sub(" ", text))
+    lines = []
+    for line in text.split("\n"):
+        line = _undo_lookalikes(line.strip())
+        if _LRC_ID_TAG.match(line):
+            continue
+        if not synced:
+            line = _LEADING_TIMESTAMPS.sub("", line)
+        lines.append(line)
+    # The header block: credits, file info, a "<title> Lyrics" heading.
+    while lines and (
+        not (words := _LEADING_TIMESTAMPS.sub("", lines[0]))
+        or _HEADER_LINE.match(words)
+    ):
+        lines.pop(0)
+    if lines and title and lines[0].lower().endswith(" lyrics"):
+        if string_dist(lines[0][: -len(" lyrics")], title) <= 0.1:
+            lines.pop(0)
+            if lines and artist and lines[0].lower() == artist.lower():
+                lines.pop(0)
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    return text if re.search(r"[^\W\d_]", text) else ""
+
+
 class LyricsSession(TimeoutAndRetrySession):
     """Lyrics-specific HTTP session.
     ``TimeoutAndRetrySession`` is a per-class singleton shared by every beets
@@ -292,6 +424,9 @@ class LyricsSession(TimeoutAndRetrySession):
     #: HTTP(S) proxy for every request on this session (the ``proxy``
     #: option), set by :class:`LyricsPlugin` before any session is created.
     proxy_url: ClassVar[str | None] = None
+    #: Hosts asked directly even so (the ``no_proxy`` option, normalised by
+    #: :func:`no_proxy_hosts`), set by :class:`LyricsPlugin` with it.
+    no_proxy: ClassVar[tuple[str, ...]] = ()
     #: When proxied, the adapter for hosts the proxy cannot reach (see
     #: :func:`bypasses_proxy`), e.g. a local LRCLIB mirror. Set by
     #: :meth:`LyricsRequestHandler.create_session`.
@@ -309,33 +444,72 @@ _LOCAL_SUFFIXES = (
 )
 
 
+def no_proxy_hosts(values: Iterable[str]) -> tuple[str, ...]:
+    """The ``no_proxy`` option as host entries: a list, or comma-separated
+    text, of host names (each covering its subdomains: ".lrclib.net" and
+    "*.lrclib.net" read as "lrclib.net"), IPs, CIDR ranges, or "*" for all.
+    A port is dropped: the whole host is asked directly."""
+    hosts = []
+    for value in values:
+        for entry in str(value).split(","):
+            entry = entry.strip().lower().removeprefix("*.").lstrip(".")
+            if re.fullmatch(r"[^:\[\]]+:\d+", entry):
+                entry = entry.rsplit(":", 1)[0]
+            if entry:
+                hosts.append(entry)
+    return tuple(dict.fromkeys(hosts))
+
+
+def _listed(host: str, entries: Iterable[str]) -> bool:
+    """Whether ``host`` is covered by a :func:`no_proxy_hosts` entry.
+
+    "lrclib.net" covers "lrclib.net" and "x.lrclib.net", never
+    "notlrclib.net" (requests' own NO_PROXY check would match that)."""
+    for entry in entries:
+        if entry == "*" or host == entry or host.endswith(f".{entry}"):
+            return True
+        if "/" in entry:
+            with suppress(ValueError):
+                network = ipaddress.ip_network(entry, strict=False)
+                if ipaddress.ip_address(host) in network:
+                    return True
+    return False
+
+
 @lru_cache(maxsize=256)
-def _bypasses_proxy(scheme: str, netloc: str) -> bool:
+def _bypasses_proxy(
+    scheme: str, netloc: str, no_proxy: tuple[str, ...] = ()
+) -> bool:
     url = f"{scheme}://{netloc}/"
-    host = (urlparse(url).hostname or "").rstrip(".")
+    host = (urlparse(url).hostname or "").rstrip(".").lower()
+    if _listed(host, no_proxy):
+        return True
     try:
         # Loopback, RFC 1918, link-local and the tailnet's 100.64/10.
-        return not ipaddress.ip_address(host).is_global
+        if not ipaddress.ip_address(host).is_global:
+            return True
     except ValueError:
-        pass
-    return (
-        "." not in host            # docker service names, LAN hosts
-        or host == "localhost"
-        or host.endswith(_LOCAL_SUFFIXES)
-        or requests.utils.should_bypass_proxies(url, no_proxy=None)
-    )
+        if (
+            "." not in host            # docker service names, LAN hosts
+            or host == "localhost"
+            or host.endswith(_LOCAL_SUFFIXES)
+        ):
+            return True
+    return requests.utils.should_bypass_proxies(url, no_proxy=None)
 
 
 def bypasses_proxy(url: str) -> bool:
-    """Whether ``url`` is on this machine or its network, which a remote
-    proxy cannot reach: an IP outside the public internet, a name with no
-    dot or a local-only suffix, or a host listed in ``NO_PROXY``.
+    """Whether ``url`` is asked directly although ``proxy`` is set: a host
+    in the ``no_proxy`` option or the ``NO_PROXY`` environment variable, or
+    one on this machine or its network, which a remote proxy cannot reach
+    (an IP outside the public internet, a name with no dot or a local-only
+    suffix).
 
     Sending a local LRCLIB mirror's requests through the rotating proxy
     makes every one of them fail, so the whole source is parked.
     """
     parts = urlparse(url)
-    return _bypasses_proxy(parts.scheme, parts.netloc)
+    return _bypasses_proxy(parts.scheme, parts.netloc, LyricsSession.no_proxy)
 
 
 #: Per thread: ``deadline``, the monotonic time the current track's lyrics
@@ -565,6 +739,47 @@ class CappedRetry(Retry):
 
     #: Longest a single retry may wait on a Retry-After header.
     RETRY_AFTER_CAP: ClassVar[float] = 30.0
+    #: "Busy, retry after N" answers (see :meth:`is_busy`) retried on top of
+    #: ``total``: the server is shedding load, not failing. Measured
+    #: 2026-10-01 on lrclib.net, which shed 1% to 34% of requests by the
+    #: hour: retried at once on a fresh exit, 6 of 690 tracks failed (20%
+    #: shed); waiting Retry-After with these retries, 0 of 2,690 (20-28%).
+    #: Holding every thread's requests to a busy host as well shed no fewer
+    #: and ran 60% slower, so only the refused request waits.
+    BUSY_RETRIES: ClassVar[int] = 6
+    #: Up to this much is added at random to each busy wait, so threads
+    #: that were turned away together do not all come back together.
+    BUSY_SPREAD: ClassVar[float] = 0.5
+
+    def __init__(self, *args, busy_left: int | None = None, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.busy_left = self.BUSY_RETRIES if busy_left is None else busy_left
+
+    def new(self, **kw):
+        kw.setdefault("busy_left", self.busy_left)
+        return super().new(**kw)
+
+    @staticmethod
+    def is_busy(response) -> bool:
+        """``503`` with ``Retry-After``: the server's own load shedding.
+
+        LRCLIB answers so when its uncached lookups are full (at most 32 at
+        once, server-wide; the rest wait 250 ms, then get ``Retry-After: 1``),
+        for every client and every exit IP alike: waiting helps, another
+        exit does not. A local mirror runs the same code.
+        """
+        return (
+            response is not None
+            and response.status == 503
+            and bool(response.headers.get("Retry-After"))
+        )
+
+    def _capped_retry_after(self, response) -> float:
+        with suppress(Exception):
+            return min(
+                super().get_retry_after(response) or 0.0, self.RETRY_AFTER_CAP
+            )
+        return 1.0
 
     def get_retry_after(self, response: requests.Response) -> float | None:
         wait = super().get_retry_after(response)
@@ -577,6 +792,32 @@ class CappedRetry(Retry):
         # it short: never sleep past the track's budget.
         return _within_budget(super().get_backoff_time())
 
+    def increment(self, method=None, url=None, response=None, error=None,
+                  _pool=None, _stacktrace=None):
+        if self.is_busy(response) and self.busy_left > 0:
+            # Not counted against ``total``: spend a busy retry instead.
+            spare = self.new(
+                total=None if self.total is None else self.total + 1,
+                busy_left=self.busy_left - 1,
+            )
+            return Retry.increment(
+                spare, method, url, response, error, _pool, _stacktrace
+            )
+        return super().increment(
+            method, url, response, error, _pool, _stacktrace
+        )
+
+    def sleep(self, response=None) -> None:
+        if self.is_busy(response):
+            # Wait what it asks even when proxied (where Retry-After is
+            # otherwise ignored: it applied to the old exit IP).
+            time.sleep(_within_budget(
+                self._capped_retry_after(response)
+                + random.uniform(0, self.BUSY_SPREAD)
+            ))
+            return
+        super().sleep(response)
+
 
 class RotatingRetry(CappedRetry):
     """Retry that drops the connection a retried response arrived on.
@@ -584,12 +825,15 @@ class RotatingRetry(CappedRetry):
     returns the connection to the pool, so the retry (or another thread)
     would reuse it and hit the same rate-limited or blocked IP again.
     Closing it makes the pool reconnect through the proxy, which draws a
-    fresh exit IP.
+    fresh exit IP. Not for a busy server (:meth:`CappedRetry.is_busy`): it
+    is busy for every exit, and the connection is still good.
     """
     def increment(self, method=None, url=None, response=None, *args, **kwargs):
-        if response is not None and (
-            conn := getattr(response, "_connection", None)
-        ) is not None:
+        if (
+            response is not None
+            and not self.is_busy(response)
+            and (conn := getattr(response, "_connection", None)) is not None
+        ):
             conn.close()
         return super().increment(method, url, response, *args, **kwargs)
 class LyricsRequestHandler(RequestHandler):
@@ -610,9 +854,12 @@ class LyricsRequestHandler(RequestHandler):
         When proxied, a retry runs on a fresh connection (a fresh exit IP)
         without waiting out ``Retry-After``, which applied to the old IP, and
         a 403 is retried too: sites block a whole exit IP with it, and another
-        exit may well get through. Hosts the proxy cannot reach (a local
-        mirror, see :func:`bypasses_proxy`) are still asked directly, with
-        the unproxied policy.
+        exit may well get through. The exception is a server shedding load
+        (``503`` + ``Retry-After``, :meth:`CappedRetry.is_busy`): it is busy
+        for every exit, so the retry waits on the same connection, and such
+        answers have retries of their own. Hosts the proxy cannot reach (a
+        local mirror, see :func:`bypasses_proxy`) are still asked directly,
+        with the unproxied policy.
         """
         session = LyricsSession()
         proxy = LyricsSession.proxy_url
@@ -742,7 +989,7 @@ class Backend(LyricsRequestHandler, metaclass=BackendClass):
         """
         dist = max(
             artist_dist(artist, result_artist),
-            string_dist(title, result_title),
+            title_dist(title, result_title),
         )
         if dist > self.dist_thresh:
             return (
@@ -796,10 +1043,18 @@ class LRCLyrics:
         """
         duration = candidate["duration"] or 0.0
         instrumental = bool(candidate["instrumental"])
-        plain = candidate["plainLyrics"]
-        synced = cls.verify_synced_lyrics(
-            target_duration, candidate["syncedLyrics"]
-        )
+        plain, synced = candidate["plainLyrics"], candidate["syncedLyrics"]
+        if (
+            abs(duration - target_duration)
+            <= target_duration * cls.DURATION_DIFF_TOLERANCE
+        ):
+            # File info and credits only ("Artist: ... / Title: ...") are no
+            # lyrics: such an entry must not win over one that has them.
+            # Only an entry of the right length can win, so only those are
+            # cleaned (~70us a text, ~20 results a search).
+            plain = clean_text(plain, synced=False) or None
+            synced = clean_text(synced, synced=True) or None
+        synced = cls.verify_synced_lyrics(target_duration, synced)
         texts = [
             t for t in (plain, synced and cls._synced_as_plain(synced))
             if t and t.strip()
@@ -964,7 +1219,7 @@ class LRCLib(Backend):
             elif is_instrumental_version(c.track_name):
                 rejected.append(c)
                 continue
-            if string_dist(title, c.track_name) > thresh:
+            if title_dist(title, c.track_name) > thresh:
                 rejected.append(c)
             elif string_dist(artist, c.artist_name) <= thresh:
                 exact.append(c)
@@ -1169,7 +1424,7 @@ class SearchBackend(SoupMixin, Backend):
             return False
         max_dist = max(
             artist_dist(target_artist, result.artist),
-            string_dist(target_title, result.title),
+            title_dist(target_title, result.title),
         )
         if (max_dist := round(max_dist, 2)) <= self.dist_thresh:
             return True
@@ -1305,18 +1560,41 @@ class GeniusBlocked(Exception):
 
     @classmethod
     def check_response(cls, response: requests.Response, *args, **kwargs):
-        """``requests`` response hook raising on 403/429 responses.
+        """``requests`` response hook raising on 403/429 responses, and on
+        other error statuses (:class:`GeniusHTTPError`).
 
         lyricsgenius never checks the status of lyrics page scrapes (a
         block page just yields no lyrics) and folds API errors into an
         AssertionError without the URL, so the hook is the only place that
         can tell which host refused the request, and why.
         """
-        if response.status_code not in (403, 429):
-            return
-        # Read the (small) body so the connection returns to the pool.
-        _ = response.content
-        raise cls.from_response(response)
+        status = response.status_code
+        if status in (403, 429):
+            # Read the (small) body so the connection returns to the pool.
+            _ = response.content
+            raise cls.from_response(response)
+        if status >= 500 or (
+            status >= 400
+            and status not in (401, 404)
+            and urlparse(response.url).hostname != Genius.API_HOST
+        ):
+            # A song page that errored (Genius or the proxy, e.g. 502) has
+            # no lyrics in it, which lyricsgenius returns as "no lyrics":
+            # the track would be skip-listed for good. A 404 is a real
+            # miss; a 401 on the API is the key, classified as fatal.
+            _ = response.content
+            raise GeniusHTTPError(
+                f"HTTP {status} from {urlparse(response.url).hostname}"
+            )
+
+
+class GeniusHTTPError(Exception):
+    """A Genius host answered with an error status: not an answer.
+
+    Deliberately not a ``requests`` exception: lyricsgenius catches
+    ``HTTPError`` around its requests and turns it into a bare
+    AssertionError.
+    """
 class Genius(Backend):
     """Fetch lyrics using the lyricsgenius package."""
 
@@ -1352,7 +1630,11 @@ class Genius(Backend):
     #: rotations are then wasted however many it gets, while the other
     #: threads' successes keep resetting the Genius-wide streak above.
     THREAD_GIVE_UP_STREAK: ClassVar[int] = 2
-    #: How long such a thread stays off Genius before trying again.
+    #: How long such a thread stops rotating. It still asks once per item,
+    #: on whatever exit its connection gets, and the first answer ends the
+    #: pause: measured 2026-10-01, a thread that paused 20s into a run
+    #: failed 22 items over its 10 minutes while the other threads'
+    #: requests passed ~90% of the time.
     THREAD_PAUSE_SECONDS: ClassVar[float] = 600.0
     #: Unproxied, a challenge means THE IP is challenged; nothing changes by
     #: retrying soon, so pause Genius this long (a challenge has no
@@ -1547,6 +1829,8 @@ class Genius(Backend):
         refused, which no key change can fix; ``None`` means a transient
         error (network, parsing, 5xx).
         """
+        if isinstance(exc, GeniusHTTPError):
+            return None
         if isinstance(exc, GeniusBlocked):
             if exc.kind == GeniusBlocked.KEY_QUOTA:
                 return "rate_limited"
@@ -1667,6 +1951,8 @@ class Genius(Backend):
             if exc is None:
                 self._exhausted_streak = 0
                 self._thread_streak[me] = 0
+                # Genius answered: a paused thread rotates again.
+                self._thread_paused_until.pop(me, None)
                 return
             self._exhausted_streak += 1
             tripped = self._exhausted_streak >= self.EXHAUSTED_STREAK
@@ -1682,8 +1968,9 @@ class Genius(Backend):
         if thread_tripped:
             self.info(
                 "{} items in a row on this thread found no exit IP that"
-                " Genius would serve; this thread skips Genius for {}"
-                " (the exits that pass are likely held by other threads)",
+                " Genius would serve; this thread stops trying other exits"
+                " for {}, asking once per item until Genius answers (the"
+                " exits that pass are likely held by other threads)",
                 mine, self._duration(self.THREAD_PAUSE_SECONDS),
             )
         if tripped:
@@ -1790,8 +2077,9 @@ class Genius(Backend):
         * Cloudflare challenge or ban, proxied: drop the connection and retry
           at once on a new exit, up to ``genius_rotations`` times; then skip
           this item only. ``THREAD_GIVE_UP_STREAK`` skipped items in a row on
-          one thread take that thread off Genius for ``THREAD_PAUSE_SECONDS``
-          (the passing exits are held by other threads); ``EXHAUSTED_STREAK``
+          one thread stop that thread rotating for ``THREAD_PAUSE_SECONDS``
+          (the passing exits are held by other threads): it asks once per
+          item, and the first answer ends the pause; ``EXHAUSTED_STREAK``
           in a row across all threads pause Genius for ``STREAK_PAUSE_SECONDS``.
         * the same, unproxied: it is this machine's IP, so pause Genius.
         * invalid key: remove it.
@@ -1819,10 +2107,9 @@ class Genius(Backend):
                 self._thread_paused_until.get(threading.get_ident(), 0.0)
                 - time.monotonic()
             )
-        if paused > 0:
-            raise SourceUnavailable(
-                f"paused on this thread for another {self._duration(paused)}"
-            )
+        # A paused thread asks once, without rotating: one request per item
+        # finds out when an exit that Genius serves is free again.
+        probing = paused > 0
         self.debug("Fetching from Genius: {} - {}", artist, title)
         # Try each remaining client at most once. ``tries`` counts failures
         # against clients still in the rotation, so removing an invalid key
@@ -1910,6 +2197,13 @@ class Genius(Backend):
                         "ip_ban": "Cloudflare rate-limit ban (1015)",
                     }.get(kind, "block")
                     if self.proxy_url:
+                        if probing:
+                            # Still refused: not another give-up for the
+                            # streaks, the thread is already off Genius.
+                            raise SourceUnavailable(
+                                f"paused on this thread for another"
+                                f" {self._duration(paused)}"
+                            ) from e
                         if rotations < self.max_rotations:
                             # That connection was just dropped; retry at once
                             # on a new one, i.e. a new exit IP.
@@ -2512,6 +2806,11 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         return max(self.config["per_item_timeout"].as_number(), 0.0)
 
     @cached_property
+    def want_synced(self) -> bool:
+        """``synced``, read once: worker threads use it."""
+        return self.config["synced"].get(bool)
+
+    @cached_property
     def backends(self) -> list[Backend]:
         user_sources = self.config["sources"].as_str_seq()
         if unknown := [
@@ -2571,6 +2870,10 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 # source and search candidate (0 disables). See item_budget.
                 "per_item_timeout": 30.0,
                 "proxy": None,
+                # Hosts asked directly even with `proxy` set, e.g.
+                # [lrclib.net]: it limits no IP, and direct is faster. Not
+                # Genius, which has `genius_proxy`. See no_proxy_hosts.
+                "no_proxy": [],
                 "lrclib": {"url": LRCLib.DEFAULT_URL},
                 "lrcmux": {"url": LRCMux.DEFAULT_URL, "sources": []},
                 "fallback": None,
@@ -2605,11 +2908,19 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         self.config["proxy"].redact = True
         # Read before any backend builds its session (see create_session).
         LyricsSession.proxy_url = self.config["proxy"].get() or None
+        LyricsSession.no_proxy = no_proxy_hosts(
+            self.config["no_proxy"].as_str_seq()
+        )
         if LyricsSession.proxy_url:
             self.info(
                 "Routing lyrics requests through proxy {}",
                 Genius._mask_proxy(LyricsSession.proxy_url),
             )
+            if LyricsSession.no_proxy:
+                self.info(
+                    "Asking {} directly (no_proxy)",
+                    ", ".join(LyricsSession.no_proxy),
+                )
         if self.config["auto"]:
             self.import_stages = [self.imported]
     def commands(self) -> list[ui.Subcommand]:
@@ -3149,7 +3460,15 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         (duplicate clients, repeated key-file reads, concurrent adapter
         mounts).
         """
-        _ = self.per_item_timeout
+        _ = self.per_item_timeout, self.want_synced
+        with suppress(ImportError):
+            # beets' Lyrics detects each text's language with langdetect,
+            # when installed, on the worker threads. Its profiles load lazily
+            # and not thread-safely: threads starting together got English
+            # lyrics tagged "AF", or no language at all (measured).
+            from langdetect.detector_factory import init_factory
+
+            init_factory()
         for backend in self.backends:
             backend.warm()
             if isinstance(backend, Genius) and not backend.genius_available:
@@ -3400,6 +3719,15 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                     "  ✗ {} has lyrics for an instrumental version", name
                 )
                 lyrics_info = None
+            if lyrics_info and not getattr(lyrics_info, "instrumental", False):
+                text = clean_text(
+                    lyrics_info.text, self.want_synced, title, artist
+                )
+                if not text:
+                    self.debug("  ✗ {} has no words, only file info", name)
+                    lyrics_info = None
+                elif text != lyrics_info.text:
+                    lyrics_info = replace(lyrics_info, text=text)
             if lyrics_info:
                 self.debug("  ✓ Found via {}", name)
                 return lyrics_info

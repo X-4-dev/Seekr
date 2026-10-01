@@ -46,15 +46,48 @@ Every beets plugin in the repo lives here, for two deploy targets:
   format, which names the track it resolved the query to, so its answers are
   checked on name and on length (within 5%) like LRCLib's; lrcmux's own
   "instrumental" is not trusted alone (it calls Sigur Rós' "Hoppípolla" one).
-  An instrumental version ("Song (Instrumental)", "(Inst.)", "(Off Vocal)")
+  An instrumental version ("Song (Instrumental)", "(Inst.)", "(Instr.)",
+  "(Off Vocal)", "(track - no vocal)", "(without vocals)")
   is searched only under that title and takes only an explicit instrumental
   answer, never lyrics: LRCLib's entries for such versions often carry the
   vocal song's lyrics at the same length. A song never takes an answer for
   its instrumental version, and on LRCLib an entry with lyrics beats one
-  flagged instrumental. With `proxy` set, local hosts (loopback, private and
-  tailnet IPs, names without a dot or ending `.lan`/`.local`/`.internal`/
-  `.ts.net`, and `NO_PROXY`) are still asked directly, so a local LRCLIB mirror
-  works alongside the rotator.
+  flagged instrumental. A title written in two scripts ("Through the Night
+  (밤편지)") matches on either half. With `proxy` set, local hosts (loopback,
+  private and tailnet IPs, names without a dot or ending `.lan`/`.local`/
+  `.internal`/`.ts.net`) are still asked directly, so a local LRCLIB mirror
+  works alongside the rotator, and so are the hosts in `no_proxy` (a list, or
+  comma-separated: names, each covering its subdomains, IPs, CIDR ranges, `*`)
+  and in the `NO_PROXY` environment variable. `no_proxy: [lrclib.net]` sends
+  lrclib.net direct (it limits no IP; 40 ms vs 120 ms median, measured) while
+  lrcmux stays on the rotator. Genius has its own `genius_proxy` instead.
+
+  Every source's text is cleaned before it is stored (2026-10-01 live run):
+  Windows line endings, LRC ID tags (`[ti:...]`), credit and file-info lines
+  above the lyrics ("Artist: ...", KuGou's "作词 : ..."), a "<title> Lyrics"
+  heading, Genius' look-alike watermark characters (Cyrillic letters inside
+  Latin words, odd spaces) and, unless `synced: yes`, LRC timestamps. A text
+  with nothing left (an instrumental that came back as "Artist: Daft Punk /
+  Title: Motherboard") is no answer, and the next source is asked. A Genius
+  song page that errors (5xx, or any 4xx but 404) makes the track `failed`
+  rather than "no lyrics". A Genius thread that keeps finding only refusing
+  exits stops rotating for 10 minutes but still asks once per track; the
+  first answer ends that pause.
+
+  lrclib.net (and a mirror, same code) sheds load: `503` with `Retry-After:
+  1`, for every client and exit alike, on 1% to 34% of requests depending on
+  the hour (measured 2026-10-01). Such an answer is waited out on the same
+  connection, also when proxied, and gets 6 retries of its own on top of the
+  usual 3. Retrying at once on a new exit instead failed 6 of 690 tracks at
+  20% shed; waiting failed 0 of 2,690 at 20-28%. Holding every thread back
+  after one 503 shed no less and ran 60% slower, so it is not done.
+
+  Source order matters for instrumentals: lrcmux's KuGou upstream returns
+  some song's lyrics for instrumental recordings (Miles Davis "Blue Room",
+  "Chance It"), where LRCLib flags them instrumental. Measured: KuGou agreed
+  with LRCLib or Genius on 142 of 150 tracks, and 5 of its 8 misses were
+  instrumentals LRCLib flagged. Put `lrclib` before `lrcmux`, or exclude it
+  with `lrcmux: {sources: ["!kugou"]}`.
 - `soularr_verdict.py`: Soularr only. Records one JSON line per album beets
   decides on, for `import-missing --summary`. Tests:
   `soularr/tests/test_beets_verdict.py`.

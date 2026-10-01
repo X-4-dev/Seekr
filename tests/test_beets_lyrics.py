@@ -123,6 +123,7 @@ def lib(tmp_path, lyrics, migrated_library):
     config.clear()
     config.read(user=False, defaults=True)
     lyrics.LyricsSession.proxy_url = None
+    lyrics.LyricsSession.no_proxy = ()
 
 
 def register(plugin):
@@ -923,6 +924,10 @@ BLOCKED: set[int] = set()
 BLOCK_STATUS = [429]  # what the origin answers a blocked exit with
 LOG: list[tuple[int, str]] = []  # (exit id, path) per request at the origin
 CONNECTS: list[int] = []
+#: The origin answers the next BUSY[0] requests (any exit) with 503 and
+#: Retry-After: BUSY_AFTER[0], as LRCLIB does when it sheds load.
+BUSY = [0]
+BUSY_AFTER = ["1"]
 
 
 #: How long a trickling response keeps going before the server gives up. Long
@@ -967,14 +972,20 @@ class _Origin(http.server.BaseHTTPRequestHandler):
         LOG.append((exit_id, self.path))
         if self.path.startswith("/trickle"):
             return trickle(self)
-        if exit_id in BLOCKED:
+        retry_after = None
+        if BUSY[0] > 0:
+            BUSY[0] -= 1
+            body, status, retry_after = b"busy", 503, BUSY_AFTER[0]
+        elif exit_id in BLOCKED:
             body, status = b"slow down", BLOCK_STATUS[0]
+            if status == 429:
+                retry_after = "30"
         else:
             body, status = json.dumps({"exit": exit_id}).encode(), 200
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
-        if status == 429:
-            self.send_header("Retry-After", "30")
+        if retry_after is not None:
+            self.send_header("Retry-After", retry_after)
         self.end_headers()
         self.wfile.write(body)
 
@@ -1051,6 +1062,8 @@ class TestProxy:
         BLOCKED.clear()
         LOG.clear()
         CONNECTS.clear()
+        BUSY[:] = [0]
+        BUSY_AFTER[:] = ["1"]
 
     def backend(self, lyrics, proxy, ca):
         config["lyrics"]["proxy"] = proxy
@@ -1133,6 +1146,56 @@ class TestProxy:
         for t in threads:
             t.join()
         assert len({e for e, p in LOG if p == "/t"}) > 1
+
+    # lrclib.net sheds load: 503 + Retry-After: 1, for every exit alike
+    # (measured 2026-10-01, 1% to 34% of requests by the hour). Rotating
+    # without waiting made 4 tries in ~3s, and 9 of 2,030 tracks failed.
+
+    def test_a_busy_server_is_waited_out_on_the_same_exit(
+        self, lib, lyrics, rotator
+    ):
+        origin, proxy, ca = rotator
+        backend = self.backend(lyrics, proxy, ca)
+        backend.get_json(f"{origin}/warm")
+        connects = len(CONNECTS)
+        BUSY[0] = 2
+
+        start = time.monotonic()
+        assert backend.get_json(f"{origin}/busy")["exit"] == CONNECTS[-1]
+        assert time.monotonic() - start >= 2.0  # Retry-After: 1, twice
+        assert len(CONNECTS) == connects       # the connection was kept
+        assert [p for _, p in LOG].count("/busy") == 3
+
+    def test_busy_answers_do_not_use_up_the_retries(
+        self, lib, lyrics, rotator, monkeypatch
+    ):
+        origin, proxy, ca = rotator
+        monkeypatch.setattr(lyrics.CappedRetry, "BUSY_SPREAD", 0)
+        BUSY_AFTER[0] = "0"
+        backend = self.backend(lyrics, proxy, ca)
+        busy = lyrics.CappedRetry.BUSY_RETRIES + 3   # more than ``total``
+        BUSY[0] = busy
+        assert "exit" in backend.get_json(f"{origin}/busy")
+        assert [p for _, p in LOG].count("/busy") == busy + 1
+
+        # Still bounded: busy retries, then the 3 of ``total``.
+        BUSY[0] = 1000
+        with pytest.raises(requests.exceptions.RetryError):
+            backend.get_json(f"{origin}/always-busy")
+        assert [p for _, p in LOG].count("/always-busy") == (
+            1 + lyrics.CappedRetry.BUSY_RETRIES + 3)
+
+    def test_a_busy_wait_stops_at_the_track_budget(
+        self, lib, lyrics, rotator
+    ):
+        origin, proxy, ca = rotator
+        backend = self.backend(lyrics, proxy, ca)
+        BUSY[0] = 1000
+        BUSY_AFTER[0] = "30"
+        start = time.monotonic()
+        with item_budget(lyrics, 0.5), pytest.raises(lyrics.ItemBudgetSpent):
+            backend.get_json(f"{origin}/busy")
+        assert time.monotonic() - start < 2.5
 
 
 def test_no_proxy_means_direct_and_retry_after_honoured(lib, lyrics):
@@ -1364,14 +1427,34 @@ class TestGeniusFetch:
         assert unavailable(lyrics, outcome(g.fetch, "artist", "title"))
         assert c.calls == 3
         # 2nd in a row: gives up
-        assert unavailable(lyrics, outcome(g.fetch, "artist", "title"))
+        assert unavailable(lyrics, outcome(g.fetch, "artist", "title"),
+                           "Cloudflare challenge on 3 exits in a row")
         assert c.calls == 6
         assert unavailable(lyrics, outcome(g.fetch, "artist", "title"),
                            "paused on this thread")
-        assert c.calls == 6  # skipped: no requests spent
+        assert c.calls == 7  # one try, no rotations
         paused = g._thread_paused_until[threading.get_ident()] - time.monotonic()
         assert g.THREAD_PAUSE_SECONDS - 5 < paused <= g.THREAD_PAUSE_SECONDS
         assert g._blocked_until == 0.0  # Genius as a whole carries on
+        # Failed tries while paused are not more give-ups.
+        for _ in range(g.EXHAUSTED_STREAK):
+            outcome(g.fetch, "artist", "title")
+        assert g._blocked_until == 0.0
+        assert g._exhausted_streak == 2
+
+    def test_a_paused_thread_resumes_when_genius_answers(self, lib, lyrics):
+        blocked_item = [challenge(lyrics)] * 2  # 1 + 1 rotation
+        c = FakeGeniusClient("a", blocked_item * 2 + [SONG, challenge(lyrics),
+                                                      SONG])
+        g = make_genius(lyrics, [c], genius_rotations=1)
+        for _ in range(g.THREAD_GIVE_UP_STREAK):
+            outcome(g.fetch, "artist", "title")
+        assert g._thread_paused_until  # paused...
+        assert g.fetch("artist", "title").text == "la la la"
+        assert g._thread_paused_until == {}  # ...and back
+        # Rotating again: a challenge is retried on another exit.
+        assert g.fetch("artist", "title").text == "la la la"
+        assert c.calls == 7
 
     def test_other_threads_carry_on(self, lib, lyrics):
         bad = FakeGeniusClient("bad", [challenge(lyrics)] * 500)
@@ -1530,6 +1613,123 @@ def test_the_hook_raises_classified_blocks(lib, lyrics):
         g._on_response(c, genius_response(
             403, "https://genius.com/x", {"cf-mitigated": "challenge"}))
     assert info.value.kind == "challenge"
+
+
+# ---------------------------------------------------------------------------
+# Genius through real lyricsgenius, against a local stand-in for genius.com
+# ---------------------------------------------------------------------------
+#
+# The tests above script lyricsgenius' search_song. These run the real one
+# (search, hit selection, page scrape) so its behaviour on error pages is
+# covered: it never checks a lyrics page's status, and a page without lyrics
+# reads as "this song has no lyrics".
+
+GENIUS_SITE: dict[str, tuple[int, str, str]] = {}  # path -> status, type, body
+
+
+class _GeniusSite(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        status, ctype, body = GENIUS_SITE.get(path, (404, "text/html", "nope"))
+        data = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+@pytest.fixture(scope="module")
+def genius_site():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _GeniusSite)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}/"
+    server.shutdown()
+
+
+def genius_hit(title="title", artist="artist", path="artist-title-lyrics"):
+    return {
+        "id": 1, "title": title, "primary_artist": {"name": artist},
+        "url": f"https://genius.com/{path}", "path": f"/{path}",
+        "lyrics_state": "complete", "instrumental": False,
+    }
+
+
+def serve_genius(page_status=200, page_body=None, hit=None):
+    hit = hit or genius_hit()
+    GENIUS_SITE.clear()
+    GENIUS_SITE["/api/search/multi"] = (200, "application/json", json.dumps({
+        "meta": {"status": 200},
+        "response": {"sections": [
+            {"type": "song", "hits": [{"index": "song", "type": "song",
+                                       "result": hit}]}]},
+    }))
+    # lyricsgenius' second try when nothing in the multi search matched.
+    GENIUS_SITE["/api/search"] = (200, "application/json", json.dumps({
+        "meta": {"status": 200},
+        "response": {"hits": [{"index": "song", "type": "song",
+                               "result": hit}]},
+    }))
+    if page_body is None:
+        page_body = ('<html><body><div data-lyrics-container="true">'
+                     "[Verse 1]<br/>first line<br/>second line</div>"
+                     "</body></html>")
+    GENIUS_SITE["/" + hit["path"].lstrip("/")] = (page_status, "text/html",
+                                                  page_body)
+
+
+def real_genius(lyrics, site, n_keys=1):
+    pytest.importorskip("lyricsgenius")
+    g = make_genius(lyrics, proxied=False)
+    g._genius_clients = [g._make_client(f"{k}" * 64) for k in range(n_keys)]
+    for client in g._genius_clients:
+        client.PUBLIC_API_ROOT = f"{site}api/"
+        client.WEB_ROOT = site
+    return g
+
+
+class TestRealLyricsgenius:
+    def test_lyrics_are_scraped_and_cleaned(self, lib, lyrics, genius_site):
+        serve_genius()
+        found = real_genius(lyrics, genius_site).fetch("artist", "title")
+        assert found.text == "first line\nsecond line"
+        assert found.url == "https://genius.com/artist-title-lyrics"
+        assert found.match == "artist - title"
+
+    @pytest.mark.parametrize("status", [500, 502, 503, 520])
+    def test_an_error_page_is_an_error_not_a_miss(self, lib, lyrics,
+                                                   genius_site, status):
+        # lyricsgenius returned None ("no lyrics") for any page it could not
+        # find lyrics in, so the track went to the skip file for good.
+        serve_genius(page_status=status, page_body="<html>Bad gateway</html>")
+        g = real_genius(lyrics, genius_site, n_keys=2)
+        result = outcome(g.fetch, "artist", "title")
+        assert isinstance(result, lyrics.GeniusHTTPError), result
+        assert f"HTTP {status}" in str(result)
+
+    def test_a_missing_page_is_a_miss(self, lib, lyrics, genius_site):
+        serve_genius(page_status=404, page_body="<html>Not found</html>")
+        assert real_genius(lyrics, genius_site).fetch("artist", "title") is None
+
+    def test_an_error_page_makes_the_track_failed(self, lib, lyrics,
+                                                  genius_site):
+        serve_genius(page_status=502, page_body="<html>Bad gateway</html>")
+        plugin = lyrics.LyricsPlugin()
+        plugin.__dict__["backends"] = [real_genius(lyrics, genius_site)]
+        item = Item(artist="artist", title="title", album="", length=100)
+        found, problems = plugin.find_lyrics_noting(item)
+        assert found is None
+        assert problems == ["genius: HTTP 502 from 127.0.0.1"]
+
+    def test_another_artists_song_is_no_match(self, lib, lyrics, genius_site):
+        serve_genius(hit=genius_hit(artist="someone else"))
+        assert real_genius(lyrics, genius_site).fetch("artist", "title") is None
 
 
 def test_each_client_connection_is_paced(lib, lyrics):
@@ -1771,6 +1971,29 @@ class TestGeniusBudget:
         assert c.calls == 0
 
 
+def test_langdetect_is_loaded_before_the_workers_start(lib, lyrics, lrclib,
+                                                      monkeypatch):
+    # beets' Lyrics runs langdetect on the worker threads; its lazy profile
+    # loading is not thread-safe (threads starting together got English
+    # tagged "AF", or no language). The run loads it on the main thread.
+    import types
+
+    calls = []
+    pkg = types.ModuleType("langdetect")
+    factory = types.ModuleType("langdetect.detector_factory")
+    factory.init_factory = lambda: calls.append(threading.current_thread())
+    pkg.detector_factory = factory
+    monkeypatch.setitem(sys.modules, "langdetect", pkg)
+    monkeypatch.setitem(sys.modules, "langdetect.detector_factory", factory)
+    monkeypatch.setattr(lyrics.LyricsPlugin, "get_lyrics",
+                        lambda self, *a: calls.append("fetch"))
+    config["lyrics"]["sources"] = ["lrclib"]
+    add_item(lib)
+
+    run_lyrics(lyrics, lib, "-t", "2")
+    assert calls == [threading.main_thread(), "fetch"]
+
+
 def test_a_dead_source_is_parked_after_three_tracks(lib, lyrics):
     plugin = lyrics.LyricsPlugin()
     assert plugin.BACKEND_ERROR_THRESHOLD == 3
@@ -1793,6 +2016,13 @@ def test_a_dead_source_is_parked_after_three_tracks(lib, lyrics):
     ("Song [Off Vocal]", True),
     ("Song (off-vocal ver.)", True),
     ("Song (TV Size) [Instrumental Version]", True),
+    ("Song (Instr.)", True),
+    ("Friends (track - no vocal)", True),        # Led Zeppelin's Companion
+    ("Bathroom Sound (track – No Vocals)", True),
+    ("Song (without vocals)", True),
+    ("Song (No Vocalist Remix)", False),
+    ("No Vocals", False),                         # a song called that
+    ("Song (Instructions)", False),
     ("Instrumental", False),             # a song called that
     ("The Instrumental Song", False),
     ("Song (Institute Remix)", False),
@@ -1816,6 +2046,127 @@ def test_instrumental_version_titles(lyrics, title, expected):
 ])
 def test_instrumental_marker_texts(lyrics, text, expected):
     assert lyrics.is_instrumental_text(text) is expected
+
+
+class TestCleanText:
+    """What sources put around the words (measured in a 2,030-track live
+    run, 2026-10-01) is not stored."""
+
+    def test_file_info_alone_is_no_lyrics(self, lyrics):
+        # Daft Punk "Motherboard" (an instrumental), from LRCLib.
+        motherboard = ("Artist: Daft Punk\r\nAlbum: Random Access Memories"
+                       "\r\nTitle: Motherboard\r\n")
+        # Pink Floyd "Any Colour You Like" (an instrumental), via lrcmux.
+        any_colour = ("[ti:Any Colour You Like (1973)]\n[ar:Pink Floyd]\n"
+                      "[al:The Dark Side Of The Moon]\n[by:]\n[offset:0]\n"
+                      "Artist: Pink Floyd\nAlbum: The Dark Side of the Moon\n"
+                      "Title: Any Colour You Like")
+        for text in (motherboard, any_colour, "♫\n\n♪", "", None):
+            assert lyrics.clean_text(text, synced=False) == ""
+
+    def test_tags_and_line_endings_go_the_words_stay(self, lyrics):
+        text = ("[ti:The Great Gig In The Sky (1973)]\r\n[ar:Pink Floyd]\r\n"
+                "\r\n♫\r\n \r\nI am not frightened of dying\r\n"
+                "Any time will do, I don't mind\r\n")
+        assert lyrics.clean_text(text, synced=False) == (
+            "♫\n\nI am not frightened of dying\nAny time will do, I don't mind")
+
+    def test_timestamps_go_unless_synced_is_wanted(self, lyrics):
+        # Adele "Hello" on LRCLib: timestamps in its plain lyrics.
+        text = "Hello, it's me\n[00:23.54] I was wondering\n[00:29.72][01:10.00] To go"
+        assert lyrics.clean_text(text, synced=False) == (
+            "Hello, it's me\nI was wondering\nTo go")
+        assert lyrics.clean_text(text, synced=True) == text
+
+    def test_credit_lines_above_the_lyrics_go(self, lyrics):
+        text = " 作词 : 米津玄師\n 作曲 : 米津玄師\n夢ならばどれほどよかったでしょう"
+        assert lyrics.clean_text(text, synced=False) == "夢ならばどれほどよかったでしょう"
+        synced = "[00:00.00] 作词 : 米津玄師\n[00:12.34] 夢ならば"
+        assert lyrics.clean_text(synced, synced=True) == "[00:12.34] 夢ならば"
+
+    def test_lyrics_that_look_like_a_header_stay(self, lyrics):
+        text = "By the rivers of Babylon\nWhere we sat down"
+        assert lyrics.clean_text(text, synced=False) == text
+
+    def test_a_title_heading_goes(self, lyrics):
+        # Beastie Boys "Pass the Mic", via lrcmux (from Genius).
+        text = "Pass the Mic Lyrics\nBeastie Boys\nIf You Can Feel What I'm Feeling"
+        assert lyrics.clean_text(text, False, "Pass the Mic", "Beastie Boys") == (
+            "If You Can Feel What I'm Feeling")
+        # Only a heading naming this song.
+        other = "Song Lyrics\nmore"
+        assert lyrics.clean_text(other, False, "Pass the Mic", "x") == other
+
+    def test_genius_lookalike_characters_are_undone(self, lyrics):
+        # Bad Bunny "Tití Me Preguntó" on Genius: Cyrillic "е", U+2005.
+        text = "Tengo una colombiana que mе escribe\nEn un VIP, un​ VIP"
+        assert lyrics.clean_text(text, synced=False) == (
+            "Tengo una colombiana que me escribe\nEn un VIP, un VIP")
+        # A whole word of look-alikes (Lacrimosa "Raubtier", via KuGou).
+        german = "Du warst ѕо schüchtern"
+        assert lyrics.clean_text(german, synced=False) == "Du warst so schüchtern"
+        russian = "Тёплое место, но улицы ждут\nОтпечатков наших ног"
+        assert lyrics.clean_text(russian, synced=False) == russian
+        # Russian with an English word: the Cyrillic is not all look-alikes.
+        mixed = "Москва never sleeps\nА я иду, шагаю по Москве (OK)"
+        assert lyrics.clean_text(mixed, synced=False) == mixed
+
+
+@pytest.mark.parametrize("query, result, close", [
+    ("밤편지", "Through the Night (밤편지)", True),
+    ("Through the Night", "밤편지 (Through the Night)", True),
+    ("夜に駆ける", "Into the Night (夜に駆ける)", True),
+    ("밤편지 (Through the Night)", "Through the Night (밤편지)", True),
+    # A same-script bracket is a version, not another name for the song.
+    ("Live", "Song (Live)", False),
+    ("Song", "Other Song (Song)", False),
+    ("밤편지", "Palette (팔레트)", False),
+])
+def test_two_script_titles_match_either_half(lyrics, query, result, close):
+    assert (lyrics.title_dist(query, result) <= 0.2) is close
+
+
+def test_lyrics_under_a_translated_title_beat_a_wrong_instrumental_flag(
+        lib, lyrics, lrclib):
+    # Measured on lrclib.net: the entries with IU's lyrics are titled
+    # "Through the Night (밤편지)"; two flagged instrumental (wrongly) are
+    # "밤편지 (Through the Night)". The marker would have been final.
+    config["lyrics"]["sources"] = ["lrclib"]
+    lrclib(lrclib_entry(id=1, artistName="IU", trackName="밤편지 (Through the Night)",
+                        instrumental=True, plainLyrics=None, syncedLyrics=None),
+           lrclib_entry(id=2, artistName="IU", trackName="Through the Night (밤편지)",
+                        plainLyrics="이 밤 그날의 반딧불을", syncedLyrics=None))
+    item = add_item(lib, artist="IU", title="밤편지")
+    run_lyrics(lyrics, lib)
+    item.load()
+    assert item.lyrics == "이 밤 그날의 반딧불을"
+
+
+def test_lrclib_passes_over_an_entry_with_only_file_info(lib, lyrics, lrclib):
+    config["lyrics"]["sources"] = ["lrclib"]
+    lrclib(lrclib_entry(id=1, plainLyrics="Artist: artist\nTitle: title",
+                        syncedLyrics=None),
+           lrclib_entry(id=2, instrumental=True, plainLyrics=None,
+                        syncedLyrics=None, duration=DURATION + 20))
+    item = add_item(lib)
+    run_lyrics(lyrics, lib)
+    item.load()
+    assert item.lyrics == "[Instrumental]"
+
+
+@pytest.mark.parametrize("threads", ["1", "2"])
+def test_a_source_with_only_file_info_lets_the_next_one_answer(
+        lib, lyrics, requests_mock, lrclib, threads):
+    config["lyrics"]["sources"] = ["lrcmux", "lrclib"]
+    requests_mock.get(TestLRCMux.URL, json=lrcmux_json(
+        lines=[{"text": "[ti:title]"}, {"text": "Artist: artist"},
+               {"text": "Title: title"}]))
+    lrclib(lrclib_entry(plainLyrics="\r\n[ar:artist]\r\nthe words\r\n",
+                        syncedLyrics=None))
+    item = add_item(lib)
+    run_lyrics(lyrics, lib, "-t", threads)
+    item.load()
+    assert (item.lyrics, item.lyrics_backend) == ("the words", "lrclib")
 
 
 def test_artist_dist_allows_only_the_main_artist(lyrics):
@@ -2048,6 +2399,10 @@ def test_progress_has_the_rate_and_time_left(lib, lyrics, lrclib, monkeypatch,
 # ---------------------------------------------------------------------------
 
 
+#: The mirror sheds its next MIRROR_BUSY[0] requests (503 + Retry-After: 0).
+MIRROR_BUSY = [0]
+
+
 class _Mirror(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -2055,13 +2410,19 @@ class _Mirror(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path.startswith("/api/search"):
+        busy = MIRROR_BUSY[0] > 0
+        if busy:
+            MIRROR_BUSY[0] -= 1
+            body, status = b'{"message": "busy"}', 503
+        elif self.path.startswith("/api/search"):
             body, status = json.dumps([lrclib_entry()]).encode(), 200
         else:
             body, status = b'{"message": "not found"}', 404
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if busy:
+            self.send_header("Retry-After", "0")
         self.end_headers()
         self.wfile.write(body)
 
@@ -2101,6 +2462,70 @@ def test_no_proxy_hosts_bypass_it_too(lyrics, monkeypatch):
         lyrics._bypasses_proxy.cache_clear()
 
 
+@pytest.mark.parametrize("value, hosts", [
+    (["lrclib.net"], ("lrclib.net",)),
+    ("lrclib.net, .example.org", ("lrclib.net", "example.org")),
+    (["*.lrclib.net", "LRCLIB.NET:443", "10.0.0.0/8"], ("lrclib.net", "10.0.0.0/8")),
+    ([], ()),
+])
+def test_the_no_proxy_option_is_read(lib, lyrics, value, hosts):
+    config["lyrics"]["no_proxy"] = value
+    lyrics.LyricsPlugin()
+    assert lyrics.LyricsSession.no_proxy == hosts
+
+
+@pytest.mark.parametrize("url, direct", [
+    ("https://lrclib.net/api/search", True),
+    ("https://LRCLIB.net:443/api/get", True),
+    ("https://api.lrclib.net/x", True),        # a subdomain
+    ("https://notlrclib.net/x", False),        # not just any suffix
+    ("https://api.lrcmux.dev/get", False),
+    ("http://203.0.113.9/x", True),            # in the listed range
+    ("http://8.8.8.8/x", False),
+])
+def test_no_proxy_hosts_are_asked_directly(lib, lyrics, url, direct):
+    config["lyrics"]["proxy"] = "http://rotator:3128"
+    config["lyrics"]["no_proxy"] = ["lrclib.net", "203.0.113.0/24"]
+    plugin = lyrics.LyricsPlugin()
+    session = lyrics.LRCLib(plugin.config, plugin._log).session
+    assert lyrics.bypasses_proxy(url) is direct
+    adapter = session.get_adapter(url)
+    assert isinstance(adapter, lyrics.DirectAdapter) is direct
+    # Direct, the unproxied retry policy: Retry-After honoured, 403 final.
+    assert (type(adapter.max_retries) is lyrics.CappedRetry) is direct
+
+
+def test_no_proxy_star_asks_everything_directly(lib, lyrics):
+    config["lyrics"]["proxy"] = "http://rotator:3128"
+    config["lyrics"]["no_proxy"] = "*"
+    lyrics.LyricsPlugin()
+    assert lyrics.bypasses_proxy("https://api.lrcmux.dev/get")
+
+
+@pytest.mark.parametrize("threads", ["1", "2"])
+def test_a_no_proxy_host_works_with_the_proxy_down(lib, lyrics, mirror,
+                                                   monkeypatch, threads):
+    # A public-looking name, resolved to the local mirror stub: through
+    # the (unreachable) proxy every request would fail.
+    real = socket.getaddrinfo
+    port = mirror.rsplit(":", 1)[1]
+
+    def resolve(host, *args, **kwargs):
+        if host == "lyrics.example.net":
+            host = "127.0.0.1"
+        return real(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    config["lyrics"]["sources"] = ["lrclib"]
+    config["lyrics"]["lrclib"]["url"] = f"http://lyrics.example.net:{port}/api"
+    config["lyrics"]["proxy"] = "http://127.0.0.1:9"
+    config["lyrics"]["no_proxy"] = ["example.net"]
+    item = add_item(lib)
+    run_lyrics(lyrics, lib, "-t", threads)
+    item.load()
+    assert item.lyrics == "plain"
+
+
 def test_a_proxied_session_asks_local_hosts_directly(lib, lyrics):
     config["lyrics"]["proxy"] = "http://rotator:3128"
     plugin = lyrics.LyricsPlugin()
@@ -2126,6 +2551,25 @@ def test_a_local_mirror_works_with_the_proxy_set(lib, lyrics, mirror,
     config["lyrics"]["proxy"] = "http://127.0.0.1:9"
     item = add_item(lib)
     run_lyrics(lyrics, lib, "-t", threads)
+    item.load()
+    assert item.lyrics == "plain"
+
+
+@pytest.mark.parametrize("threads", ["1", "2"])
+def test_a_busy_mirror_is_waited_out(lib, lyrics, mirror, monkeypatch,
+                                     threads):
+    # LRCLIB's own load shedding, which a mirror runs too: more busy
+    # answers in a row than ``total`` retries allows still end in lyrics.
+    monkeypatch.setattr(lyrics.CappedRetry, "BUSY_SPREAD", 0)
+    config["lyrics"]["sources"] = ["lrclib"]
+    config["lyrics"]["lrclib"]["url"] = f"{mirror}/api"
+    config["lyrics"]["proxy"] = "http://127.0.0.1:9"
+    MIRROR_BUSY[0] = lyrics.CappedRetry.BUSY_RETRIES
+    try:
+        item = add_item(lib)
+        run_lyrics(lyrics, lib, "-t", threads)
+    finally:
+        MIRROR_BUSY[0] = 0
     item.load()
     assert item.lyrics == "plain"
 
@@ -2206,6 +2650,51 @@ def test_a_commit_batch_commits_on_its_interval(lib, lyrics):
     batch.commit()
     assert stored() == "batched"
     other.close()
+
+
+@pytest.mark.parametrize("threads", ["1", "3"])
+def test_ctrl_c_keeps_what_was_done(lib, lyrics, lrclib, monkeypatch,
+                                    tmp_path, threads):
+    # A bulk run takes days and gets interrupted: everything handled before
+    # the interrupt is in the database, the skip file and the log, and the
+    # rerun picks up the rest.
+    import sqlite3
+
+    config["lyrics"]["sources"] = ["lrclib"]
+    lrclib(lrclib_entry(trackName="hit"))
+    items = [add_item(lib, title="hit" if n % 2 else "miss") for n in range(8)]
+    real = lyrics.LyricsPlugin._apply_lyrics
+    applied = []
+
+    def apply(self, item, *args, **kwargs):
+        if len(applied) == 4:
+            raise KeyboardInterrupt
+        applied.append(item.id)
+        return real(self, item, *args, **kwargs)
+
+    monkeypatch.setattr(lyrics.LyricsPlugin, "_apply_lyrics", apply)
+    skips, log = tmp_path / "skips.txt", tmp_path / "l.tsv"
+    with pytest.raises(KeyboardInterrupt):
+        run_lyrics(lyrics, lib, "-t", threads, "-s", str(skips),
+                   "--log-file", str(log))
+
+    other = sqlite3.connect(os.fsdecode(lib.path), timeout=0)
+    stored = dict(other.execute("SELECT id, lyrics FROM items"))
+    other.execute("BEGIN IMMEDIATE")  # nothing left holding the write lock
+    other.rollback()
+    other.close()
+    by_title = {i.id: i.title for i in items}
+    assert {i for i in applied if by_title[i] == "hit"} == {
+        i for i, text in stored.items() if text}
+    skipped = {int(x) for x in skips.read_text(encoding="utf-8").split()}
+    assert skipped == {i for i in applied if by_title[i] == "miss"}
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 1 + 4
+
+    monkeypatch.setattr(lyrics.LyricsPlugin, "_apply_lyrics", real)
+    run_lyrics(lyrics, lib, "-t", threads, "-s", str(skips))
+    for item in items:
+        item.load()
+        assert bool(item.lyrics) == (item.title == "hit")
 
 
 def test_a_threaded_run_leaves_the_database_unlocked(lib, lyrics, lrclib):

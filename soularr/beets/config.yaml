@@ -165,6 +165,7 @@ lyrics:
     #     url: https://api.lrcmux.dev
     #     sources: []                  # upstreams lrcmux should ask; [] = its own choice
     # proxy:                           # HTTP(S) proxy for every lyrics source; local hosts (a mirror) are still asked directly
+    # no_proxy: []                     # hosts asked directly even so, e.g. [lrclib.net]; subdomains, IPs, CIDR ranges, * too
     # Genius, when listed in `sources`: a key, or a file of keys one per line (the
     # file wins, and its clients are rotated), and its own proxy (else `proxy`).
     # genius_api_key:
