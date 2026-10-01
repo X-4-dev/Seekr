@@ -1070,6 +1070,45 @@ class RunScanTest(unittest.TestCase):
         self.assertEqual(
             summary["stats"].get("albums_skipped_stub_mismatch"), 3)
 
+    def _refused_after_a_full_run(self):
+        """A full run caches Kid A at (1, 10, 100); then the agent stubs it
+        at a signature the server never sent."""
+        aid = self._artist("Radiohead")
+        self._album(aid, "Kid A", 2000)
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        self.assertIn("Radiohead/Kid A",
+                      self.db.get_scan_signatures("default"))
+        return _FakeStorage({"Radiohead": [
+            ("Kid A", {"year": 2000, "unchanged": True,
+                       "signature": (9, 9, 9)})]})
+
+    def test_a_refused_stub_is_forgotten_so_the_next_run_reads_it(self):
+        """Refusing is not enough: with its signature still cached, the next
+        run would send the same map, get the same stub and refuse it again,
+        for ever. Forgetting it makes the next run ask for a full read."""
+        stubbed = self._refused_after_a_full_run()
+        self._run(stubbed, incremental=True)
+        self.assertNotIn("Radiohead/Kid A",
+                         self.db.get_scan_signatures("default"))
+        again = _FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]})
+        self._run(again, incremental=True)
+        self.assertEqual(again.known_calls, [("Radiohead", None)])
+
+    def test_a_dry_run_refuses_a_stub_but_forgets_nothing(self):
+        stubbed = self._refused_after_a_full_run()
+        self._run(stubbed, incremental=True, dry_run=True)
+        self.assertIn("Radiohead/Kid A",
+                      self.db.get_scan_signatures("default"))
+
+    def test_a_refused_stub_is_named_by_album_in_the_log_and_the_report(self):
+        stubbed = self._refused_after_a_full_run()
+        with self.assertLogs("seekr.collectionscan", level="WARNING") as cm:
+            summary = self._run(stubbed, incremental=True)
+        stub_lines = [m for m in cm.output if "stub" in m]
+        self.assertIn("Radiohead/Kid A", stub_lines[0])
+        self.assertEqual(summary["degraded"].get("stub_refused"),
+                         ["Radiohead/Kid A"])
+
     def test_a_folder_of_stubs_stops_before_any_resolution(self):
         self._artist("Radiohead")
         stubbed = _FakeStorage({"Radiohead": [
@@ -1988,6 +2027,30 @@ class TrackIndexTest(RunScanTest):
 
         self.assertEqual([a.title for a in fresh.albums], ["Amnesiac"])
         self.assertFalse(fresh.albums[0].unchanged)
+
+    def test_a_wanted_album_stubbed_by_the_reread_keeps_its_lean_read(self):
+        """An album that changed back to its cached signature between the
+        main read and the re-read comes back as a stub. A stub carries no
+        evidence, so the add must keep the lean observation it already had
+        rather than reason from nothing."""
+        backend = _FakeStorage({"Radiohead": [
+            ("Amnesiac", {"unchanged": True, "signature": (1, 10, 100)})]})
+        ctx = _minimal_ctx(storage_backend=backend, incremental=True,
+                           cached_by_dir={"Radiohead": {
+                               "Radiohead/Amnesiac": (1, 10, 100)}})
+        lean_album = collectioninv.AlbumObservation(
+            title="Amnesiac", year=2001, reldir="Radiohead/Amnesiac",
+            signature=(3, 30, 300), artist_ids=["aid"])
+        lean = collectioninv.ArtistInventory(
+            version=collectioninv.INVENTORY_VERSION, reldir="Radiohead",
+            name="Radiohead", albums=[lean_album])
+        report = collectionscan._ScanReport()
+
+        fresh = collectionscan._with_track_signal(
+            ctx, report, "Radiohead", lean)
+
+        self.assertEqual(fresh.albums, [lean_album])
+        self.assertEqual(report.stats.get("track_signal_reread_stubbed"), 1)
 
 
 class HoldAsLocalTrackIndexTest(unittest.TestCase):

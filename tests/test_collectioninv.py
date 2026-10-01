@@ -194,6 +194,23 @@ class WalkAlbumTest(_TreeTest):
                       is_dir=True)
         self._assert_same_as_the_three(self.root / "Album")
 
+    def test_deep_nesting_does_not_exhaust_the_stack(self):
+        """The oracles walk with an explicit stack; so must this. A
+        RecursionError is not an OSError, so it would escape every handler
+        and fail the whole artist folder on every scan."""
+        import inspect
+        import sys
+        depth = 60   # shallow enough for Windows MAX_PATH
+        self._write("Album/" + "d/" * depth + "01.flac")
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(len(inspect.stack()) + depth // 2)
+        try:
+            walk = collectioninv.walk_album(self.root / "Album")
+        finally:
+            sys.setrecursionlimit(limit)
+        self.assertEqual(walk.signature[0], 1)
+        self._assert_same_as_the_three(self.root / "Album")
+
     def test_a_dangling_symlink_is_skipped(self):
         self._write("Album/01.flac")
         self._symlink(self.root / "Album" / "02.flac",

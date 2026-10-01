@@ -1693,8 +1693,20 @@ def _with_track_signal(ctx: "_ScanContext", report: "_ScanReport",
         log.warning("could not re-read %s for its track signal (%s); adding "
                     "with the evidence already in hand", reldir, exc)
         return inv
-    wanted = {a.reldir for a in inv.albums}
-    kept = [a for a in fresh.albums if a.reldir in wanted]
+    # Narrowed to the albums `inv` holds, and a STUB among them keeps its
+    # lean observation instead: an album that changed back to its cached
+    # signature between the two reads comes back as signature-only, and a
+    # stub handed to the add would be evidence of nothing.
+    lean = {a.reldir: a for a in inv.albums}
+    kept = []
+    for a in fresh.albums:
+        if a.reldir not in lean:
+            continue
+        if a.unchanged:
+            _bump(report.stats, "track_signal_reread_stubbed")
+            kept.append(lean[a.reldir])
+        else:
+            kept.append(a)
     _bump(report.stats, "track_signal_rereads")
     return collectioninv.ArtistInventory(
         version=fresh.version, reldir=inv.reldir, name=inv.name, albums=kept)
@@ -2100,6 +2112,10 @@ class _ScanReport:
     #: would otherwise repeat the same line for every album it stubbed.
     #: Read and set only under `lock`.
     stub_mismatch_warned: bool = False
+    #: Album reldirs whose stub was refused. Their cached signatures are
+    #: forgotten after the walk, or every later run would resend the same
+    #: signature, get the same stub and refuse it again. Under `lock`.
+    refused_stubs: list = field(default_factory=list)
 
 
 def _scan_one_dir(ctx: _ScanContext, report: _ScanReport,
@@ -2209,32 +2225,39 @@ def _scan_one_dir(ctx: _ScanContext, report: _ScanReport,
     # stubs an album only at a signature this server sent it, so a stub is
     # always cache-equal today -- but one that got through would be matched
     # by title alone, none of its tag evidence read, and its signature cached
-    # as if it had been. So the disagreement is refused, uncached (the next
-    # run retries it), counted, and said once per run.
+    # as if it had been. So the disagreement is refused, counted, listed by
+    # album on the report, said once per run -- and the album's cached
+    # signature is forgotten after the walk (run_scan), so the next run asks
+    # for a full read instead of resending the map that produced the stub.
     pending = []
-    skipped = mismatched = 0
+    skipped = 0
+    refused: list = []
     for a in inv.albums:
         cache_equal = (ctx.incremental
                        and ctx.cached.get(a.reldir) == a.signature)
         if cache_equal:
             skipped += 1
         elif a.unchanged:
-            mismatched += 1
+            refused.append(a.reldir)
         else:
             pending.append(a)
     if skipped:
         _bump(report.stats, "albums_skipped_unchanged", skipped)
-    if mismatched:
-        _bump(report.stats, "albums_skipped_stub_mismatch", mismatched)
+    if refused:
+        _bump(report.stats, "albums_skipped_stub_mismatch", len(refused))
         with report.lock:
             first = not report.stub_mismatch_warned
             report.stub_mismatch_warned = True
+            report.refused_stubs.extend(refused)
+            report.degraded.setdefault("stub_refused", []).extend(refused)
         if first:
             log.warning(
-                "collection agent sent stubs for albums at a signature this "
-                "scan does not hold (first: %s); they were skipped, not "
-                "matched, and will be retried. The agent and server disagree "
-                "about the cache -- check both are current.", reldir)
+                "collection agent sent a stub for %s at a signature this "
+                "scan does not hold; refused, not matched, and its cached "
+                "signature will be forgotten so the next run reads it in "
+                "full. Every refused album is listed under 'stub_refused' in "
+                "the result. The agent and server disagree about the cache "
+                "-- check both are current.", refused[0])
     if not pending:
         return
     inv = collectioninv.ArtistInventory(
@@ -2595,6 +2618,11 @@ def run_scan(
 
     if report.fresh_signatures and not dry_run:
         db.set_scan_signatures(root_key, report.fresh_signatures)
+    # A refused stub's album was never read, so it records nothing above --
+    # and its OLD signature must go too, or the next run resends it and
+    # gets the same stub. See _scan_one_dir.
+    if report.refused_stubs and not dry_run:
+        db.forget_scan_signatures(root_key, report.refused_stubs)
 
     # After the signatures, so a merge that raises cannot cost the run the
     # work it already finished. Run even on a cancelled or agent-lost scan:

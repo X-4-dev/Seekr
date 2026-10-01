@@ -156,18 +156,24 @@ def walk_album(album_dir: Path) -> AlbumWalk:
     top_audio: list = []
     files: list = []
 
-    def visit(dirpath: Path, rel: str, top: bool) -> None:
-        nonlocal count, total_size, max_mtime
+    # An explicit stack, as os.walk and pathlib's glob both use: recursion
+    # would turn a pathologically deep folder into a RecursionError, which
+    # is not an OSError and would fail the whole artist folder every scan.
+    # Order is irrelevant -- the manifest is sorted at the end, and the
+    # sample comes from the top level only.
+    stack: list = [(album_dir, "", True)]
+    while stack:
+        dirpath, rel, top = stack.pop()
         try:
             with os.scandir(dirpath) as it:
                 entries = list(it)
         except OSError:
-            return
-        subdirs: list = []
+            continue
         for entry in entries:
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    subdirs.append(entry.name)
+                    stack.append((dirpath / entry.name,
+                                  f"{rel}{entry.name}/", False))
                     continue
                 audio = Path(entry.name).suffix.lower() in MUSIC_EXTENSIONS
                 if entry.is_symlink():
@@ -191,10 +197,7 @@ def walk_album(album_dir: Path) -> AlbumWalk:
                     max_mtime = st.st_mtime_ns
                 if top:
                     top_audio.append(dirpath / entry.name)
-        for name in sorted(subdirs):
-            visit(dirpath / name, f"{rel}{name}/", False)
 
-    visit(album_dir, "", True)
     files.sort(key=lambda t: t[0])
     return AlbumWalk(
         signature=(count, total_size, max_mtime) if count else None,

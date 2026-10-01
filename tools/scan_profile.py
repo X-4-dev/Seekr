@@ -47,6 +47,12 @@ agent makes, handed every album's own signature as known, and reports the JSON
 payload that would cross the tailnet:
 
     python -m tools.scan_profile --music-root /music --limit 200 --incremental-noop
+
+It is a FLOOR, not a forecast. It treats every album as known, but a real
+incremental run caches only MATCHED albums (retry-on-no-match), so unmatched
+albums are read in full on every run and cost more than this shows. How many
+there are is the scoping handoff's option 3 measurement, read from a real
+run's stats, not from here.
 """
 
 from __future__ import annotations

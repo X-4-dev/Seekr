@@ -5664,6 +5664,23 @@ class Database:
                  for relpath, sig in entries],
             )
 
+    def forget_scan_signatures(self, root_key: str, relpaths: list) -> None:
+        """Drop the cached signature of each album in `relpaths`, so the
+        next incremental scan sends none for it and reads it in full.
+
+        The scan uses this for an album the agent stubbed at a signature
+        the cache disagrees with. Leaving the entry in place would resend
+        the same signature, get the same stub and refuse it again on every
+        run, for ever."""
+        if not relpaths:
+            return
+        with self._tx() as conn:
+            conn.executemany(
+                "DELETE FROM album_scan_signatures "
+                "WHERE root_key = ? AND album_relpath = ?",
+                [(root_key, rel) for rel in relpaths],
+            )
+
     def clear_scan_signatures(self, root_key: str) -> None:
         """Forget one collection's cache, forcing the next scan to be full."""
         with self._tx() as conn:
