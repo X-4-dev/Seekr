@@ -529,6 +529,188 @@ class TestLogFile:
         run_lyrics(lyrics, lib, "--log-file", str(log))
         assert self.rows(log)[1][1:3] == ["instrumental", "lrclib"]
 
+    def test_a_failed_tag_write_is_retried_from_the_stored_lyrics(
+            self, lib, lyrics, lrclib, monkeypatch, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry())
+        item = add_item(lib)
+        log = tmp_path / "lyrics.tsv"
+        writes = []
+
+        def write(self, *args, **kwargs):
+            writes.append(kwargs.get("tags"))
+            if len(writes) == 1:
+                raise OSError("disk full")
+
+        monkeypatch.setattr(Item, "write", write)
+
+        run_lyrics(lyrics, lib, "-w", "--log-file", str(log))
+        item.load()
+        assert item.get("lyrics_write_failed") is True
+        # Without -w nothing is owed: the item has lyrics, so it is not picked.
+        run_lyrics(lyrics, lib, "--log-file", str(log))
+        # With -w it is picked again and written without asking any source.
+        run_lyrics(lyrics, lib, "-w", "--log-file", str(log))
+        rows = self.rows(log)[1:]
+        assert [r[1] for r in rows] == ["failed", "rewritten"]
+        assert rows[0][6] == "tag write: disk full"
+        assert rows[1][2] == "lrclib"
+        assert len(lrclib.searches()) == 1
+        assert len(writes) == 2
+        item.load()
+        assert "lyrics_write_failed" not in item
+        # Done: the next -w run picks nothing.
+        run_lyrics(lyrics, lib, "-w", "--log-file", str(log))
+        assert len(self.rows(log)) == 3
+
+    def test_a_forced_refetch_of_the_same_text_still_writes(
+            self, lib, lyrics, lrclib, monkeypatch, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry())
+        item = add_item(lib, lyrics="plain")
+        item["lyrics_write_failed"] = True
+        item.store()
+        monkeypatch.setattr(Item, "write", lambda self, *a, **k: None)
+
+        run_lyrics(lyrics, lib, "-w", "-f", "--log-file",
+                   str(tmp_path / "l.tsv"), "artist:artist")
+        item.load()
+        assert "lyrics_write_failed" not in item
+
+    @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_an_unexpected_error_fails_that_item_only(
+            self, lib, lyrics, lrclib, monkeypatch, tmp_path, threads):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry(trackName="good"))
+        real = lyrics.LyricsPlugin.get_lyrics
+
+        def get_lyrics(self, artist, title, *args):
+            if title == "bad":
+                raise RuntimeError("boom")
+            return real(self, artist, title, *args)
+
+        monkeypatch.setattr(lyrics.LyricsPlugin, "get_lyrics", get_lyrics)
+        bad = add_item(lib, title="bad")
+        good = add_item(lib, title="good")
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "-t", threads, "--log-file", str(log))
+        by_id = {r[3]: r for r in self.rows(log)[1:]}
+        assert by_id[str(bad.id)][1] == "failed"
+        assert by_id[str(bad.id)][6] == "error: boom"
+        assert by_id[str(good.id)][1] == "found"
+
+    @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_an_error_applying_found_lyrics_fails_that_item_only(
+            self, lib, lyrics, lrclib, monkeypatch, tmp_path, threads):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry())
+        real = lyrics.LyricsPlugin._apply_lyrics
+        first = add_item(lib)
+        second = add_item(lib)
+
+        def apply(self, item, *args, **kwargs):
+            if item.id == first.id:
+                raise RuntimeError("store broke")
+            return real(self, item, *args, **kwargs)
+
+        monkeypatch.setattr(lyrics.LyricsPlugin, "_apply_lyrics", apply)
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "-t", threads, "--log-file", str(log))
+        by_id = {r[3]: r for r in self.rows(log)[1:]}
+        assert by_id[str(first.id)][1:3] == ["failed", "lrclib"]
+        assert by_id[str(first.id)][6] == "error: store broke"
+        assert by_id[str(second.id)][1] == "found"
+
+    def test_unsynced_lyrics_not_stored_over_synced_ones(
+            self, lib, lyrics, lrclib, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        config["lyrics"]["synced"] = True
+        lrclib(lrclib_entry(syncedLyrics=None))
+        item = add_item(lib, lyrics="[00:01.500] mine")
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "-f", "--log-file", str(log), "artist:artist")
+        row = self.rows(log)[1]
+        assert row[1:3] == ["kept_synced", "lrclib"]
+        assert row[6] == "found unsynced lyrics; kept the synced ones"
+        item.load()
+        assert item.lyrics == "[00:01.500] mine"
+
+    def test_a_source_on_cooldown_is_failed(
+            self, lib, lyrics, monkeypatch, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+
+        def broken(*_):
+            raise ValueError("bad JSON")
+
+        monkeypatch.setattr(lyrics.LRCLib, "fetch", broken)
+        threshold = lyrics.LyricsPlugin.BACKEND_ERROR_THRESHOLD
+        for n in range(threshold + 1):
+            add_item(lib, title=f"t{n}")
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "--log-file", str(log))
+        details = [r[6] for r in self.rows(log)[1:]]
+        assert details == ["lrclib: bad JSON"] * threshold + [
+            "lrclib: cooling down"]
+
+    def test_running_out_of_time_between_sources(
+            self, lib, lyrics, monkeypatch, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib", "lrcmux"]
+        config["lyrics"]["per_item_timeout"] = 0.1
+        asked = []
+
+        def slow(*_):
+            time.sleep(0.2)
+
+        monkeypatch.setattr(lyrics.LRCLib, "fetch", slow)
+        monkeypatch.setattr(lyrics.LRCMux, "fetch",
+                            lambda *a: asked.append(a))
+        add_item(lib)
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "--log-file", str(log))
+        row = self.rows(log)[1]
+        assert row[1] == "failed"
+        assert row[6] == "out of time (0.1s) before lrcmux"
+        assert asked == []
+
+    def test_a_real_stalled_source_is_failed(self, lib, lyrics, trickler,
+                                             tmp_path):
+        # No mocks: LRCLib is a server that never finishes its answer, and
+        # the per-track deadline cuts the connection.
+        config["lyrics"]["sources"] = ["lrclib"]
+        config["lyrics"]["lrclib"]["url"] = trickler
+        config["lyrics"]["per_item_timeout"] = 0.5
+        add_item(lib)
+        log = tmp_path / "lyrics.tsv"
+
+        start = time.monotonic()
+        run_lyrics(lyrics, lib, "--log-file", str(log))
+        assert time.monotonic() - start < 3
+        row = self.rows(log)[1]
+        assert row[1] == "failed"
+        assert row[6] == "lrclib: out of time (0.5s)"
+
+    def test_detail_masks_credentials_and_is_capped(
+            self, lib, lyrics, monkeypatch, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+
+        def broken(*_):
+            raise ValueError("via http://user:secret@rot:3128 " + "x" * 1000)
+
+        monkeypatch.setattr(lyrics.LRCLib, "fetch", broken)
+        add_item(lib)
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "--log-file", str(log))
+        detail = self.rows(log)[1][6]
+        assert "secret" not in detail and "user" not in detail
+        assert detail.startswith("lrclib: via http://***@rot:3128 x")
+        assert len(detail) == lyrics.LOG_DETAIL_MAX
+
     def test_tabs_and_newlines_in_a_path_stay_on_one_row(
             self, lib, lyrics, lrclib, tmp_path):
         config["lyrics"]["sources"] = ["lrclib"]

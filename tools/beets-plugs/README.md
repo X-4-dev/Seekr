@@ -22,8 +22,13 @@ Every beets plugin in the repo lives here, for two deploy targets:
   status, source, item id, path, URL, detail; appended, header written once.
   Status is `found`, `instrumental`, `not_found` (every source answered
   "none"), `failed` (not found while a source errored, ran out of time or was
-  cooling down, or found but the tag write failed; `detail` says which),
-  `present` or `kept_synced`), a per-backend
+  cooling down; found but the tag write failed; or any other error on that
+  item, which no longer stops the run; `detail` says which, credentials
+  masked, capped at 300 chars), `rewritten`, `present` or `kept_synced`
+  (with a source: unsynced lyrics found and not stored over synced ones). A
+  failed tag write sets `lyrics_write_failed`; the next `beet lyrics -w`
+  picks those items up and writes the stored lyrics without refetching
+  (`rewritten`)), a per-backend
   circuit breaker, multi-key Genius, the `proxy` option, and keeps instrumentals
   as `[Instrumental]`. It shadows the bundled plugin, so it must be in
   `pluginpath`. Tests: `tests/test_beets_lyrics.py` (run with the repo `.venv`).
