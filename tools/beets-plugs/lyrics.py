@@ -14,7 +14,9 @@
 """Fetches, embeds, and displays lyrics."""
 from __future__ import annotations
 import gc
+import heapq
 import inspect
+import ipaddress
 import itertools
 import json
 import math
@@ -29,13 +31,15 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import cached_property, partial, total_ordering
+from functools import cache, cached_property, lru_cache, partial, total_ordering
 from html import unescape
 from itertools import filterfalse, groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Protocol
 from urllib.parse import quote, quote_plus, urlencode, urlparse
 import requests
+import requests.adapters
+import requests.utils
 from bs4 import BeautifulSoup
 from confuse import Optional
 from unidecode import unidecode
@@ -83,7 +87,80 @@ class LyricsCLIOpts(Protocol):
 class CaptchaError(requests.exceptions.HTTPError):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__("Captcha is required", *args, **kwargs)
+
+
+class SourceUnavailable(Exception):
+    """A source could not be asked about this track: it is pausing itself
+    (a rate limit, a block) or has no usable API key.
+
+    Not the source failing, so the circuit breaker ignores it, but the
+    track's "no lyrics" is then unconfirmed: it is logged ``failed`` and
+    kept out of the skip file, so the next run asks again.
+    """
+
+
+@dataclass
+class FoundLyrics(Lyrics):
+    """:class:`Lyrics` plus what the source matched, for the item log."""
+
+    #: e.g. "Radiohead - Creep (238s) via ytmusic".
+    match: str = ""
+
+
 # Utilities.
+#: A title's version marker saying the recording has no vocals:
+#: "(Instrumental)", "[Inst.]", "- Instrumental Version", "(Off Vocal)".
+#: Measured 2026-10-01: LRCLib's entries for such versions often carry the
+#: vocal song's lyrics (TWICE "Feel Special (instrumental)", Taylor Swift
+#: "Shake It Off (Instrumental)", BTS "Dynamite - Instrumental"), at the
+#: same length, so neither the name nor the duration check catches them.
+INSTRUMENTAL_VERSION_PAT = re.compile(
+    r"(?:[(\[]|\s-\s)[^()\[\]]*?"
+    r"\b(?:instrumentals?\b|inst(?:\.|\b)|off[\s-]?vocal)",
+    re.IGNORECASE,
+)
+
+
+def is_instrumental_version(title: str | None) -> bool:
+    """Whether ``title`` names an instrumental version of a song."""
+    return bool(title) and bool(INSTRUMENTAL_VERSION_PAT.search(title))
+
+
+#: Lyrics text that only says the track is an instrumental:
+#: "[Instrumental]", "(instrumental)", "♪ Instrumental ♪".
+_INSTRUMENTAL_TEXT = re.compile(r"[\W_]*(?:instrumental|inst)[\W_]*", re.I)
+
+
+def is_instrumental_text(text: str | None) -> bool:
+    """Whether a source's lyrics text is only an instrumental marker.
+
+    Includes KuGou's (via lrcmux) "纯音乐，请欣赏", "pure music, enjoy".
+    """
+    text = (text or "").strip()
+    return bool(text) and (
+        bool(_INSTRUMENTAL_TEXT.fullmatch(text))
+        or ("纯音乐" in text and len(text) <= 40)
+    )
+
+
+@cache
+def _main_artist_re() -> re.Pattern[str]:
+    return re.compile(rf"(.*?) {plugins.feat_tokens()}", re.IGNORECASE)
+
+
+def artist_dist(query: str, result: str | None) -> float:
+    """Distance between a searched artist and the one a source names.
+
+    A source often credits only the main artist of "A & B" or "A feat. B"
+    (lrcmux always does: "Elton John & Kiki Dee" comes back as "Elton
+    John"), so the main artist counts as a match too. It is the same
+    artist that the search candidates (``search_pairs``) would try next.
+    """
+    dist = string_dist(query, result)
+    if dist > 0 and result and (m := _main_artist_re().match(query)):
+        if main := m[1].strip():
+            dist = min(dist, string_dist(main, result))
+    return dist
 def search_pairs(item: Item) -> Iterable[tuple[str, list[str]]]:
     """Yield a pairs of artists and titles to search for.
     The first item in the pair is the name of the artist, the second
@@ -95,6 +172,9 @@ def search_pairs(item: Item) -> Iterable[tuple[str, list[str]]]:
     cases where artist name includes special characters or is in a
     non-latin script.
     The method also tries to split multiple titles separated with `/`.
+
+    An instrumental version ("Song (Instrumental)") keeps its marker in
+    every title: without it, the vocal song is found, at the same length.
     """
     def generate_alternatives(
         string: str, patterns: Iterable[str]
@@ -143,13 +223,20 @@ def search_pairs(item: Item) -> Iterable[tuple[str, list[str]]]:
         r"(.+?)\s*:.*",
     ]
     titles = generate_alternatives(title, patterns)
+    instrumental = is_instrumental_version(title)
+    if instrumental:
+        titles = [t for t in titles if is_instrumental_version(t)]
     # Check for a dual song (e.g. Pink Floyd - Speak to Me / Breathe)
     # and each of them.
     multi_titles = []
     for title in titles:
         multi_titles.append([title])
         if " / " in title:
-            multi_titles.append([x.strip() for x in title.split(" / ")])
+            parts = [x.strip() for x in title.split(" / ")]
+            if instrumental:
+                parts = [p for p in parts if is_instrumental_version(p)]
+            if parts:
+                multi_titles.append(parts)
     return itertools.product(artists, multi_titles)
 def unique_search_candidates(
     pairs: Iterable[tuple[str, list[str]]],
@@ -166,6 +253,15 @@ def unique_search_candidates(
             if key not in seen:
                 seen.add(key)
                 yield artist, title
+def human_duration(seconds: float) -> str:
+    """``45s`` / ``12m`` / ``21.3h``, for log lines."""
+    if seconds < 120:
+        return f"{seconds:.0f}s"
+    if seconds < 7200:
+        return f"{seconds / 60:.0f}m"
+    return f"{seconds / 3600:.1f}h"
+
+
 def slug(text: str) -> str:
     """Make a URL-safe, human-readable version of the given text
     This will do the following:
@@ -196,6 +292,50 @@ class LyricsSession(TimeoutAndRetrySession):
     #: HTTP(S) proxy for every request on this session (the ``proxy``
     #: option), set by :class:`LyricsPlugin` before any session is created.
     proxy_url: ClassVar[str | None] = None
+    #: When proxied, the adapter for hosts the proxy cannot reach (see
+    #: :func:`bypasses_proxy`), e.g. a local LRCLIB mirror. Set by
+    #: :meth:`LyricsRequestHandler.create_session`.
+    direct_adapter: requests.adapters.HTTPAdapter | None = None
+
+    def get_adapter(self, url: str) -> requests.adapters.BaseAdapter:
+        if self.direct_adapter is not None and bypasses_proxy(url):
+            return self.direct_adapter
+        return super().get_adapter(url)
+
+
+#: Name suffixes that only resolve on a private network.
+_LOCAL_SUFFIXES = (
+    ".localhost", ".local", ".lan", ".internal", ".home.arpa", ".ts.net",
+)
+
+
+@lru_cache(maxsize=256)
+def _bypasses_proxy(scheme: str, netloc: str) -> bool:
+    url = f"{scheme}://{netloc}/"
+    host = (urlparse(url).hostname or "").rstrip(".")
+    try:
+        # Loopback, RFC 1918, link-local and the tailnet's 100.64/10.
+        return not ipaddress.ip_address(host).is_global
+    except ValueError:
+        pass
+    return (
+        "." not in host            # docker service names, LAN hosts
+        or host == "localhost"
+        or host.endswith(_LOCAL_SUFFIXES)
+        or requests.utils.should_bypass_proxies(url, no_proxy=None)
+    )
+
+
+def bypasses_proxy(url: str) -> bool:
+    """Whether ``url`` is on this machine or its network, which a remote
+    proxy cannot reach: an IP outside the public internet, a name with no
+    dot or a local-only suffix, or a host listed in ``NO_PROXY``.
+
+    Sending a local LRCLIB mirror's requests through the rotating proxy
+    makes every one of them fail, so the whole source is parked.
+    """
+    parts = urlparse(url)
+    return _bypasses_proxy(parts.scheme, parts.netloc)
 
 
 #: Per thread: ``deadline``, the monotonic time the current track's lyrics
@@ -226,13 +366,18 @@ class _RequestDeadline:
 
     A read timeout restarts with every byte, so a server that trickles its
     headers or body holds a request open forever. Shutting the socket down
-    from the timer thread ends the blocked read at once, TLS included.
+    from the watchdog thread ends the blocked read at once, TLS included.
+
+    Only a connection the request still holds is cut: one it has put back
+    in the pool may already be serving another thread's request.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._conn = None
         self.fired = False
+        #: The request is over; firing now does nothing.
+        self.done = False
 
     def attach(self, conn) -> bool:
         """Watch ``conn`` from now on; False if the deadline already passed."""
@@ -240,21 +385,84 @@ class _RequestDeadline:
             self._conn = conn
             return not self.fired
 
-    def fire(self) -> None:
+    def release(self, conn) -> None:
+        """``conn`` is going back to the pool: stop watching it."""
         with self._lock:
+            if self._conn is conn:
+                self._conn = None
+
+    def finish(self) -> None:
+        with self._lock:
+            self.done = True
+            self._conn = None
+
+    def fire(self) -> None:
+        # Under the lock, so the connection cannot be released between
+        # reading it and cutting it.
+        with self._lock:
+            if self.done:
+                return
             self.fired = True
             sock = getattr(self._conn, "sock", None)
-        if sock is not None:
-            # The base-class call: SSLSocket.shutdown would also drop its
-            # SSL object under the reading thread's feet.
-            with suppress(OSError):
-                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            if sock is not None:
+                # The base-class call: SSLSocket.shutdown would also drop
+                # its SSL object under the reading thread's feet.
+                with suppress(OSError):
+                    socket.socket.shutdown(sock, socket.SHUT_RDWR)
+
+
+class _Watchdog:
+    """One daemon thread that fires every request's deadline.
+
+    It replaces a ``threading.Timer`` per request: a thread start costs ~1ms
+    (measured), on every one of the millions of requests of a bulk run.
+    Finished requests stay in the heap until their deadline comes up, which
+    bounds it to the requests of the last ``per_item_timeout`` seconds.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._heap: list[tuple[float, int, _RequestDeadline]] = []
+        self._seq = itertools.count()
+        self._thread: threading.Thread | None = None
+
+    def watch(self, deadline: float, guard: _RequestDeadline) -> None:
+        """Fire ``guard`` at the monotonic time ``deadline``."""
+        with self._cond:
+            heapq.heappush(self._heap, (deadline, next(self._seq), guard))
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run, name="lyrics-deadline", daemon=True
+                )
+                self._thread.start()
+            elif self._heap[0][2] is guard:
+                self._cond.notify()  # a new earliest deadline
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while True:
+                    while self._heap and self._heap[0][2].done:
+                        heapq.heappop(self._heap)
+                    if not self._heap:
+                        self._cond.wait()
+                        continue
+                    wait = self._heap[0][0] - time.monotonic()
+                    if wait <= 0:
+                        guard = heapq.heappop(self._heap)[2]
+                        break
+                    self._cond.wait(wait)
+            guard.fire()
+
+
+_WATCHDOG = _Watchdog()
 
 
 class _GuardedPool:
     """Connection pool mixin that hands each connection to the request's
     :class:`_RequestDeadline`, including the retries urllib3 makes inside
-    one request."""
+    one request, and takes it back when the connection returns to the
+    pool."""
 
     def _get_conn(self, timeout=None):
         conn = super()._get_conn(timeout)
@@ -263,6 +471,11 @@ class _GuardedPool:
             self._put_conn(conn)
             raise Urllib3TimeoutError("out of lyrics time for this track")
         return conn
+
+    def _put_conn(self, conn) -> None:
+        if (guard := getattr(_TRACK, "guard", None)) is not None:
+            guard.release(conn)
+        super()._put_conn(conn)
 
 
 class _GuardedHTTPPool(_GuardedPool, HTTPConnectionPool):
@@ -297,19 +510,18 @@ class DeadlineAdapter(RateLimitAdapter):
     def send(
         self, request: requests.PreparedRequest, *args, **kwargs
     ) -> requests.Response:
-        left = budget_left()
-        if left is None:
+        deadline = getattr(_TRACK, "deadline", None)
+        if deadline is None:
             return super().send(request, *args, **kwargs)
-        if left <= 0:
+        if deadline <= time.monotonic():
             raise ItemBudgetSpent(
                 f"out of lyrics time for this track ({request.url})",
                 request=request,
             )
         guard = _RequestDeadline()
-        timer = threading.Timer(left, guard.fire)
-        timer.daemon = True
+        outer = getattr(_TRACK, "guard", None)
         _TRACK.guard = guard
-        timer.start()
+        _WATCHDOG.watch(deadline, guard)
         try:
             response = super().send(request, *args, **kwargs)
             if not kwargs.get("stream"):
@@ -325,8 +537,19 @@ class DeadlineAdapter(RateLimitAdapter):
                 ) from exc
             raise
         finally:
-            timer.cancel()
-            _TRACK.guard = None
+            guard.finish()
+            _TRACK.guard = outer
+
+
+class DirectAdapter(DeadlineAdapter):
+    """:class:`DeadlineAdapter` that never uses a proxy, for hosts a remote
+    proxy cannot reach (see :func:`bypasses_proxy`)."""
+
+    def send(
+        self, request: requests.PreparedRequest, *args, **kwargs
+    ) -> requests.Response:
+        kwargs["proxies"] = {}
+        return super().send(request, *args, **kwargs)
 
 
 class CappedRetry(Retry):
@@ -387,30 +610,39 @@ class LyricsRequestHandler(RequestHandler):
         When proxied, a retry runs on a fresh connection (a fresh exit IP)
         without waiting out ``Retry-After``, which applied to the old IP, and
         a 403 is retried too: sites block a whole exit IP with it, and another
-        exit may well get through.
+        exit may well get through. Hosts the proxy cannot reach (a local
+        mirror, see :func:`bypasses_proxy`) are still asked directly, with
+        the unproxied policy.
         """
         session = LyricsSession()
         proxy = LyricsSession.proxy_url
         # Set on every call: the session is a process-wide singleton.
         session.proxies = {"http": proxy, "https": proxy} if proxy else {}
-        retry = (RotatingRetry if proxy else CappedRetry)(
-            total=3,
-            backoff_factor=0.5,
-            status_forcelist=(
-                [403, 429, 500, 502, 503, 504]
-                if proxy
-                else [429, 500, 502, 503, 504]
-            ),
-            respect_retry_after_header=not proxy,
+
+        def adapter(cls: type[DeadlineAdapter], proxied: bool):
+            retry = (RotatingRetry if proxied else CappedRetry)(
+                total=3,
+                backoff_factor=0.5,
+                status_forcelist=(
+                    [403, 429, 500, 502, 503, 504]
+                    if proxied
+                    else [429, 500, 502, 503, 504]
+                ),
+                respect_retry_after_header=not proxied,
+            )
+            return cls(
+                rate_limit=self.HTTP_RATE_LIMIT,
+                max_retries=retry,
+                pool_connections=16,
+                pool_maxsize=64,
+            )
+
+        main = adapter(DeadlineAdapter, bool(proxy))
+        session.mount("https://", main)
+        session.mount("http://", main)
+        session.direct_adapter = (
+            adapter(DirectAdapter, False) if proxy else None
         )
-        adapter = DeadlineAdapter(
-            rate_limit=self.HTTP_RATE_LIMIT,
-            max_retries=retry,
-            pool_connections=16,
-            pool_maxsize=64,
-        )
-        session.mount("https://", adapter)
-        session.mount("http://", adapter)
         return session
     def status_to_error(self, code: int) -> type[requests.HTTPError] | None:
         if err := super().status_to_error(code):
@@ -498,6 +730,30 @@ class Backend(LyricsRequestHandler, metaclass=BackendClass):
     ) -> Lyrics | None:
         """Return lyrics for a song, or ``None`` when no match is found."""
         raise NotImplementedError
+
+    def mismatch(
+        self, artist: str, title: str, result_artist: str | None,
+        result_title: str | None,
+    ) -> str | None:
+        """Why a source's answer is not the song searched for, or None.
+
+        The artist may be the main artist only (see :func:`artist_dist`),
+        and an instrumental version is never the song itself.
+        """
+        dist = max(
+            artist_dist(artist, result_artist),
+            string_dist(title, result_title),
+        )
+        if dist > self.dist_thresh:
+            return (
+                f"'{result_artist} - {result_title}'"
+                f" (dist {dist:.2f} > {self.dist_thresh:.2f})"
+            )
+        if is_instrumental_version(result_title) and not (
+            is_instrumental_version(title)
+        ):
+            return f"'{result_artist} - {result_title}' (instrumental version)"
+        return None
 @dataclass
 @total_ordering
 class LRCLyrics:
@@ -533,19 +789,32 @@ class LRCLyrics:
     def make(
         cls, candidate: LRCLibAPI.Item, target_duration: float
     ) -> LRCLyrics:
-        """Build a scored candidate from LRCLib payload data."""
+        """Build a scored candidate from LRCLib payload data.
+
+        An entry whose only text is an instrumental marker ("[Instrumental]",
+        "(instrumental)") is an instrumental, not lyrics.
+        """
         duration = candidate["duration"] or 0.0
+        instrumental = bool(candidate["instrumental"])
+        plain = candidate["plainLyrics"]
+        synced = cls.verify_synced_lyrics(
+            target_duration, candidate["syncedLyrics"]
+        )
+        texts = [
+            t for t in (plain, synced and cls._synced_as_plain(synced))
+            if t and t.strip()
+        ]
+        if texts and all(map(is_instrumental_text, texts)):
+            instrumental, plain, synced = True, None, None
         return cls(
             target_duration,
             candidate["id"],
             duration,
-            candidate["instrumental"],
-            candidate["plainLyrics"],
-            cls.verify_synced_lyrics(
-                target_duration, candidate["syncedLyrics"]
-            ),
-            candidate.get("artistName", ""),
-            candidate.get("trackName", ""),
+            instrumental,
+            plain,
+            synced,
+            candidate.get("artistName") or "",
+            candidate.get("trackName") or "",
         )
     @cached_property
     def duration_dist(self) -> float:
@@ -575,15 +844,19 @@ class LRCLyrics:
             <= self.target_duration * self.DURATION_DIFF_TOLERANCE
         )
     @cached_property
-    def dist(self) -> tuple[bool, float]:
+    def dist(self) -> tuple[bool, bool, float]:
         """Distance/score of the given lyrics item.
         Return a tuple with the following values:
-        1. Absolute difference between lyrics and target duration
-        2. Boolean telling whether synced lyrics are available.
-        Best lyrics match is the one that has the closest duration to
-        ``target_duration`` and has synced lyrics available.
+        1. Whether the entry is flagged instrumental
+        2. Whether synced lyrics are missing
+        3. Absolute difference between lyrics and target duration
+        Best lyrics match has lyrics, synced ones, and the closest duration
+        to ``target_duration``. An entry that only says "instrumental" loses
+        to one with lyrics for the same song: the flag is set by whoever
+        uploads it, and a wrong one is stored for good (the marker keeps the
+        track out of every later run).
         """
-        return not self.synced, self.duration_dist
+        return self.instrumental, not self.synced, self.duration_dist
     @staticmethod
     def _format_synced(synced: str) -> str:
         """Return synced lyrics with surrounding whitespace trimmed."""
@@ -662,40 +935,73 @@ class LRCLib(Backend):
     def pick_best_match(cls, lyrics: Iterable[LRCLyrics]) -> LRCLyrics | None:
         """Return best matching lyrics item from the given list."""
         return min((li for li in lyrics if li.is_valid), default=None)
+    def verified(
+        self, artist: str, title: str, candidates: Iterable[LRCLyrics]
+    ) -> list[LRCLyrics]:
+        """The usable candidates that are this song.
+
+        Duration and text are checked first: they are cheap, and most
+        results fail them. Entries naming the searched artist win; only if
+        there are none does one crediting just the main artist of "A & B"
+        count (see :func:`artist_dist`), so a duet's own entry is never
+        passed over for a solo song of the same name.
+
+        For an instrumental version, only an entry flagged instrumental
+        will do: its other entries tend to carry the vocal song's lyrics.
+        """
+        thresh = self.dist_thresh
+        want_instrumental = is_instrumental_version(title)
+        exact: list[LRCLyrics] = []
+        main_artist: list[LRCLyrics] = []
+        rejected: list[LRCLyrics] = []
+        for c in candidates:
+            if not c.is_valid:
+                continue
+            if want_instrumental:
+                if not c.instrumental:
+                    rejected.append(c)
+                    continue
+            elif is_instrumental_version(c.track_name):
+                rejected.append(c)
+                continue
+            if string_dist(title, c.track_name) > thresh:
+                rejected.append(c)
+            elif string_dist(artist, c.artist_name) <= thresh:
+                exact.append(c)
+            elif artist_dist(artist, c.artist_name) <= thresh:
+                main_artist.append(c)
+            else:
+                rejected.append(c)
+        if not (exact or main_artist):
+            for c in rejected:
+                self.debug(
+                    "Rejected '{}' - '{}' (not this song)",
+                    c.artist_name, c.track_name,
+                )
+        return exact or main_artist
+
     def fetch(
         self, artist: str, title: str, album: str, length: int
     ) -> Lyrics | None:
         """Fetch lyrics text for the given song data."""
-        dist_thresh = self.dist_thresh
         evaluate_item = partial(LRCLyrics.make, target_duration=length)
         for group in self.fetch_candidates(artist, title, album, length):
-            candidates = [evaluate_item(item) for item in group]
-            # Filter out candidates that don't match artist/title
-            verified = [
-                c for c in candidates
-                if max(
-                    string_dist(artist, c.artist_name),
-                    string_dist(title, c.track_name),
-                ) <= dist_thresh
-            ]
-            if not verified:
-                # Log if we had duration-valid candidates but they
-                # all failed the name check
-                rejected = [c for c in candidates if c.is_valid]
-                for c in rejected:
-                    self.debug(
-                        "Rejected '{}' - '{}' (dist too high)",
-                        c.artist_name, c.track_name,
-                    )
-            if item := self.pick_best_match(verified):
+            candidates = map(evaluate_item, group)
+            if item := self.pick_best_match(
+                self.verified(artist, title, candidates)
+            ):
                 # LRCLib entries occasionally have a null ``plainLyrics``;
                 # skip them so the ``/get`` fallback group is still tried
                 # instead of reporting an empty "match".
                 if lyrics := item.get_text(self.want_synced):
-                    return Lyrics(
+                    return FoundLyrics(
                         lyrics,
                         self.__class__.name,
                         f"{self.get_url}/{item.id}",
+                        match=(
+                            f"{item.artist_name} - {item.track_name}"
+                            f" ({item.duration:g}s)"
+                        ),
                     )
                 self.debug(
                     "Best match {} has no lyrics text, skipping", item.id
@@ -721,11 +1027,15 @@ class MusiXmatch(Backend):
     def build_url(cls, *args: str) -> str:
         return cls.URL_TEMPLATE.format(*map(cls.encode, args))
     def fetch(self, artist: str, title: str, *_) -> Lyrics | None:
+        if is_instrumental_version(title):
+            return None  # lyrics only: it has no answer for an instrumental
         url = self.build_url(artist, title)
         html = self.get_text(url)
         if "We detected that your IP is blocked" in html:
-            self.warn("Failed: Blocked IP address")
-            return None
+            # An error, not "no lyrics": the track was never looked up.
+            raise requests.exceptions.HTTPError(
+                "MusiXmatch blocked this IP address"
+            )
         m = re.search(
             r'<script\s+id="__NEXT_DATA__"[^>]*>(.*?)</script>',
             html, re.DOTALL
@@ -738,24 +1048,24 @@ class MusiXmatch(Backend):
             # Navigate to the track info
             track_data = data['props']['pageProps']['data']['trackInfo']['data']
             lyrics = track_data['lyrics']['body']
-            if lyrics and "Instant lyrics for all your music." not in lyrics:
+            if (
+                lyrics
+                and "Instant lyrics for all your music." not in lyrics
+                and not is_instrumental_text(lyrics)
+            ):
                 # Verify the result matches what we asked for
-                dist_thresh = self.dist_thresh
-                result_artist = track_data.get("track", {}).get("artistName", "")
-                result_title = track_data.get("track", {}).get("name", "")
-                max_dist = max(
-                    string_dist(artist, result_artist),
-                    string_dist(title, result_title),
-                )
-                if max_dist > dist_thresh:
-                    self.info(
-                        "Rejected MusiXmatch result '{}' - '{}'"
-                        " (dist {} > {})",
-                        result_artist, result_title,
-                        round(max_dist, 2), round(dist_thresh, 2),
-                    )
+                track = track_data.get("track") or {}
+                result_artist = track.get("artistName", "")
+                result_title = track.get("name", "")
+                if why := self.mismatch(
+                    artist, title, result_artist, result_title
+                ):
+                    self.debug("Rejected {}", why)
                     return None
-                return Lyrics(lyrics, self.__class__.name, url)
+                return FoundLyrics(
+                    lyrics, self.__class__.name, url,
+                    match=f"{result_artist} - {result_title}",
+                )
         # TypeError covers a null node in the JSON (e.g. ``lyrics: null``
         # for instrumentals), which would otherwise escape and count as a
         # backend failure against the circuit breaker.
@@ -853,8 +1163,12 @@ class SearchBackend(SoupMixin, Backend):
         self, target_artist: str, target_title: str, result: SearchResult
     ) -> bool:
         """Check if the given search result is a 'good enough' match."""
+        if is_instrumental_version(result.title) and not (
+            is_instrumental_version(target_title)
+        ):
+            return False
         max_dist = max(
-            string_dist(target_artist, result.artist),
+            artist_dist(target_artist, result.artist),
             string_dist(target_title, result.title),
         )
         if (max_dist := round(max_dist, 2)) <= self.dist_thresh:
@@ -881,11 +1195,18 @@ class SearchBackend(SoupMixin, Backend):
                 yield candidate
     def fetch(self, artist: str, title: str, *_) -> Lyrics | None:
         """Fetch lyrics for the given artist and title."""
+        if is_instrumental_version(title):
+            return None  # lyrics pages only: no answer for an instrumental
         for result in self.get_results(artist, title):
-            if (html := self.get_text(result.url)) and (
-                lyrics := self.scrape(html)
+            if (
+                (html := self.get_text(result.url))
+                and (lyrics := self.scrape(html))
+                and not is_instrumental_text(lyrics)
             ):
-                return Lyrics(lyrics, self.__class__.name, result.url)
+                return FoundLyrics(
+                    lyrics, self.__class__.name, result.url,
+                    match=f"{result.artist} - {result.title}",
+                )
         return None
     @classmethod
     def scrape(cls, html: str) -> str | None:
@@ -1084,6 +1405,8 @@ class Genius(Backend):
         #: kept giving up stays off Genius.
         self._thread_streak: dict[int, int] = {}
         self._thread_paused_until: dict[int, float] = {}
+        #: Why Genius cannot be used, when ``genius_available`` is False.
+        self._unavailable = "no usable API key"
 
     def warm(self) -> None:
         super().warm()
@@ -1122,6 +1445,9 @@ class Genius(Backend):
         import lyricsgenius
         kwargs = {
             "timeout": 15,
+            # lyricsgenius sleeps this long after every request, holding the
+            # client; the adapter mounted below already paces the client.
+            "sleep_time": 0,
             "remove_section_headers": True,
             "skip_non_songs": True,
             "excluded_terms": ["(Remix)", "(Live)"],
@@ -1173,6 +1499,7 @@ class Genius(Backend):
             import lyricsgenius  # noqa: F401
         except ImportError:
             self.warn("lyricsgenius package not installed")
+            self._unavailable = "lyricsgenius is not installed"
             return False
         keys = []
         # Load keys from file if configured.
@@ -1209,6 +1536,7 @@ class Genius(Backend):
             return True
         except Exception as e:
             self.warn("Failed to initialize lyricsgenius: {}", e)
+            self._unavailable = f"lyricsgenius failed to start: {e}"
             return False
     def _classify_error(self, exc: Exception) -> str | None:
         """Classify an exception as ``"fatal"``, ``"rate_limited"``, an IP
@@ -1291,14 +1619,7 @@ class Genius(Backend):
                 )
                 if remaining == 0:
                     self.warn("All Genius API keys exhausted")
-    @staticmethod
-    def _duration(seconds: float) -> str:
-        """``45s`` / ``12m`` / ``21.3h``, for log lines."""
-        if seconds < 120:
-            return f"{seconds:.0f}s"
-        if seconds < 7200:
-            return f"{seconds / 60:.0f}m"
-        return f"{seconds / 3600:.1f}h"
+    _duration = staticmethod(human_duration)
 
     def _cooldown_client(
         self, client, seconds: float, why: str = "is rate-limited"
@@ -1430,36 +1751,32 @@ class Genius(Backend):
         with self._lock:
             return self._client_locks.setdefault(id(client), threading.Lock())
     def _search(self, client, artist: str, title: str) -> Lyrics | None:
-        """Perform a search with a specific client. Returns lyrics or None."""
-        song = client.search_song(title, artist)
+        """Perform a search with a specific client. Returns lyrics or None.
+
+        ``get_full_info=False``: the search hit already has the artist,
+        title, URL and lyrics state, and the full info is a call to
+        api.genius.com, the only one that spends the key's 10,000 a day.
+        Searches and lyrics pages are on genius.com, limited per IP only.
+        """
+        song = client.search_song(title, artist, get_full_info=False)
         if not (song and song.lyrics):
             return None
-        dist_thresh = self.dist_thresh
         result_artist = getattr(song, "artist", "")
         result_title = getattr(song, "title", "")
-        max_dist = max(
-            string_dist(artist, result_artist),
-            string_dist(title, result_title),
-        )
-        if max_dist > dist_thresh:
-            self.info(
-                "Rejected Genius result '{}' - '{}'"
-                " (dist {} > {})",
-                result_artist, result_title,
-                round(max_dist, 2), round(dist_thresh, 2),
-            )
+        if why := self.mismatch(artist, title, result_artist, result_title):
+            self.debug("Rejected {}", why)
             return None
         lyrics_text = self._clean_lyrics(song.lyrics)
-        if lyrics_text:
-            return Lyrics(lyrics_text, self.__class__.name, song.url)
+        if lyrics_text and not is_instrumental_text(lyrics_text):
+            return FoundLyrics(
+                lyrics_text, self.__class__.name, song.url,
+                match=f"{result_artist} - {result_title}",
+            )
         return None
     def _out_of_time(self) -> bool:
         """Whether this thread's track has spent its lyrics budget."""
         left = budget_left()
-        if left is None or left > 0:
-            return False
-        self.debug("Out of time for this track, leaving Genius")
-        return True
+        return left is not None and left <= 0
 
     def fetch(self, artist: str, title: str, *args) -> Lyrics | None:
         """Fetch lyrics using lyricsgenius.
@@ -1485,20 +1802,27 @@ class Genius(Backend):
         Nothing here outlives the track's lyrics budget: once it is spent,
         no further rotation, key or wait is tried, and the item does not
         count towards either give-up streak (it never tried every exit).
+
+        ``None`` means Genius answered: no such song, or not this one.
+        Not asking at all (a pause, no usable key) raises
+        :class:`SourceUnavailable`, running out of time
+        :class:`ItemBudgetSpent`, and failing on every key the last error,
+        so the track is not taken for one Genius has no lyrics for.
         """
-        if not self.genius_available or not self._genius_clients:
+        if is_instrumental_version(title):
+            # lyricsgenius skips instrumentals: there is nothing to ask.
             return None
+        if not self.genius_available or not self._genius_clients:
+            raise SourceUnavailable(self._unavailable)
         with self._lock:
             paused = (
                 self._thread_paused_until.get(threading.get_ident(), 0.0)
                 - time.monotonic()
             )
         if paused > 0:
-            self.debug(
-                "Skipping Genius on this thread for another {}",
-                self._duration(paused),
+            raise SourceUnavailable(
+                f"paused on this thread for another {self._duration(paused)}"
             )
-            return None
         self.debug("Fetching from Genius: {} - {}", artist, title)
         # Try each remaining client at most once. ``tries`` counts failures
         # against clients still in the rotation, so removing an invalid key
@@ -1507,25 +1831,24 @@ class Genius(Backend):
         tries = 0
         rotations = 0
         waited = False
+        error: Exception | None = None
         while tries < len(self._genius_clients):
             if self._out_of_time():
-                return None
+                raise ItemBudgetSpent("out of lyrics time in Genius")
             client, wait = self._next_genius()
             if client is None:
                 if wait is None:
                     self.warn("No Genius API keys available")
-                    return None
+                    raise SourceUnavailable("no valid API key left")
                 left = budget_left()
                 if (
                     waited
                     or wait > self.MAX_RATE_LIMIT_WAIT
                     or (left is not None and wait >= left)
                 ):
-                    self.debug(
-                        "Genius rate-limited ({:.0f}s left), skipping item",
-                        wait,
+                    raise SourceUnavailable(
+                        f"paused for another {self._duration(wait)}"
                     )
-                    return None
                 # Debug only: every worker thread passes through here, and
                 # the cooldown that caused the wait has already been logged.
                 self.debug("Genius rate-limited, waiting {:.0f}s", wait)
@@ -1552,6 +1875,12 @@ class Genius(Backend):
                 self._item_done()
                 return result
             except Exception as e:
+                if not isinstance(e, GeniusBlocked) and self._out_of_time():
+                    # The deadline cut the request: lyricsgenius re-raises
+                    # it as a plain Timeout. No fault of this key or exit.
+                    raise ItemBudgetSpent(
+                        "out of lyrics time in Genius"
+                    ) from e
                 kind = self._classify_error(e)
                 if kind == "fatal":
                     self.warn(
@@ -1560,7 +1889,7 @@ class Genius(Backend):
                     )
                     self._remove_client(client)
                     if not self._genius_clients:
-                        return None
+                        raise SourceUnavailable("no valid API key left") from e
                     # The key has left the rotation, so it no longer counts.
                     tries -= 1
                 elif kind == "rate_limited":
@@ -1594,12 +1923,10 @@ class Genius(Backend):
                         # Rotations used up: give up on THIS item only. A
                         # challenge or ban belongs to exits, not to Genius as
                         # a whole, so the other threads carry on.
-                        self.info(
-                            "{} on {} exits in a row, skipping this"
-                            " item", label, rotations + 1,
-                        )
                         self._item_done(e)
-                        return None
+                        raise SourceUnavailable(
+                            f"{label} on {rotations + 1} exits in a row"
+                        ) from e
                     # Unproxied, it is THE IP: pause Genius. A ban says how
                     # long; a challenge does not, and will not clear soon.
                     if kind == "challenge":
@@ -1614,7 +1941,12 @@ class Genius(Backend):
                         "Error fetching from Genius (attempt {}): {}",
                         attempt, self._short_error(e),
                     )
-        return None
+                    error = e
+        if error is not None:
+            # Every key failed: an error for the circuit breaker, not a miss.
+            raise error
+        # Only invalid keys and rate-limited ones were left to try.
+        raise SourceUnavailable("every API key failed or is resting")
     @staticmethod
     def _clean_lyrics(lyrics: str) -> str:
         """Remove scraping artifacts that Genius pages may include."""
@@ -1887,13 +2219,28 @@ class LRCMux(Backend):
     def fetch(
         self, artist: str, title: str, album: str, length: int
     ) -> Lyrics | None:
+        """Ask lrcmux, and keep its answer only if it is this song.
+
+        lrcmux resolves the query to a track first (a Deezer search: it
+        fixes typos and picks a version) and returns that track's lyrics.
+        The ``json`` format says which track it resolved to, which the text
+        formats do not, so its artist, title and duration are checked like
+        any other source's. It also names the provider (``meta.source``),
+        kept for the item log.
+
+        An instrumental answer is kept only for an instrumental version:
+        lrcmux passes on an upstream flag that is sometimes wrong (it
+        calls Sigur Rós' "Hoppípolla" instrumental), and the marker would
+        keep the track out of every later run. Otherwise the next source
+        is asked.
+        """
         synced = self.want_synced
         sources = self.sources
         params: JSONDict = {
             "artist": artist,
             "title": title,
             "duration": int(length),
-            "format": "lrc" if synced else "txt",
+            "format": "json",
             "level": "line" if synced else "none",
         }
         if album:
@@ -1901,10 +2248,60 @@ class LRCMux(Backend):
         if sources:
             params["sources"] = ",".join(sources)
         full_url = self.format_url(self.url, params)
-        with suppress(HTTPNotFoundError):
-            if text := self.get_text(self.url, params=params).strip():
-                return Lyrics(text, self.__class__.name, full_url)
-        return None
+        try:
+            data = self.get_json(self.url, params=params)
+        except HTTPNotFoundError:
+            return None
+        track = data.get("track") or {}
+        meta = data.get("meta") or {}
+        r_artist, r_title = track.get("artist"), track.get("title")
+        r_length = track.get("duration") or 0
+        if why := self.mismatch(artist, title, r_artist, r_title):
+            self.debug("Rejected {}", why)
+            return None
+        if (
+            r_length
+            and length
+            and abs(r_length - length)
+            > length * LRCLyrics.DURATION_DIFF_TOLERANCE
+        ):
+            self.debug(
+                "Rejected '{} - {}': {}s long, not {}s",
+                r_artist, r_title, r_length, length,
+            )
+            return None
+        provider = (meta.get("source") or {}).get("id") or "?"
+        match = f"{r_artist} - {r_title} ({r_length}s) via {provider}"
+        text = self._lines_text(data.get("lines") or [], synced).strip()
+        if meta.get("instrumental") or is_instrumental_text(text):
+            if is_instrumental_version(title):
+                return FoundLyrics(
+                    INSTRUMENTAL_LYRICS, self.__class__.name, full_url,
+                    match=match,
+                )
+            self.debug("Not trusting lrcmux's instrumental for {}", match)
+            return None
+        if not text or is_instrumental_version(title):
+            return None
+        return FoundLyrics(text, self.__class__.name, full_url, match=match)
+
+    @staticmethod
+    def _lines_text(lines: list[JSONDict], synced: bool) -> str:
+        """The response's lines as plain text, or as LRC when ``synced`` and
+        they carry start times. Joined plain lines equal lrcmux's own
+        ``txt`` format (checked 2026-10-01)."""
+        if not (synced and any("start" in line for line in lines)):
+            return "\n".join(line.get("text") or "" for line in lines)
+        out = []
+        for line in lines:
+            text = line.get("text") or ""
+            if (start := line.get("start")) is None:
+                out.append(text)
+                continue
+            minutes, centis = divmod(int(start) // 10, 6000)
+            seconds, centis = divmod(centis, 100)
+            out.append(f"[{minutes:02d}:{seconds:02d}.{centis:02d}] {text}")
+        return "\n".join(map(str.rstrip, out))
 @dataclass
 class RestFiles:
     # The content for the base index.rst generated in ReST mode.
@@ -1986,14 +2383,18 @@ BACKEND_BY_NAME = {
 }
 #: Header of the ``--log-file`` TSV. ``status`` is one of found,
 #: instrumental, not_found (every source answered: none has lyrics), failed
-#: (not found while some source errored, ran out of time or was cooling
-#: down, so it is unconfirmed; found but the tag write failed; or any other
-#: error on that item), rewritten (an earlier failed tag write retried from
-#: the stored lyrics, by ``-w``), present (already had lyrics) or kept_synced
-#: (has synced lyrics: skipped by --keep-synced, or, with a source named,
-#: found unsynced ones that ``synced: yes`` did not store). ``source`` and
-#: ``url`` are empty unless a source answered; ``detail`` says why, with URL
-#: credentials masked and each entry capped at LOG_DETAIL_MAX characters.
+#: (not found while some source errored, ran out of time, was cooling down
+#: or could not be asked (paused, no usable key), so it is unconfirmed;
+#: found but the tag write failed; or any other error on that item),
+#: rewritten (an earlier failed tag write retried from the stored lyrics,
+#: by ``-w``), present (already had lyrics) or kept_synced (has synced
+#: lyrics: skipped by --keep-synced, or, with a source named, found unsynced
+#: ones that ``synced: yes`` did not store). ``source`` and ``url`` are
+#: empty unless a source answered; ``detail`` says why, and when a source
+#: answered, what it matched ("matched <artist> - <title> (<length>s)",
+#: plus "via <provider>" for lrcmux), to audit against the item's own
+#: tags. URL credentials are masked and each entry is capped at
+#: LOG_DETAIL_MAX characters.
 LOG_FILE_COLUMNS = [
     "time", "status", "source", "item_id", "path", "url", "detail",
 ]
@@ -2006,6 +2407,49 @@ def log_detail(text: str) -> str:
     if len(text) > LOG_DETAIL_MAX:
         text = text[: LOG_DETAIL_MAX - 1] + "…"
     return text
+class CommitBatch:
+    """One SQLite transaction across several items' stores, so a busy run
+    commits about once per ``interval`` seconds instead of once per item.
+
+    Every result is applied on the main thread, so its per-item cost caps
+    the whole run, and a commit is most of it: on the dev box's SSD (a
+    300k-item library) ``item.store()`` took 9.2ms with its own commit and
+    1.8ms inside a batch. A spinning disk's fsyncs cost more.
+
+    beets holds its database lock for the whole transaction, so the caller
+    commits before it blocks waiting for results, and a batch stays open
+    no longer than ``interval`` while results keep coming. A crash loses
+    the uncommitted items' stores; their lyrics are still empty in the
+    library, so the next run fetches them again.
+    """
+
+    def __init__(self, lib: Library, interval: float) -> None:
+        self._lib = lib
+        self._interval = interval
+        self._tx = None
+        self._opened = 0.0
+
+    def begin(self) -> None:
+        """Open a batch, unless one is open."""
+        if self._tx is None:
+            tx = self._lib.transaction()
+            tx.__enter__()
+            self._tx, self._opened = tx, time.monotonic()
+
+    def tick(self) -> None:
+        """Commit if the open batch is ``interval`` old."""
+        if (
+            self._tx is not None
+            and time.monotonic() - self._opened >= self._interval
+        ):
+            self.commit()
+
+    def commit(self) -> None:
+        if (tx := self._tx) is not None:
+            self._tx = None
+            tx.__exit__(None, None, None)
+
+
 class ItemLog:
     """Appends one TSV row per item ``beet lyrics`` handles.
 
@@ -2023,6 +2467,8 @@ class ItemLog:
         lyrics: Lyrics | None = None,
         detail: Iterable[str] = (),
     ) -> None:
+        if match := getattr(lyrics, "match", ""):
+            detail = [f"matched {match}", *detail]
         fields = [
             datetime.now().astimezone().isoformat(timespec="seconds"),
             status,
@@ -2045,6 +2491,11 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
     BACKEND_ERROR_THRESHOLD: ClassVar[int] = 3
     #: How long (seconds) a failing backend is skipped before retrying it.
     BACKEND_COOLDOWN_SECONDS: ClassVar[float] = 300.0
+    #: ``beet lyrics`` logs its progress every this many items.
+    PROGRESS_EVERY: ClassVar[int] = 50
+    #: Longest a threaded ``beet lyrics`` keeps a batch of stores
+    #: uncommitted while results keep coming (see :class:`CommitBatch`).
+    COMMIT_INTERVAL: ClassVar[float] = 1.0
     item_types: ClassVar[dict[str, types.Type]] = {
         "lyrics_url": types.STRING,
         "lyrics_instrumental": types.BOOLEAN,
@@ -2063,6 +2514,13 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
     @cached_property
     def backends(self) -> list[Backend]:
         user_sources = self.config["sources"].as_str_seq()
+        if unknown := [
+            s for s in user_sources if s != "*" and s not in BACKEND_BY_NAME
+        ]:
+            self.warn(
+                "Ignoring unknown lyrics source(s) {}; known: {}",
+                ", ".join(unknown), ", ".join(BACKEND_BY_NAME),
+            )
         chosen = sanitize_choices(user_sources, BACKEND_BY_NAME)
         if "google" in chosen and not self.config["google_API_key"].get():
             self.warn("Disabling Google source: no API key configured.")
@@ -2123,11 +2581,12 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 "rest_directory": None,
                 "synced": False,
                 # Defaults for `beet lyrics --threads` / `--skip-file` /
-                # `--log-file`. They do not affect fetching at import, which
-                # is per item.
+                # `--log-file` / `--error-log`. They do not affect fetching
+                # at import, which is per item.
                 "threads": 1,
                 "skip_file": None,
                 "log_file": None,
+                "error_log": None,
                 # Musixmatch and Tekstowo are disabled by default as they
                 # currently block requests with the beets user agent.
                 "sources": [
@@ -2239,9 +2698,10 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             "--error-log",
             dest="error_log",
             action="store",
-            default=None,
+            default=self.config["error_log"].get(Optional(str)),
             metavar="path",
-            help="log files that fail tag writing to this file",
+            help="log files that fail tag writing to this file (default:"
+                 " lyrics.error_log)",
         )
         cmd.parser.add_option(
             "--log-file",
@@ -2274,9 +2734,20 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                     ).write(local_items)
                 return
 
+            if not self.backends:
+                # Every item would be "not_found" and go to the skip file.
+                raise ui.UserError(
+                    "lyrics: no usable source in lyrics.sources"
+                    f" ({', '.join(self.config['sources'].as_str_seq())})"
+                )
+            self._warm_backends()
+
+            def path_opt(value: str | None) -> Path | None:
+                return Path(value).expanduser() if value else None
+
             # Load or reset the skip file.
             skip_ids: set[int] = set()
-            skip_path = Path(opts.skip_file) if opts.skip_file else None
+            skip_path = path_opt(opts.skip_file)
             if opts.reset_skips and not skip_path:
                 self.warn("--reset-skips has no effect without --skip-file")
             if skip_path:
@@ -2303,9 +2774,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             )
 
             # Set up error log for write failures.
-            error_log_path = (
-                Path(opts.error_log) if opts.error_log else None
-            )
+            error_log_path = path_opt(opts.error_log)
             if error_log_path:
                 self._write_error_fh = open(
                     error_log_path, "a", encoding="utf-8"
@@ -2314,9 +2783,10 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             else:
                 self._write_error_fh = None
 
-            item_log = ItemLog(Path(opts.log_file)) if opts.log_file else None
+            log_path = path_opt(opts.log_file)
+            item_log = ItemLog(log_path) if log_path else None
             if item_log:
-                self.info("Logging each item to {}", opts.log_file)
+                self.info("Logging each item to {}", log_path)
 
             def log_item(
                 item: Item, status: str, lyrics=None, problems=()
@@ -2356,7 +2826,8 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 before = len(item_ids)
                 item_ids = [i for i in item_ids if i not in skip_ids]
                 self.info(
-                    "Skipping {} previously failed items, {} remaining",
+                    "Skipping {} items no source had lyrics for (skip file),"
+                    " {} remaining",
                     before - len(item_ids), len(item_ids),
                 )
 
@@ -2365,6 +2836,27 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             force = self.config["force"].get(bool)
             keep_synced = self.config["keep_synced"].get(bool)
             rest_items: list[Item] = []
+            started = time.monotonic()
+            next_report = 0
+
+            def progress(processed: int, found: int) -> None:
+                """Log progress every ``PROGRESS_EVERY`` items, with the
+                rate so far and the time the rest would take at it."""
+                nonlocal next_report
+                if processed < next_report:
+                    return
+                every = self.PROGRESS_EVERY
+                next_report = processed - processed % every + every
+                if processed < every:
+                    return
+                rate = processed / max(time.monotonic() - started, 1e-6)
+                left = (total_items - processed) / rate
+                self.info(
+                    "Progress: {}/{} processed, {} found, {:.1f}/s,"
+                    " ~{} left",
+                    processed, total_items, found, rate,
+                    human_duration(left),
+                )
 
             def handle_result(
                 item: Item,
@@ -2454,17 +2946,12 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                             handle_result(item, new_lyrics, item, problems)
                         except Exception as exc:
                             item_error(item, exc, new_lyrics)
-                        if total_processed % 50 == 0:
-                            self.info(
-                                "Progress: {}/{} processed, {} found",
-                                total_processed, total_items, total_found,
-                            )
+                        progress(total_processed, total_found)
                 else:
                     # Parallel path: fetch lyrics in worker threads, apply
                     # results on the main thread. Search data is extracted
                     # lazily and the pool is kept topped up so a slow item
                     # never stalls the others.
-                    self._warm_backends()
                     max_inflight = num_threads * 4
                     self.info(
                         "Using {} threads to process {} items",
@@ -2525,6 +3012,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
 
                     work_iter = iter_work()
                     executor = ThreadPoolExecutor(max_workers=num_threads)
+                    batch = CommitBatch(lib, self.COMMIT_INTERVAL)
                     try:
                         inflight = {
                             executor.submit(fetch_worker, w)
@@ -2533,10 +3021,14 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                             )
                         }
                         while inflight:
+                            if not any(f.done() for f in inflight):
+                                # Never hold the database while waiting.
+                                batch.commit()
                             done, inflight = wait(
                                 inflight, return_when=FIRST_COMPLETED
                             )
                             for future in done:
+                                batch.begin()
                                 item_id, new_lyrics, item_str, problems = (
                                     future.result()
                                 )
@@ -2566,14 +3058,10 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                                         executor.submit(fetch_worker, nxt)
                                     )
 
-                                if total_processed % 50 == 0:
-                                    self.info(
-                                        "Progress: {}/{} processed,"
-                                        " {} found",
-                                        total_processed, total_items,
-                                        total_found,
-                                    )
+                                progress(total_processed, total_found)
+                                batch.tick()
                     finally:
+                        batch.commit()
                         # cancel_futures so an interrupt (Ctrl-C) does not
                         # wait for the whole queued backlog (up to
                         # ``max_inflight`` items) to be fetched first.
@@ -2664,6 +3152,13 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         _ = self.per_item_timeout
         for backend in self.backends:
             backend.warm()
+            if isinstance(backend, Genius) and not backend.genius_available:
+                self.warn(
+                    "Genius is in lyrics.sources but cannot be used ({});"
+                    " tracks no other source has lyrics for are logged"
+                    " failed and kept out of the skip file",
+                    backend._unavailable,
+                )
 
     def _apply_lyrics(
         self,
@@ -2680,9 +3175,13 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         ``label`` is only used for logging. Returns whether the item has
         lyrics afterwards, and whether found lyrics were NOT stored because
         they are unsynced and the item's are synced (``synced: yes``).
+
+        Nothing found while ``problems`` names a source that could not
+        answer leaves the item alone: the fallback would replace lyrics it
+        has (``-f``), or, if not empty, keep it out of every later run.
         """
         if new_lyrics:
-            self.info("🟢 Found lyrics: {}", label)
+            self.info("🟢 Found lyrics ({}): {}", new_lyrics.backend, label)
             if translator := self.translator:
                 new_lyrics = translator.translate(
                     new_lyrics, Lyrics.from_item(item)
@@ -2723,6 +3222,10 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 # and a non-empty text keeps it out of every later run.
                 lyrics_text = INSTRUMENTAL_LYRICS
             sylt_data = new_lyrics.sylt if new_lyrics.synced else None
+        elif problems:
+            self.info("🔴 Lyrics not found, not every source answered: {}",
+                      label)
+            return bool(item.lyrics), False
         else:
             self.info("🔴 Lyrics not found: {}", label)
             lyrics_text = self.config["fallback"].get()
@@ -2753,7 +3256,10 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         ):
             self.info("🔵 Keeping synced lyrics: {}", item)
             return
-        self._apply_lyrics(item, self.find_lyrics(item), write, item)
+        found, problems = self.find_lyrics_noting(item)
+        self._apply_lyrics(
+            item, found, write, item, [] if found else problems
+        )
     def _backend_on_cooldown(self, name: str) -> bool:
         """Return whether the backend is currently paused by the breaker."""
         with self._health_lock:
@@ -2835,12 +3341,17 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         A failure in one backend (network or unexpected response data) must
         never abort the whole run, so any exception is logged, recorded
         against the backend's health, and the next backend is tried.
+
+        The per-source lines are debug: at bulk-run scale they were several
+        console lines per search candidate. The outcome is logged once per
+        item, and in full in the item log (``--log-file``).
         """
-        self.info("Fetching lyrics for {} - {}", artist, title)
+        self.debug("Fetching lyrics for {} - {}", artist, title)
+        instrumental_version = is_instrumental_version(title)
         for backend in self.backends:
             name = backend.__class__.name
             if self._budget_spent():
-                self.info(
+                self.debug(
                     "  ✗ Out of time for this track ({:.0f}s), skipping the"
                     " remaining source(s)", self.per_item_timeout,
                 )
@@ -2866,14 +3377,31 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                     f"{name}: out of time ({self.per_item_timeout:g}s)"
                 )
                 return None
+            except SourceUnavailable as exc:
+                # Pausing itself, or no usable key: not a failure of the
+                # source, but this track went unasked.
+                self.debug("  – {} unavailable: {}", name, exc)
+                self._note_problem(f"{name}: {exc}")
+                continue
             except Exception as exc:
                 self._record_backend_result(name, failed=True)
                 self.warn("  ✗ {} failed: {}", name, exc)
                 self._note_problem(f"{name}: {exc}")
                 continue
             self._record_backend_result(name, failed=False)
+            if (
+                lyrics_info
+                and instrumental_version
+                and not getattr(lyrics_info, "instrumental", False)
+            ):
+                # Every source already refuses these; lyrics on an
+                # instrumental version are vocal lyrics on the wrong track.
+                self.debug(
+                    "  ✗ {} has lyrics for an instrumental version", name
+                )
+                lyrics_info = None
             if lyrics_info:
-                self.info("  ✓ Found via {}", name)
+                self.debug("  ✓ Found via {}", name)
                 return lyrics_info
-            self.info("  ✗ No result from {}", name)
+            self.debug("  ✗ No result from {}", name)
         return None
