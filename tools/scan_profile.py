@@ -11,7 +11,10 @@ That split matters because the four are not equal and not equally necessary:
                           `--incremental`, so it is what makes the SECOND run
                           cheap. Unavoidable.
   * sample-file tags    - ONE mutagen open per album. Feeds artist identity
-                          and the album-id tiers. Unavoidable.
+                          and the album-id tiers. Unavoidable for an album
+                          the scan will match -- but NOT for one an
+                          incremental scan skips as unchanged, which the
+                          server drops before reading a single field.
   * `read_track_signal` - up to TRACK_SIGNAL_FILE_CAP (24) mutagen opens PER
                           ALBUM, decoding each header for its duration. Its
                           own docstring calls it "THE EXPENSIVE ONE", and it
@@ -34,11 +37,22 @@ Python deps; the repo carries the code):
     docker run --rm -v "$PWD":/src -w /src -v /mnt/music:/music:ro \\
       -e PYTHONPATH=/src <agent-image> \\
       python -m tools.scan_profile --music-root /music --limit 60
+
+`--incremental-noop` answers a different question: what does one artist folder
+cost the agent on an incremental scan where NOTHING changed? That is the common
+case -- most of the collection is unchanged on most runs -- and it is not the
+sum of the phases above, because the inventory skips work for an album still
+at its known signature. It times the real `inventory_for_artist_dir` call the
+agent makes, handed every album's own signature as known, and reports the JSON
+payload that would cross the tailnet:
+
+    python -m tools.scan_profile --music-root /music --limit 200 --incremental-noop
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -80,6 +94,60 @@ def _sample(dirs: list, limit: int) -> list:
     return [dirs[int(i * stride)] for i in range(limit)]
 
 
+def _incremental_noop(collectioninv, root: Path, dirs: list,
+                      total_dirs: int) -> int:
+    """Time the agent's inventory call on a run where nothing changed.
+
+    Each folder's signatures are computed FIRST, untimed: on a real run they
+    arrive from the server's cache, so computing them is not part of the cost
+    being measured. The timed call is then exactly the agent's -- no track
+    signal, track tags on, every album known -- and its JSON is what would be
+    shipped back.
+    """
+    whole = _Timer("inventory")
+    albums = 0
+    payload_bytes = 0
+    for n, reldir in enumerate(dirs, 1):
+        artist_dir = root / reldir
+        try:
+            album_dirs = sorted(
+                d for d in artist_dir.iterdir()
+                if d.is_dir() and not d.name.startswith("."))
+        except OSError:
+            continue
+        known = {}
+        for album_dir in album_dirs:
+            sig = collectioninv.album_signature(album_dir)
+            if sig is not None:
+                known[album_dir.relative_to(root).as_posix()] = sig
+        with whole:
+            inv = collectioninv.inventory_for_artist_dir(
+                root, reldir, with_track_signal=False, with_track_tags=True,
+                known_signatures=known)
+        albums += len(inv.albums)
+        payload_bytes += len(json.dumps(collectioninv.inventory_to_json(inv)))
+        if n % 10 == 0:
+            print(f"  {n}/{len(dirs)}  {whole.total:.1f}s", file=sys.stderr)
+
+    if not albums:
+        print("no albums found under the sampled folders", file=sys.stderr)
+        return 1
+    folders = len(dirs)
+    print()
+    print(f"incremental, nothing changed: {folders} of {total_dirs} artist "
+          f"folders, {albums} albums")
+    print(f"total {whole.total:.2f}s "
+          f"({whole.total / folders * 1000:.1f}ms per artist folder, "
+          f"{whole.total / albums * 1000:.1f}ms per album)")
+    print(f"payload {payload_bytes:,} bytes "
+          f"({payload_bytes / folders:,.0f} per folder, "
+          f"{payload_bytes / albums:,.0f} per album)")
+    projected = whole.total / folders * total_dirs
+    print(f"projected over all {total_dirs} folders at one worker: "
+          f"{projected / 60:.1f} min")
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -92,6 +160,10 @@ def main(argv=None) -> int:
                         help="override TRACK_SIGNAL_FILE_CAP for the "
                              "track-signal phase, to see how the cost scales "
                              "with it. Does not change the scan.")
+    parser.add_argument("--incremental-noop", action="store_true",
+                        help="time the agent's whole inventory call for an "
+                             "incremental scan where nothing changed, plus "
+                             "its payload size, instead of the phases")
     args = parser.parse_args(argv)
 
     sys.path.insert(0, str(_REPO))
@@ -104,6 +176,8 @@ def main(argv=None) -> int:
     root = args.music_root
     everything = collectioninv.list_artist_dirs(root)
     dirs = _sample(everything, args.limit)
+    if args.incremental_noop:
+        return _incremental_noop(collectioninv, root, dirs, len(everything))
     cap = args.cap if args.cap is not None else collectioninv.TRACK_SIGNAL_FILE_CAP
 
     phases = {name: _Timer(name) for name in
