@@ -1023,6 +1023,76 @@ class RunScanTest(unittest.TestCase):
         second = self._run(changed, incremental=True)
         self.assertNotEqual(second["stats"].get("albums_skipped_unchanged"), 1)
 
+    # --- stubs from the agent ----------------------------------------------
+    #
+    # An album still at its known signature arrives as a stub: signature and
+    # nothing else. Matching one would bind it by title alone, with none of
+    # its tag evidence, and cache its signature as if it had been read.
+
+    def test_a_stub_at_the_cached_signature_counts_as_unchanged(self):
+        aid = self._artist("Radiohead")
+        self._album(aid, "Kid A", 2000)
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        stubbed = _FakeStorage({"Radiohead": [
+            ("Kid A", {"year": 2000, "unchanged": True})]})
+        second = self._run(stubbed, incremental=True)
+        self.assertEqual(second["stats"].get("albums_skipped_unchanged"), 1)
+        self.assertNotIn("albums_skipped_stub_mismatch", second["stats"])
+
+    def test_a_stub_is_never_matched_even_when_the_cache_disagrees(self):
+        """Cannot happen today -- the agent stubs only what the server sent
+        -- which is exactly why it has to fail loudly rather than quietly if
+        a future agent ever does it."""
+        aid = self._artist("Radiohead")
+        alb = self._album(aid, "Kid A", 2000)
+        stubbed = _FakeStorage({"Radiohead": [
+            ("Kid A", {"year": 2000, "unchanged": True})]})
+        summary = self._run(stubbed)          # a FULL scan: nothing cached
+        self.assertFalse(self.db.get_album(alb)["owned"])
+        self.assertIsNone(self.db.get_album(alb)["path"])
+        self.assertEqual(self.db.get_scan_signatures("default"), {})
+        self.assertEqual(
+            summary["stats"].get("albums_skipped_stub_mismatch"), 1)
+        self.assertNotIn("albums_skipped_unchanged", summary["stats"])
+
+    def test_a_stub_mismatch_warns_once_per_run_not_once_per_album(self):
+        self._artist("Radiohead")
+        self._artist("Bjork", source_id="2")
+        stubbed = _FakeStorage({
+            "Radiohead": [("Kid A", {"unchanged": True}),
+                          ("Amnesiac", {"unchanged": True})],
+            "Bjork": [("Homogenic", {"unchanged": True})],
+        })
+        with self.assertLogs("seekr.collectionscan", level="WARNING") as cm:
+            summary = self._run(stubbed)
+        stub_lines = [m for m in cm.output if "stub" in m]
+        self.assertEqual(len(stub_lines), 1, cm.output)
+        self.assertEqual(
+            summary["stats"].get("albums_skipped_stub_mismatch"), 3)
+
+    def test_a_folder_of_stubs_stops_before_any_resolution(self):
+        self._artist("Radiohead")
+        stubbed = _FakeStorage({"Radiohead": [
+            ("Kid A", {"unchanged": True})]})
+        with patch.object(collectionscan, "is_blocked_dir") as blocked, \
+                patch.object(collectionscan, "_name_bound_rows") as bound:
+            self._run(stubbed)
+        blocked.assert_not_called()
+        bound.assert_not_called()
+
+    def test_a_stub_beside_a_changed_album_leaves_the_changed_one_matched(self):
+        aid = self._artist("Radiohead")
+        kid_a = self._album(aid, "Kid A", 2000)
+        amnesiac = self._album(aid, "Amnesiac", 2001)
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        mixed = _FakeStorage({"Radiohead": [
+            ("Kid A", {"year": 2000, "unchanged": True}),
+            ("Amnesiac", {"year": 2001, "signature": (3, 30, 300)})]})
+        second = self._run(mixed, incremental=True)
+        self.assertTrue(self.db.get_album(amnesiac)["owned"])
+        self.assertTrue(self.db.get_album(kid_a)["owned"])
+        self.assertEqual(second["stats"].get("albums_skipped_unchanged"), 1)
+
     def test_a_no_match_directory_is_never_cached(self):
         """Retry-on-no-match: a folder that matched nothing must be retried,
         or a folder whose artist arrives later is skipped for ever."""
@@ -1896,6 +1966,28 @@ class TrackIndexTest(RunScanTest):
             ctx, collectionscan._ScanReport(), "Radiohead", lean)
 
         self.assertEqual(backend.known_calls, [("Radiohead", known)])
+
+    def test_the_add_reread_keeps_only_the_changed_albums_not_the_stubs(self):
+        """The re-read sends the cache, so its unchanged albums come back as
+        stubs. It narrows to the albums the caller held -- the changed ones
+        -- so a stub can never reach the add as evidence."""
+        backend = _FakeStorage({"Radiohead": [
+            ("Kid A", {"unchanged": True}),
+            ("Amnesiac", {"signature": (3, 30, 300), "track_tags": _TAGS})]})
+        ctx = _minimal_ctx(storage_backend=backend, incremental=True,
+                           cached_by_dir={"Radiohead": {
+                               "Radiohead/Kid A": (1, 10, 100)}})
+        lean = collectioninv.ArtistInventory(
+            version=collectioninv.INVENTORY_VERSION, reldir="Radiohead",
+            name="Radiohead", albums=[collectioninv.AlbumObservation(
+                title="Amnesiac", year=None, reldir="Radiohead/Amnesiac",
+                signature=(3, 30, 300))])
+
+        fresh = collectionscan._with_track_signal(
+            ctx, collectionscan._ScanReport(), "Radiohead", lean)
+
+        self.assertEqual([a.title for a in fresh.albums], ["Amnesiac"])
+        self.assertFalse(fresh.albums[0].unchanged)
 
 
 class HoldAsLocalTrackIndexTest(unittest.TestCase):

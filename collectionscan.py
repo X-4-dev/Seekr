@@ -2095,6 +2095,11 @@ class _ScanReport:
     #: signature write after it still runs. Raising instead would skip that
     #: line and throw away everything the run had already earned.
     agent_lost: threading.Event = field(default_factory=threading.Event)
+    #: Whether the run has already logged a stub it refused (see
+    #: _scan_one_dir). Once per run, not once per album: a confused agent
+    #: would otherwise repeat the same line for every album it stubbed.
+    #: Read and set only under `lock`.
+    stub_mismatch_warned: bool = False
 
 
 def _scan_one_dir(ctx: _ScanContext, report: _ScanReport,
@@ -2199,13 +2204,37 @@ def _scan_one_dir(ctx: _ScanContext, report: _ScanReport,
 
     # The incremental filter runs BEFORE the blocklist check and before
     # any resolution, because an unchanged folder needs neither.
-    pending = [
-        a for a in inv.albums
-        if not (ctx.incremental and ctx.cached.get(a.reldir) == a.signature)
-    ]
-    skipped = len(inv.albums) - len(pending)
+    #
+    # A STUB (`unchanged`) is dropped whatever the cache says. The agent
+    # stubs an album only at a signature this server sent it, so a stub is
+    # always cache-equal today -- but one that got through would be matched
+    # by title alone, none of its tag evidence read, and its signature cached
+    # as if it had been. So the disagreement is refused, uncached (the next
+    # run retries it), counted, and said once per run.
+    pending = []
+    skipped = mismatched = 0
+    for a in inv.albums:
+        cache_equal = (ctx.incremental
+                       and ctx.cached.get(a.reldir) == a.signature)
+        if cache_equal:
+            skipped += 1
+        elif a.unchanged:
+            mismatched += 1
+        else:
+            pending.append(a)
     if skipped:
         _bump(report.stats, "albums_skipped_unchanged", skipped)
+    if mismatched:
+        _bump(report.stats, "albums_skipped_stub_mismatch", mismatched)
+        with report.lock:
+            first = not report.stub_mismatch_warned
+            report.stub_mismatch_warned = True
+        if first:
+            log.warning(
+                "collection agent sent stubs for albums at a signature this "
+                "scan does not hold (first: %s); they were skipped, not "
+                "matched, and will be retried. The agent and server disagree "
+                "about the cache -- check both are current.", reldir)
     if not pending:
         return
     inv = collectioninv.ArtistInventory(
