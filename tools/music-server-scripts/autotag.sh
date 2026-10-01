@@ -3,10 +3,11 @@
 # autotag.sh - move new music in from the upload directory, genre-tag it,
 #              import it into beets, then refresh Seekr and Navidrome.
 #
-# Usage: sudo ./autotag.sh [-n] [-q] [-h]
+# Usage: sudo ./autotag.sh [-n] [-q] [-w N] [-h]
 #
 #   -n   dry run: write nothing, skip the container scans
 #   -q   quiet: print warnings and errors only
+#   -w N tag scrubber worker count (default: SCRUB_WORKERS in the config)
 #   -h   show this help
 
 set -Eeuo pipefail
@@ -21,19 +22,59 @@ BEET="$BEETS_DIR/venv/bin/beet"
 WLG="$BEETS_DIR/whatlastgenre/whatlastgenre"
 
 INBOX="/mnt/data/uploaded_music"
-LOG_DIR="$PWD"
-LOCK_FILE="/run/lock/autotag.lock"
+
+# The timer's settings file (tools/music-server-scripts/systemd/autotag.default).
+# UPLOAD_DIR, LOCK_FILE and STAMP_FILE come from it when it sets them, so a
+# manual run, a timer run and autotag-gate.sh can never disagree on them.
+DEFAULTS_FILE="/etc/default/autotag"
+if [[ -r "$DEFAULTS_FILE" ]]; then
+    # shellcheck source=/dev/null
+    . "$DEFAULTS_FILE"
+fi
+
+LOCK_FILE="${AUTOTAG_LOCK_FILE:-/run/lock/autotag.lock}"
+
+# Rewritten each time a real run gets the lock. autotag-gate.sh reads its
+# mtime so the max-wait rule fires at most once per window instead of every
+# timer tick, and its content - the bytes this run left in the upload
+# directory - so those do not count towards the threshold again.
+STAMP_FILE="${AUTOTAG_STAMP_FILE:-/var/lib/autotag/last-run}"
+
+# Set by `autotag-ctl.sh stop`: the timer starts no run while it exists. This
+# script only reports it at the end, so a stop issued mid-run shows in the log.
+HOLD_FILE="${AUTOTAG_HOLD_FILE:-/var/lib/autotag/hold}"
 
 # Local upload directory to pull new music from before tagging. Set
 # UPLOAD_DIR to "" to skip the move and only process whatever is already
 # sitting in $INBOX. rclone deletes each source file only after verifying
-# its copy; --min-age leaves files alone that may still be uploading.
-UPLOAD_DIR="/mnt/upload/pnpipeline/uploads/"
-RCLONE_OPTS=(--transfers 8 --checkers 16 --delete-empty-src-dirs --min-age 5m)
+# its copy.
+#
+# --min-age does NOT protect an album mid-upload: WinSCP keeps the source
+# mtime, so a file is as old as it was on the PN box. What does protect it is
+# the PN ship uploading each album into a hidden `.pn-ship+...` sibling and
+# renaming it into place once verified - so that temp must be excluded, or
+# rclone moves the finished half of an album out from under the upload.
+UPLOAD_DIR="${AUTOTAG_UPLOAD_DIR:-/mnt/upload/pnpipeline/uploads/}"
+RCLONE_OPTS=(--transfers 8 --checkers 16 --delete-empty-src-dirs --min-age 5m
+             --exclude '.pn-ship+*/**')
+
+# A ship that cannot use that temp (no remote shell, a failed capability
+# probe) writes straight into the album's final folder. So an Artist/Album
+# folder is also left for the next run while it holds a WinSCP `.filepart`
+# (a track in transfer) or any file whose ctime is under this many minutes
+# old. ctime, not mtime: it moves on every write and rename, and WinSCP
+# cannot preserve it.
+SETTLE_MIN="${AUTOTAG_SETTLE_MIN:-10}"
 
 # The directory this script lives in, which stays put no matter what working
 # directory cron or systemd hands you.
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+# Run logs (run-*.log) go next to this script too, not into the caller's
+# directory: with $PWD, a `sudo ./autotag.sh` started from /root or a home
+# directory chowned that directory to $MUSIC_USER, made it 0775 and pruned
+# run-*.log files there.
+LOG_DIR="$SCRIPT_DIR"
 
 # Where beets writes its skip log - one file per run, owned by $MUSIC_USER.
 # Set it to "$PWD" instead if you really want the caller's current directory.
@@ -41,9 +82,10 @@ SKIP_LOG_DIR="$SCRIPT_DIR"
 
 # Tag scrubber that runs between the rclone move and whatlastgenre. Lives
 # next to this script by default; set SCRUB_SCRIPT="" to skip the step.
-SCRUB_PYTHON="/home/debian/beets/venv/bin/python"
+SCRUB_PYTHON="$PYTHON"
 SCRUB_SCRIPT="$SCRIPT_DIR/scrub-pn-tag.py"
 SCRUB_ARGS=("$INBOX")
+SCRUB_WORKERS="${AUTOTAG_SCRUB_WORKERS:-4}"   # files scrubbed in parallel; -w overrides
 SCRUB_TIMEOUT=2h
 ABORT_ON_SCRUB_FAILURE=1    # 0 = tag and import anyway if the scrub errors
 
@@ -57,6 +99,12 @@ GENRE_LIMIT=5
 WLG_TIMEOUT=12h
 IMPORT_TIMEOUT=36h
 
+
+# The discard_weak beets plugin (README.md, "Deploying discard_weak") moves
+# albums it gives up on out of the inbox, which the inbox survey alone would
+# count as imported. Nothing to set here: its `log` and `dest` are read from
+# the beets config, so the two can never disagree.
+
 KEEP_LOGS_DAYS=30           # run logs older than this get deleted
 FIX_OWNERSHIP=1             # chown the inbox to $MUSIC_USER before tagging
 ABORT_ON_TAG_FAILURE=1      # 0 = import anyway if whatlastgenre errors out
@@ -68,12 +116,13 @@ AUDIO_EXT=(mp3 flac m4a aac ogg opus wma wav aiff aif ape wv mpc)
 DRY_RUN=0
 QUIET=0
 
-usage() { sed -n '3,11p' "$0" | sed 's/^# \?//'; }
+usage() { sed -n '3,12p' "$0" | sed 's/^# \?//'; }
 
-while getopts ':nqh' opt; do
+while getopts ':nqw:h' opt; do
     case "$opt" in
         n) DRY_RUN=1 ;;
         q) QUIET=1 ;;
+        w) SCRUB_WORKERS="$OPTARG" ;;
         h) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -107,17 +156,24 @@ took() {
 # audio files (tracks), distinct directories holding them (albums) and the
 # bytes they occupy. Every figure in the summary is a delta between two of
 # these snapshots, so nothing has to be parsed out of rclone or beets output.
+# survey [dir] - the inbox unless told otherwise; a missing dir is all zeros.
 survey() {
-    local pattern=() ext
+    local dir="${1-$INBOX}" pattern=() ext
+    if [[ ! -d "$dir" ]]; then
+        echo "0 0 0"
+        return 0
+    fi
     for ext in "${AUDIO_EXT[@]}"; do
         pattern+=(-iname "*.$ext" -o)
     done
     unset 'pattern[-1]'
-    find "$INBOX" -type f \( "${pattern[@]}" \) -printf '%s\t%h\n' |
+    find "$dir" -type f \( "${pattern[@]}" \) -printf '%s\t%h\n' |
         awk -F'\t' '
             { tracks++; bytes += $1; if (!($2 in seen)) { seen[$2]; albums++ } }
-            END { print tracks+0, albums+0, bytes+0 }'
+            END { printf "%.0f %.0f %.0f\n", tracks, albums, bytes }'
 }
+# printf %.0f, not print: Debian 12's mawk prints a number above 2^31 through
+# %.6g, and "5.36871e+10" bytes is a syntax error in the $(( )) deltas below.
 
 hbytes() { numfmt --to=iec-i --suffix=B --format='%.2f' -- "$1"; }
 
@@ -141,7 +197,23 @@ summarise() {
         for row in "${TIMINGS[@]}"; do say "  $row"; done
     fi
     say "Started $START_TIME, finished $(ts), total $(hms "$SECONDS")"
+    if [[ -e "$HOLD_FILE" ]]; then
+        say "Timer STOPPED since $(head -n 1 -- "$HOLD_FILE" 2>/dev/null) - no new run starts until autotag-ctl.sh start"
+    fi
+    # Give tee the last lines before we go. Under systemd the unit stops the
+    # moment this script exits and SIGTERMs what is left in its cgroup, tee
+    # included, which could cut this summary from both the run log and the
+    # journal. Bounded, in case a stray child still holds the pipe open.
+    if [[ -n "$TEE_PID" ]]; then
+        exec >&- 2>&-
+        local _
+        for _ in {1..50}; do
+            kill -0 "$TEE_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+    fi
 }
+TEE_PID=""
 trap summarise EXIT
 
 on_error() {
@@ -172,40 +244,142 @@ command -v timeout >/dev/null || die "timeout is not in PATH (coreutils)"
     die "rclone is not in PATH"
 
 [[ -d "$SKIP_LOG_DIR" ]] || die "skip log directory does not exist: $SKIP_LOG_DIR"
+[[ "$SETTLE_MIN" =~ ^[0-9]+$ ]] ||
+    die "AUTOTAG_SETTLE_MIN must be whole minutes, got '$SETTLE_MIN'"
+[[ "$SCRUB_WORKERS" =~ ^[1-9][0-9]*$ ]] ||
+    die "scrub workers (-w / AUTOTAG_SCRUB_WORKERS) must be at least 1, got '$SCRUB_WORKERS'"
+
+# One run at a time - two concurrent beets imports will fight over the db.
+# Taken before anything below touches a file: a second start used to create
+# its own run log and truncate the running job's skipped.log before it died.
+exec 9>"$LOCK_FILE"
+flock -n 9 || die "another run is already in progress"
+
+# Emptied here; fetch_uploads writes what this run left in the upload
+# directory into it. The mtime is when the run started.
+if (( ! DRY_RUN )); then
+    install -d -m 0755 "$(dirname -- "$STAMP_FILE")"
+    : > "$STAMP_FILE"
+    STAMP_EPOCH="$(stat -c %Y -- "$STAMP_FILE")"
+fi
 
 RUN_STAMP="$(date +%Y%m%d-%H%M%S)"
 
-install -d -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0775 "$LOG_DIR"
+# Only a missing directory is created: install -d also chowns and chmods one
+# that already exists.
+[[ -d "$LOG_DIR" ]] || install -d -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0775 "$LOG_DIR"
 RUN_LOG="$LOG_DIR/run-$RUN_STAMP.log"
-exec > >(tee -a "$RUN_LOG") 2>&1
+# 9>&-: tee must not inherit the lock fd, or it holds the lock past our exit.
+exec > >(tee -a "$RUN_LOG" 9>&-) 2>&1
+TEE_PID=$!
 
-# One skip log per run. Pre-created and chowned so beets can append to it as
-# $MUSIC_USER even when $SKIP_LOG_DIR itself belongs to root.
+# One skip log per run, created just before the import (below) so a run that
+# stops earlier leaves the last import's skips readable.
 SKIPPED_LOG="$SKIP_LOG_DIR/skipped.log"
-install -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0644 /dev/null "$SKIPPED_LOG"
-
-# One run at a time - two concurrent beets imports will fight over the db.
-exec 9>"$LOCK_FILE"
-flock -n 9 || die "another run is already in progress"
 
 # Run a command as the music user with a sane HOME, so beets, whatlastgenre
 # and rclone find their config instead of looking in /root.
 as_music_user() { runuser -u "$MUSIC_USER" -- env HOME="$MUSIC_HOME" "$@"; }
+
+# ceiling_warning <rc> <name> <ceiling> - warn, and succeed, when the exit
+# code says `timeout -k 30` stopped the step: 124 is its SIGTERM at the
+# ceiling, 137 (128 + SIGKILL) the SIGKILL it sends when SIGTERM did not end
+# the step within 30s. Any other SIGKILL, the OOM killer's, also reads 137,
+# hence the hedge. Fails for every other exit code.
+ceiling_warning() {
+    case "$1" in
+        124) warn "$2 hit the $3 ceiling and was killed" ;;
+        137) warn "$2 was SIGKILLed - it ignored SIGTERM at the $3 ceiling, or the OOM killer took it" ;;
+        *)   return 1 ;;
+    esac
+}
 
 fetch_uploads() {
     if [[ -z "$UPLOAD_DIR" ]]; then
         log "No upload directory configured - processing $INBOX as-is"
         return 0
     fi
-    local t0=$SECONDS
-    log "Moving uploads from $UPLOAD_DIR ..."
+    local t0=$SECONDS unit
     local args=(move "$UPLOAD_DIR" "$INBOX/" "${RCLONE_OPTS[@]}")
     (( DRY_RUN )) && args+=(--dry-run)
+
+    # rclone reads this as $MUSIC_USER, so it cannot stay mktemp's 0600.
+    local held
+    held="$(mktemp)"
+    chmod 0644 "$held"
+    local -a units=()
+    while IFS= read -r -d '' unit; do units+=("$unit"); done < <(unsettled_units)
+    if (( ${#units[@]} )); then
+        log "Leaving ${#units[@]} folder(s) that are still being uploaded for the next run:"
+        for unit in "${units[@]}"; do
+            log "  $unit"
+            rclone_exclude "$unit" >> "$held"
+        done
+        args+=(--exclude-from "$held")
+    fi
+
+    log "Moving uploads from $UPLOAD_DIR ..."
     # An empty upload dir is a no-op and exits 0; a genuine failure only
     # warns, so the run still processes anything already in the inbox.
     as_music_user rclone "${args[@]}" ||
         warn "rclone failed - carrying on with whatever is in $INBOX"
+    rm -f -- "$held"
     took "rclone move" "$t0"
+
+    # What this run leaves in the upload directory - folders held back above,
+    # files rclone could not move - does not count towards autotag-gate.sh's
+    # threshold. Without it, a batch rclone can never move (a full disk, a
+    # permission) kept the total over the threshold and started a full run
+    # on every tick.
+    if (( ! DRY_RUN )); then
+        upload_bytes > "$STAMP_FILE"
+        touch -d "@$STAMP_EPOCH" -- "$STAMP_FILE"
+    fi
+}
+
+# upload_bytes - bytes in $UPLOAD_DIR outside `.pn-ship+` temps, counted the
+# way autotag-gate.sh counts them.
+upload_bytes() {
+    find "$UPLOAD_DIR" -name '.pn-ship+*' -prune -o -type f -printf '%s\n' |
+        awk '{ b += $1 } END { printf "%.0f\n", b }'
+}
+
+# unsettled_units - print, NUL-terminated and relative to $UPLOAD_DIR, each
+# Artist/Album folder that still has a `.filepart` or a file changed in the
+# last $SETTLE_MIN minutes. Two levels, not the file's own folder, so a
+# multi-disc album waits whole instead of moving CD1 without CD2. A file only
+# one level down (Artist/track) holds back its Artist folder, one at the top
+# level just itself; it ends in / when it names a folder.
+unsettled_units() {
+    local rel top rest
+    find "$UPLOAD_DIR" -mindepth 1 -name '.pn-ship+*' -prune -o -type f \
+        \( -name '*.filepart' -o -cmin "-$SETTLE_MIN" \) -printf '%P\0' |
+    while IFS= read -r -d '' rel; do
+        if [[ "$rel" != */* ]]; then
+            printf '%s\0' "$rel"
+            continue
+        fi
+        top="${rel%%/*}"
+        rest="${rel#*/}"
+        if [[ "$rest" == */* ]]; then
+            printf '%s\0' "$top/${rest%%/*}/"
+        else
+            printf '%s\0' "$top/"
+        fi
+    done | sort -zu
+}
+
+# rclone_exclude <unit> - the rclone filter line for one unsettled_units entry:
+# anchored at the transfer root, glob characters escaped, a whole folder when
+# it ends in /.
+rclone_exclude() {
+    local pat
+    pat="$(printf '%s' "$1" | sed 's/[][\*?{}]/\\&/g')"
+    if [[ "$pat" == */ ]]; then
+        printf '/%s**\n' "$pat"
+    else
+        printf '/%s\n' "$pat"
+    fi
 }
 
 # Runs after the inbox has been filled and chowned, so the scrubber can
@@ -216,19 +390,41 @@ scrub_tags() {
         log "No scrub script configured - skipping"
         return 0
     fi
-    local t0=$SECONDS rc=0 args=("${SCRUB_ARGS[@]}")
+    local t0=$SECONDS rc=0 args=(--workers "$SCRUB_WORKERS" "${SCRUB_ARGS[@]}")
     (( DRY_RUN )) && args=(--dry-run "${args[@]}")
-    log "Scrubbing PN tags ..."
+    log "Scrubbing PN tags ($SCRUB_WORKERS workers) ..."
     as_music_user timeout -k 30 "$SCRUB_TIMEOUT" \
         "$SCRUB_PYTHON" "$SCRUB_SCRIPT" "${args[@]}" < /dev/null || rc=$?
     took "tag scrub" "$t0"
     if (( rc )); then
-        (( rc == 124 )) &&
-            warn "scrub-pn-tag hit the $SCRUB_TIMEOUT ceiling and was killed"
+        ceiling_warning "$rc" scrub-pn-tag "$SCRUB_TIMEOUT" || true
         (( ABORT_ON_SCRUB_FAILURE )) &&
             die "tag scrub failed - nothing tagged or imported, files left in the inbox"
         warn "tag scrub failed - carrying on anyway"
     fi
+}
+
+# discard_settings - print "<log>\t<dest>" when the beets config loads and
+# enables discard_weak, and nothing when it does not. The defaults are the
+# plugin's own: an unset `log` is <beets config dir>/discarded.log, an unset
+# `dest` means albums are deleted outright.
+discard_settings() {
+    as_music_user "$PYTHON" - <<'PY'
+import os
+import beets
+
+c = beets.config
+d = c["discard_weak"]
+
+def get(key, default):
+    return d[key].get() if d[key].exists() else default
+
+plugins = c["plugins"].as_str_seq() if c["plugins"].exists() else []
+if "discard_weak" in plugins and get("enabled", False):
+    log = get("log", "") or os.path.join(c.config_dir(), "discarded.log")
+    print("%s\t%s" % (os.path.expanduser(log),
+                      os.path.expanduser(get("dest", "") or "")))
+PY
 }
 
 scan() {
@@ -292,15 +488,33 @@ as_music_user timeout -k 30 "$WLG_TIMEOUT" "$PYTHON" "$WLG" \
     "${wlg_args[@]}" "$INBOX" < /dev/null || { wlg_rc=$?; wlg_ok=0; }
 took "genre tagging" "$t0"
 if (( ! wlg_ok )); then
-    (( wlg_rc == 124 )) &&
-        warn "whatlastgenre hit the $WLG_TIMEOUT ceiling and was killed"
+    ceiling_warning "$wlg_rc" whatlastgenre "$WLG_TIMEOUT" || true
     (( ABORT_ON_TAG_FAILURE )) &&
         die "whatlastgenre failed - nothing imported, files left in the inbox"
     warn "whatlastgenre failed - importing anyway, genres may be missing"
 fi
 
+# What discard_weak does during the import is measured the way the inbox is:
+# its log's size and its dest's contents now, compared with after the import.
+discard_log=""
+discard_dest=""
+if discard_conf="$(discard_settings)"; then
+    IFS=$'\t' read -r discard_log discard_dest <<< "$discard_conf" || true
+else
+    warn "could not read discard_weak's settings from the beets config -" \
+         "its discards will be counted as imported"
+fi
+if [[ -n "$discard_log" ]]; then
+    discard_offset="$(stat -c %s -- "$discard_log" 2>/dev/null || echo 0)"
+    read -r dest_tracks _ dest_bytes < <(survey "$discard_dest")
+    log "discard_weak is on - log $discard_log, dest ${discard_dest:-(none: deletes outright)}"
+fi
+
 log "Importing into beets ..."
 t0=$SECONDS
+# Pre-created and chowned so beets can append to it as $MUSIC_USER even when
+# $SKIP_LOG_DIR itself belongs to root.
+install -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0644 /dev/null "$SKIPPED_LOG"
 beet_args=(import --quiet --log "$SKIPPED_LOG")
 (( DRY_RUN )) && beet_args+=(--pretend)
 if as_music_user timeout -k 30 "$IMPORT_TIMEOUT" "$BEET" \
@@ -309,11 +523,8 @@ if as_music_user timeout -k 30 "$IMPORT_TIMEOUT" "$BEET" \
 else
     beet_rc=$?
     import_ok=0
-    if (( beet_rc == 124 )); then
-        warn "beets hit the $IMPORT_TIMEOUT ceiling and was killed - inbox left as-is"
-    else
+    ceiling_warning "$beet_rc" beets "$IMPORT_TIMEOUT" ||
         warn "beets exited $beet_rc - see $SKIPPED_LOG"
-    fi
 fi
 took "beets import" "$t0"
 
@@ -327,9 +538,46 @@ fi
 # count still reflects what beets consumed.
 read -r after after_albums after_bytes < <(survey)
 imported=$(( before - after ))
-metric "imported" "$imported" \
-    "$(( before_albums - after_albums ))" \
-    "$(( before_bytes - after_bytes ))"
+imported_albums=$(( before_albums - after_albums ))
+imported_bytes=$(( before_bytes - after_bytes ))
+
+# Everything discard_weak moved out also left the inbox, so it comes off the
+# imported figures. Albums from its log (one line per album); tracks and
+# bytes from what arrived in its dest, which a deletion never reaches.
+if [[ -n "$discard_log" && -f "$discard_log" ]]; then
+    discard_lines="$(tail -c "+$(( discard_offset + 1 ))" -- "$discard_log")"
+    # `spare` / `would-spare` are the path check KEEPING an album: it parks,
+    # so it is neither a discard nor a would-discard.
+    discarded_albums="$(grep -c -v -E '^(would-|spare )' <<< "$discard_lines" || true)"
+    would_albums="$(grep -E '^would-' <<< "$discard_lines" | grep -c -v '^would-spare ' || true)"
+    [[ -n "$discard_lines" ]] || discarded_albums=0
+    if (( discarded_albums )); then
+        read -r dest_tracks_after _ dest_bytes_after < <(survey "$discard_dest")
+        discarded=$(( dest_tracks_after - dest_tracks ))
+        discarded_bytes=$(( dest_bytes_after - dest_bytes ))
+        # Clamped: a dest pruned by hand during the run would go negative.
+        (( discarded > 0 )) || discarded=0
+        (( discarded_bytes > 0 )) || discarded_bytes=0
+        metric "discarded" "$discarded" "$discarded_albums" "$discarded_bytes"
+        [[ -n "$discard_dest" ]] ||
+            log "  (deleted outright - their tracks are still counted as imported)"
+        imported=$(( imported - discarded ))
+        imported_albums=$(( imported_albums - discarded_albums ))
+        imported_bytes=$(( imported_bytes - discarded_bytes ))
+    fi
+    spared_albums="$(grep -c -E '^(would-)?spare ' <<< "$discard_lines" || true)"
+    if (( discarded_albums || would_albums || spared_albums )); then
+        log "discard_weak this run, by verdict (see $discard_log):"
+        while read -r count tag; do
+            log "  $count  $tag"
+        done < <(awk '{ print $1 }' <<< "$discard_lines" | sort | uniq -c)
+    fi
+    if (( would_albums )); then
+        say "discard_weak dry run: would have discarded $would_albums album(s); they are still in $INBOX"
+    fi
+fi
+
+metric "imported" "$imported" "$imported_albums" "$imported_bytes"
 metric "left in inbox" "$after" "$after_albums" "$after_bytes"
 
 if (( PRUNE_EMPTY_DIRS && !DRY_RUN )); then

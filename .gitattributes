@@ -17,4 +17,4 @@
 # systemd keeps a trailing \r in the value: Type=oneshot\r is an invalid type.
 *.service text eol=lf
 *.timer text eol=lf
-tools/beets-plugs/systemd/autotag.default text eol=lf
+tools/music-server-scripts/systemd/autotag.default text eol=lf

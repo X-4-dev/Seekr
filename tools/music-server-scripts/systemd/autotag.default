@@ -23,3 +23,7 @@ AUTOTAG_MAX_WAIT_H=24
 # the guard for a ship that could not use its .pn-ship+ temp. Whole minutes;
 # 0 keeps only the .filepart check.
 #AUTOTAG_SETTLE_MIN=10
+
+# How many files scrub-pn-tag.py works on at once. autotag.sh -w overrides
+# it for one run. Whole number, at least 1.
+#AUTOTAG_SCRUB_WORKERS=4
