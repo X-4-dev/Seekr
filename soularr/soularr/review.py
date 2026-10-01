@@ -142,7 +142,7 @@ def resolve_candidates(entries, needs_review_dir):
 # --------------------------------------------------------------------------- #
 # Verdict telemetry (--summary)
 #
-# The `soularr_verdict` beets plugin (soularr/beets/pluginpath/soularr_verdict.py)
+# The `soularr_verdict` beets plugin (tools/beets-plugs/soularr_verdict.py)
 # records one JSON line per album beets decides on, INCLUDING the ones it imported
 # — those are the denominator for the auto-import rate. These helpers read that
 # back and partition the parked albums into the classes that want different fixes.

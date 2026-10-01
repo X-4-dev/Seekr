@@ -32,7 +32,7 @@ pytestmark = pytest.mark.beets_subprocess
 
 _PLUGINPATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "beets", "pluginpath",
+    "..", "tools", "beets-plugs",
 )
 
 _FAKESRC = '''

@@ -1675,7 +1675,7 @@ class TestNoDiscardSentinel:
         import sys
         sys.path.insert(0, os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "beets", "pluginpath"))
+            "..", "tools", "beets-plugs"))
         import discard_weak
         assert s.NO_DISCARD_SENTINEL == discard_weak.SENTINEL
 

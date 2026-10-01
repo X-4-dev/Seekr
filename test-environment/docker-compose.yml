@@ -94,6 +94,9 @@ services:
     build:
       context: ../soularr
       dockerfile: Dockerfile
+      # The beets plugins the Dockerfile copies into /app/beets/pluginpath.
+      additional_contexts:
+        beets-plugs: ../tools/beets-plugs
       args:
         # Stamped by start-test-env.sh; shows on /api/status (else "unknown").
         SOULARR_VERSION: ${SOULARR_VERSION:-}
@@ -216,6 +219,9 @@ services:
     build:
       context: ../soularr
       dockerfile: Dockerfile
+      # The beets plugins the Dockerfile copies into /app/beets/pluginpath.
+      additional_contexts:
+        beets-plugs: ../tools/beets-plugs
       args:
         # Stamped by start-test-env.sh; shows on /api/status (else "unknown").
         SOULARR_VERSION: ${SOULARR_VERSION:-}

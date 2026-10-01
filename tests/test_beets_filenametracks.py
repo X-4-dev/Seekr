@@ -1,4 +1,4 @@
-"""filenametracks (soularr/beets/pluginpath/filenametracks.py): track numbers and titles
+"""filenametracks (tools/beets-plugs/filenametracks.py): track numbers and titles
 from filenames, for downloads that carry neither in their tags.
 
 With no track number and no title, beets tells an album's tracks apart by length alone,
@@ -34,8 +34,7 @@ mediafile = pytest.importorskip("mediafile")
 from beets import library  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
-PLUGIN = REPO / "soularr" / "beets" / "pluginpath" / "filenametracks.py"
-SERVER_COPY = REPO / "tools" / "beets-plugs" / "filenametracks.py"
+PLUGIN = REPO / "tools" / "beets-plugs" / "filenametracks.py"
 SOULARR_CONFIG = REPO / "soularr" / "beets" / "config.yaml"
 
 # Maria McKee - High Dive (MusicBrainz 9ede9440-d062-4639-be30-3a293f92f1f6), with the
@@ -295,12 +294,6 @@ def test_real_import_scores_a_prefixed_album_like_a_plain_one(tmp_path):
     assert fromfilename_only < plain
     assert both == plain
     assert _swapped(stored, PREFIX) == []
-
-
-def test_the_music_server_copy_is_the_soularr_plugin():
-    # One plugin, two deploy targets: tools/beets-plugs/ is copied to the music server,
-    # soularr/beets/pluginpath/ ships in the image.
-    assert SERVER_COPY.read_bytes() == PLUGIN.read_bytes()
 
 
 def test_soularr_loads_the_plugin_before_fromfilename():

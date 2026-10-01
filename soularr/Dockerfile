@@ -22,6 +22,17 @@ COPY soularr/ ./soularr/
 # the image here; run.sh seeds it into BEETSDIR (/data/beets) on first boot so it
 # persists on the mounted volume and stays operator-editable.
 COPY beets/ ./beets/
+# The beets plugins config.yaml loads from `pluginpath: [/app/beets/pluginpath]`.
+# They live in the seekr repo's tools/beets-plugs/ (shared with the music server's
+# beets install), outside this build context, so the build must be given that
+# directory as the named context `beets-plugs`:
+#   docker build --build-context beets-plugs=../tools/beets-plugs .
+# (build_soularr.sh and test-environment/docker-compose.yml both do). Without it
+# the COPY fails trying to pull an image called beets-plugs. Listed by name: a
+# plugin config.yaml enables must be added here, or beets fails at startup.
+COPY --from=beets-plugs \
+    discard_weak.py filenametracks.py indexedpaths.py lyrics.py soularr_verdict.py \
+    ./beets/pluginpath/
 COPY run.sh ./
 # `import-missing` is a PATH alias for `python -m soularr.review` — the manual
 # needs-review importer — so operators can run `docker exec -it soularr import-missing`.

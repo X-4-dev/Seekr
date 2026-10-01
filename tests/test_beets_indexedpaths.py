@@ -1,4 +1,4 @@
-"""indexedpaths (soularr/beets/pluginpath/indexedpaths.py) against a real beets Library.
+"""indexedpaths (tools/beets-plugs/indexedpaths.py) against a real beets Library.
 
 beets' `PathQuery` SQL, `(path = ?) || (substr(path, 1, ?) = ?)`, cannot use an index,
 so every path lookup is a full scan of `items`, twice (the row query and the
@@ -35,8 +35,7 @@ from beets.importer import Action, ImportTask  # noqa: E402
 from beets.plugins import BeetsPlugin  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
-PLUGIN = REPO / "soularr" / "beets" / "pluginpath" / "indexedpaths.py"
-SERVER_COPY = REPO / "tools" / "beets-plugs" / "indexedpaths.py"
+PLUGIN = REPO / "tools" / "beets-plugs" / "indexedpaths.py"
 SOULARR_CONFIG = REPO / "soularr" / "beets" / "config.yaml"
 
 
@@ -346,12 +345,6 @@ def test_a_real_reimport_replaces_the_tracks_exactly_as_beets_does(tmp_path):
     assert "idx_items_path" in ours[2]
     assert len(ours[0]) == 3 and ours[1] == 1, ours  # replaced, not added again
     assert ours[:2] == theirs[:2]
-
-
-def test_the_music_server_copy_is_the_soularr_plugin():
-    # One plugin, two deploy targets: tools/beets-plugs/ is copied to the music server,
-    # soularr/beets/pluginpath/ ships in the image.
-    assert SERVER_COPY.read_bytes() == PLUGIN.read_bytes()
 
 
 def test_soularr_loads_the_plugin():

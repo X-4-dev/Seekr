@@ -1,4 +1,4 @@
-"""Tests for the beets verdict-telemetry plugin (beets/pluginpath/soularr_verdict.py).
+"""Tests for the beets verdict-telemetry plugin (tools/beets-plugs/soularr_verdict.py).
 
 The plugin runs inside the `beet` process, so it lives outside the soularr package
 and imports nothing from it. Tests reach it by putting its pluginpath directory on
@@ -9,12 +9,13 @@ No real beets import session is ever constructed: `build_record` takes a
 task-shaped object, so SimpleNamespace fakes exercise it fully.
 """
 import os
+import re
 import sys
 from types import SimpleNamespace
 
 _PLUGINPATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "beets", "pluginpath",
+    "..", "tools", "beets-plugs",
 )
 sys.path.insert(0, _PLUGINPATH)
 
@@ -307,9 +308,20 @@ class TestBakedConfig:
     names must be the directory the plugin actually ships in. Getting either wrong
     is silent: beets loads fine and simply records nothing."""
 
+    _SOULARR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
     def _config_text(self):
-        path = os.path.join(os.path.dirname(_PLUGINPATH), "config.yaml")
+        path = os.path.join(self._SOULARR, "beets", "config.yaml")
         return open(path, encoding="utf-8").read()
+
+    def _image_plugins(self):
+        """The file names the Dockerfile copies from tools/beets-plugs/."""
+        text = open(os.path.join(self._SOULARR, "Dockerfile"), encoding="utf-8").read()
+        copy = re.search(r"^COPY --from=beets-plugs((?:.*\\\n)*.*)$", text, re.M)
+        assert copy, "Dockerfile no longer copies from the beets-plugs context"
+        words = copy.group(1).replace("\\\n", " ").split()
+        assert words[-1] == "./beets/pluginpath/"
+        return words[:-1]
 
     def test_plugin_is_listed(self):
         plugins_line = next(
@@ -320,6 +332,23 @@ class TestBakedConfig:
 
     def test_pluginpath_points_at_the_shipped_directory(self):
         assert "pluginpath: [/app/beets/pluginpath]" in self._config_text()
-        # /app/beets/ is `beets/` copied wholesale by the Dockerfile, so the
-        # in-image path resolves to this repo's beets/pluginpath.
-        assert os.path.isfile(os.path.join(_PLUGINPATH, "soularr_verdict.py"))
+        # The Dockerfile fills /app/beets/pluginpath from tools/beets-plugs/.
+        assert "soularr_verdict.py" in self._image_plugins()
+
+    def test_image_ships_every_enabled_repo_plugin(self):
+        # The COPY list is by name. A plugin enabled in config.yaml that lives in
+        # tools/beets-plugs/ but is missing from it builds fine and then fails every
+        # beet run with "unable to load plugin" (or, for lyrics, silently loads
+        # beets' stock plugin instead of the fork).
+        plugins_line = next(
+            line for line in self._config_text().splitlines()
+            if line.startswith("plugins:")
+        )
+        ours = [name for name in plugins_line.split()[1:]
+                if os.path.isfile(os.path.join(_PLUGINPATH, name + ".py"))]
+        assert "soularr_verdict" in ours and "lyrics" in ours
+        shipped = self._image_plugins()
+        assert [n for n in ours if n + ".py" not in shipped] == []
+        # And the build can't fail on a file that isn't there.
+        assert [f for f in shipped
+                if not os.path.isfile(os.path.join(_PLUGINPATH, f))] == []

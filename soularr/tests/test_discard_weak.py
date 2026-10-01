@@ -1,4 +1,4 @@
-"""Tests for the discard_weak beets plugin (beets/pluginpath/discard_weak.py).
+"""Tests for the discard_weak beets plugin (tools/beets-plugs/discard_weak.py).
 
 The plugin runs inside the `beet` process, so it lives outside the soularr
 package and imports nothing from it. Tests reach it by putting its pluginpath
@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 _PLUGINPATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "beets", "pluginpath",
+    "..", "tools", "beets-plugs",
 )
 sys.path.insert(0, _PLUGINPATH)
 

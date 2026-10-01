@@ -1727,7 +1727,7 @@ class TestAssignDiscards:
         import."""
         plugin_dir = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "beets", "pluginpath")
+            "..", "tools", "beets-plugs")
         sys.path.insert(0, plugin_dir)
         try:
             import discard_weak

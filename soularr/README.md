@@ -1084,7 +1084,7 @@ beets' import log tags every album it declines `skip`, which covers three very
 different problems: it found no candidate at all, it found the right release and
 rejected it over a track-count difference, or it found the right release and the
 per-track distance was still too high. The `soularr_verdict` beets plugin
-(`beets/pluginpath/soularr_verdict.py`) records what beets actually decided —
+(`../tools/beets-plugs/soularr_verdict.py`) records what beets actually decided —
 what it read from the files' tags, what candidates it found, each candidate's
 distance and applied penalties — as one JSON line per album in
 `<beets_config_dir>/verdicts.jsonl`. Every album is recorded, including the ones
@@ -1132,7 +1132,7 @@ and its SQL for that can never use an index: each track is a full scan of the
 library, while beets holds its only database lock. When the library is a copy of
 the music server's (720k tracks), that is ~1.8s per track, measured on the music
 server's own imports. The `indexedpaths` plugin
-(`beets/pluginpath/indexedpaths.py`) rewrites beets' path query to the same meaning
+(`../tools/beets-plugs/indexedpaths.py`) rewrites beets' path query to the same meaning
 in a form SQLite answers from an index, and creates `idx_items_path` whenever the
 library opens. A copied-in library that already has an index on `path` keeps it.
 It changes no matching behaviour, and if the index cannot be built it logs a
@@ -1152,7 +1152,7 @@ Dive: 8 of 14 tracks, swapped in pairs). beets' own `fromfilename` reads
 `01 - Title.flac` but not `Artist - Album - 01 - Title.flac`: it assigns those
 tracks correctly but scores the album 51.5% instead of 82.4%, enough to park it.
 
-The `filenametracks` plugin (`beets/pluginpath/filenametracks.py`) finds the track
+The `filenametracks` plugin (`../tools/beets-plugs/filenametracks.py`) finds the track
 number column shared by every filename in the album — after identical leading text,
 such as nothing or `Artist - Album - ` — and fills only a track number of 0 and an
 empty title (or one that is the whole filename). If any filename does not fit, or

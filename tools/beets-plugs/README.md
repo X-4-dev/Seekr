@@ -1,20 +1,29 @@
-# beets plugins for the music server
+# beets plugins
 
-Plugins for the music server's own beets install (not Soularr's). Deploy them by
-copying into the install's `pluginpath` directory and listing them in `plugins:`.
+Every beets plugin in the repo lives here, for two deploy targets:
 
-- The lyrics fork now lives in **`soularr/beets/pluginpath/lyrics.py`** (one copy,
-  shipped in Soularr's image, which fetches lyrics as each album imports so they
-  arrive in the tags). For the music server, copy that same file into its
-  `pluginpath`. Fork of beets' lyrics plugin (upstream 2.14.1): adds threaded
+- **Soularr's image.** `soularr/Dockerfile` copies the plugins Soularr enables
+  (`discard_weak`, `filenametracks`, `indexedpaths`, `lyrics`, `soularr_verdict`)
+  into `/app/beets/pluginpath/` by name. This directory is outside Soularr's build
+  context, so builds pass it as the named context `beets-plugs`
+  (`build_soularr.sh` and `test-environment/docker-compose.yml` do). A plugin
+  added to `soularr/beets/config.yaml`'s `plugins:` must also be added to that
+  `COPY` line; `soularr/tests/test_beets_verdict.py` fails if it isn't.
+- **The music server's own beets install.** Deploy by copying into the install's
+  `pluginpath` directory and listing them in `plugins:`.
+
+- `lyrics.py`: the lyrics fork, used by both (Soularr fetches lyrics as each album
+  imports so they arrive in the tags). Fork of beets' lyrics plugin (upstream
+  2.14.1): adds threaded
   `beet lyrics -t N`, a skip file (`-s`), a write-error log (`-e`), a per-backend
   circuit breaker, multi-key Genius, the `proxy` option, and keeps instrumentals
   as `[Instrumental]`. It shadows the bundled plugin, so it must be in
   `pluginpath`. Tests: `tests/test_beets_lyrics.py` (run with the repo `.venv`).
+- `soularr_verdict.py`: Soularr only. Records one JSON line per album beets
+  decides on, for `import-missing --summary`. Tests:
+  `soularr/tests/test_beets_verdict.py`.
 - `discard_weak.py`: moves (or deletes) albums beets could not usefully match
-  instead of leaving them parked. The master copy is
-  **`soularr/beets/pluginpath/discard_weak.py`**, shipped in Soularr's image; the
-  copy here is kept byte-identical for deploying to the music server. See
+  instead of leaving them parked. Used by both. See
   [Deploying `discard_weak`](#deploying-discard_weak) below — Soularr configures
   it from `config.ini`, the music server by hand. Tests:
   `soularr/tests/test_discard_weak.py` and
@@ -25,9 +34,7 @@ copying into the install's `pluginpath` directory and listing them in `plugins:`
   Tests: `tests/test_beettiming.py`.
 - `indexedpaths.py`: stops beets doing a full scan of the library for every path
   lookup, including one per track it imports, which beettiming measured as the
-  import bottleneck (1.8s per track on the music server). The master copy is
-  **`soularr/beets/pluginpath/indexedpaths.py`**, shipped in Soularr's image; the
-  copy here is byte-identical (a test enforces it). See
+  import bottleneck (1.8s per track on the music server). Used by both. See
   [Deploying `indexedpaths`](#deploying-indexedpaths) below.
   Tests: `tests/test_beets_indexedpaths.py`.
 - `discogspacer.py`: keeps beets' Discogs requests inside Discogs' 60-a-minute
@@ -36,9 +43,7 @@ copying into the install's `pluginpath` directory and listing them in `plugins:`
   [Deploying `discogspacer`](#deploying-discogspacer) below.
   Tests: `tests/test_beets_discogspacer.py`.
 - `filenametracks.py`: fills in missing track numbers and titles from filenames,
-  so beets stops swapping untagged tracks of similar length. The master copy is
-  **`soularr/beets/pluginpath/filenametracks.py`**, shipped in Soularr's image; the
-  copy here is byte-identical (a test enforces it). See
+  so beets stops swapping untagged tracks of similar length. Used by both. See
   [Deploying `filenametracks`](#deploying-filenametracks) below.
   Tests: `tests/test_beets_filenametracks.py`.
 - `music-server-beets-config.yml`: copy of the server's config (tokens redacted).
@@ -393,9 +398,9 @@ every other plugin exists to be wrapped, and each hook is installed inside its o
 `try`, so one that a future beets renames costs that span kind and nothing else.
 It is written for beets 2.12.0 and verified on 2.14.1.
 
-To profile a **Soularr** stack instead, put `beettiming.py` in
-`soularr/beets/pluginpath/` (the Dockerfile copies `beets/` whole, so no COPY-list
-change is needed) and add `beettiming` to each stack's **persisted**
+To profile a **Soularr** stack instead, add `beettiming.py` to the
+`COPY --from=beets-plugs` list in `soularr/Dockerfile`, rebuild, and add
+`beettiming` to each stack's **persisted**
 `/data/beets/config.yaml` — not the image copy, which is seeded once and never
 reconciled. It then writes `/data/beets/beettiming.jsonl`. Not done on any stack
 yet.
