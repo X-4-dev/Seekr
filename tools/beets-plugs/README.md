@@ -17,21 +17,44 @@ Every beets plugin in the repo lives here, for two deploy targets:
   2.14.1): adds threaded
   `beet lyrics -t N`, a skip file (`-s`; only `not_found` items, so `failed`
   ones are retried; `--skip-file ''` ignores a configured one for a run,
-  `--reset-skips` clears it), a write-error log (`-e`), a per-item
+  `--reset-skips` clears it), a write-error log (`-e`, or `lyrics.error_log`), a
+  per-item
   log (`--log-file`, or `lyrics.log_file`: one TSV row per item with time,
   status, source, item id, path, URL, detail; appended, header written once.
   Status is `found`, `instrumental`, `not_found` (every source answered
-  "none"), `failed` (not found while a source errored, ran out of time or was
-  cooling down; found but the tag write failed; or any other error on that
-  item, which no longer stops the run; `detail` says which, credentials
-  masked, capped at 300 chars), `rewritten`, `present` or `kept_synced`
-  (with a source: unsynced lyrics found and not stored over synced ones). A
+  "none"), `failed` (not found while a source errored, ran out of time, was
+  cooling down or could not be asked: Genius pausing itself, no usable key;
+  found but the tag write failed; or any other error on that item, which no
+  longer stops the run; `detail` says which, credentials masked, capped at 300
+  chars), `rewritten`, `present` or `kept_synced` (with a source: unsynced
+  lyrics found and not stored over synced ones). When a source answered,
+  `detail` starts with what it matched, e.g. `matched Radiohead - Creep (238s)
+  via ytmusic` (the provider is lrcmux's), to audit against the item's tags. A
   failed tag write sets `lyrics_write_failed`; the next `beet lyrics -w`
   picks those items up and writes the stored lyrics without refetching
   (`rewritten`)), a per-backend
   circuit breaker, multi-key Genius, the `proxy` option, and keeps instrumentals
-  as `[Instrumental]`. It shadows the bundled plugin, so it must be in
+  as `[Instrumental]`. The three file options take `~`. `beet lyrics` refuses to
+  run with no usable source (a typo in `sources` used to mark every track
+  `not_found`), and on the threaded path commits about once a second rather
+  than once per track. It shadows the bundled plugin, so it must be in
   `pluginpath`. Tests: `tests/test_beets_lyrics.py` (run with the repo `.venv`).
+
+  How it decides a source's answer is the track (2026-10-01): every source's
+  artist and title must be within `dist_thresh`, where the artist may be just
+  the main artist of "A & B" / "A feat. B". lrcmux is asked for its `json`
+  format, which names the track it resolved the query to, so its answers are
+  checked on name and on length (within 5%) like LRCLib's; lrcmux's own
+  "instrumental" is not trusted alone (it calls Sigur Rós' "Hoppípolla" one).
+  An instrumental version ("Song (Instrumental)", "(Inst.)", "(Off Vocal)")
+  is searched only under that title and takes only an explicit instrumental
+  answer, never lyrics: LRCLib's entries for such versions often carry the
+  vocal song's lyrics at the same length. A song never takes an answer for
+  its instrumental version, and on LRCLib an entry with lyrics beats one
+  flagged instrumental. With `proxy` set, local hosts (loopback, private and
+  tailnet IPs, names without a dot or ending `.lan`/`.local`/`.internal`/
+  `.ts.net`, and `NO_PROXY`) are still asked directly, so a local LRCLIB mirror
+  works alongside the rotator.
 - `soularr_verdict.py`: Soularr only. Records one JSON line per album beets
   decides on, for `import-missing --summary`. Tests:
   `soularr/tests/test_beets_verdict.py`.
@@ -98,9 +121,11 @@ The fork needs beets core >= 2.13. Do these steps in order.
    migrations happen then and not at the start of a long import.
 
 4. **Config** (`lyrics:` section): `sources` must say `lrclib`, not `irclib`,
-   or lyrics does nothing. Add `proxy: http://100.64.10.14:3128` to send every
-   lyrics request through the rotator. Genius uses it too unless
-   `genius_proxy` is set.
+   or lyrics does nothing (`beet lyrics` now refuses to run with no usable
+   source, and warns about unknown names). Add `proxy: http://100.64.10.14:3128`
+   to send every lyrics request through the rotator. Genius uses it too unless
+   `genius_proxy` is set. A local LRCLIB mirror (`lrclib.url`) is reached
+   directly even then.
 
 ## Deploying `discard_weak`
 

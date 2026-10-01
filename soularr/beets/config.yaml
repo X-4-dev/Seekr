@@ -157,13 +157,14 @@ lyrics:
     # Other options of the fork, at their defaults:
     # threads: 1                       # `beet lyrics` only; the flag still wins
     # skip_file:                       # `beet lyrics` only; confirmed misses go here, skipped next run
-    # log_file:                        # `beet lyrics` only; one TSV line per item: status, source, path, why failed
+    # log_file:                        # `beet lyrics` only; one TSV line per item: status, source, path, what matched / why failed
+    # error_log:                       # `beet lyrics` only; files whose tag write failed
     # lrclib:
     #     url: https://lrclib.net/api  # or a local mirror, http://<host>:3300/api
     # lrcmux:
     #     url: https://api.lrcmux.dev
     #     sources: []                  # upstreams lrcmux should ask; [] = its own choice
-    # proxy:                           # HTTP(S) proxy for every lyrics source
+    # proxy:                           # HTTP(S) proxy for every lyrics source; local hosts (a mirror) are still asked directly
     # Genius, when listed in `sources`: a key, or a file of keys one per line (the
     # file wins, and its clients are rotated), and its own proxy (else `proxy`).
     # genius_api_key:
