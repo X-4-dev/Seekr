@@ -925,6 +925,22 @@ class UnchangedStubTest(_TreeTest):
         self.assertIsInstance(back["Kid A"].signature, tuple)
         self.assertEqual(back["Kid A"].signature, sig)
 
+    def test_a_stub_ships_only_its_identity(self):
+        """Every empty key a stub carried cost ~400 bytes per album on the
+        wire for nothing. The deserialiser .get()s all of them -- an older
+        server's too -- so a stub ships only what it has."""
+        sig = self._two_albums()
+        _albums, _calls, inv = self._inventory(
+            {"Radiohead/Kid A (2000)": sig})
+        payload = collectioninv.inventory_to_json(inv)
+        stub = next(a for a in payload["albums"] if a.get("unchanged"))
+        self.assertEqual(set(stub),
+                         {"title", "year", "reldir", "signature", "unchanged"})
+        back = collectioninv.inventory_from_json(payload)
+        restored = next(a for a in back.albums if a.unchanged)
+        expected = next(a for a in inv.albums if a.unchanged)
+        self.assertEqual(restored, expected)
+
     def test_an_old_payload_without_the_flag_is_not_a_stub(self):
         back = collectioninv.inventory_from_json({
             "version": 2, "reldir": "A", "name": "A",

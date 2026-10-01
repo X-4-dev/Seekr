@@ -1022,27 +1022,38 @@ def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
     )
 
 
+def _album_to_json(a: AlbumObservation) -> dict:
+    identity = {
+        "title": a.title, "year": a.year, "reldir": a.reldir,
+        "signature": list(a.signature) if a.signature else None,
+    }
+    if a.unchanged:
+        # A stub ships ONLY its identity. Every other key would be empty,
+        # and spelling the empties out was ~400 bytes per album -- most of a
+        # no-change incremental scan's traffic. inventory_from_json .get()s
+        # all of them, in this version and every older one; `title` and
+        # `reldir` are the only keys it indexes outright.
+        return {**identity, "unchanged": True}
+    return {
+        **identity,
+        "artist_ids": a.artist_ids,
+        "mb_release_group_ids": a.mb_release_group_ids,
+        "tag_album_ids": a.tag_album_ids,
+        "genres": a.genres, "is_compilation": a.is_compilation,
+        "barcode": a.barcode, "catalognum": a.catalognum,
+        "label": a.label, "isrc": a.isrc,
+        "track_titles": a.track_titles,
+        "track_durations": a.track_durations,
+        "track_tags": [list(t) for t in a.track_tags],
+        "files": [list(f) for f in a.files],
+        "unchanged": False,
+    }
+
+
 def inventory_to_json(inv: ArtistInventory) -> dict:
     return {
         "version": inv.version, "reldir": inv.reldir, "name": inv.name,
-        "albums": [
-            {
-                "title": a.title, "year": a.year, "reldir": a.reldir,
-                "signature": list(a.signature) if a.signature else None,
-                "artist_ids": a.artist_ids,
-                "mb_release_group_ids": a.mb_release_group_ids,
-                "tag_album_ids": a.tag_album_ids,
-                "genres": a.genres, "is_compilation": a.is_compilation,
-                "barcode": a.barcode, "catalognum": a.catalognum,
-                "label": a.label, "isrc": a.isrc,
-                "track_titles": a.track_titles,
-                "track_durations": a.track_durations,
-                "track_tags": [list(t) for t in a.track_tags],
-                "files": [list(f) for f in a.files],
-                "unchanged": a.unchanged,
-            }
-            for a in inv.albums
-        ],
+        "albums": [_album_to_json(a) for a in inv.albums],
     }
 
 
