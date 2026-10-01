@@ -37,6 +37,7 @@ import ssl
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from http import HTTPStatus
 from pathlib import Path
 
@@ -334,6 +335,37 @@ LOG: list[tuple[int, str]] = []  # (exit id, path) per request at the origin
 CONNECTS: list[int] = []
 
 
+#: How long a trickling response keeps going before the server gives up. Long
+#: enough that a client without a deadline visibly overruns the budget, short
+#: enough that a regression fails in seconds instead of hanging the suite.
+TRICKLE_FOR = 6.0
+
+
+def trickle(handler):
+    """Answer with a byte every 0.2s, so no read ever times out.
+
+    ``/head`` trickles header lines (the status line is complete, the header
+    block never ends); anything else sends full headers and trickles the body.
+    """
+    end = time.monotonic() + TRICKLE_FOR
+    try:
+        if handler.path.endswith("/head"):
+            handler.wfile.write(b"HTTP/1.1 200 OK\r\n")
+            line = b"X-Slow: 1\r\n"
+        else:
+            handler.send_response(200)
+            handler.send_header("Content-Length", "100000")
+            handler.end_headers()
+            line = b"x"
+        while time.monotonic() < end:
+            handler.wfile.write(line)
+            handler.wfile.flush()
+            time.sleep(0.2)
+    except OSError:
+        pass  # the client hung up: what a deadline should do
+    handler.close_connection = True
+
+
 class _Origin(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -343,6 +375,8 @@ class _Origin(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         exit_id = PORT_TO_EXIT.get(self.client_address[1], 0)
         LOG.append((exit_id, self.path))
+        if self.path.startswith("/trickle"):
+            return trickle(self)
         if exit_id in BLOCKED:
             body, status = b"slow down", BLOCK_STATUS[0]
         else:
@@ -475,6 +509,18 @@ class TestProxy:
             backend.get_json(f"{origin}/always")
         exits = [e for e, p in LOG if p == "/always"]
         assert len(exits) == 4 and len(set(exits)) == 4, exits
+
+    def test_a_trickling_response_stops_at_the_track_budget(
+        self, lib, lyrics, rotator
+    ):
+        # The production shape: TLS inside a CONNECT tunnel. Each byte resets
+        # the read timeout, so only a deadline on the whole request ends it.
+        origin, proxy, ca = rotator
+        backend = self.backend(lyrics, proxy, ca)
+        start = time.monotonic()
+        with item_budget(lyrics, 0.5), pytest.raises(lyrics.ItemBudgetSpent):
+            backend.get_text(f"{origin}/trickle")
+        assert time.monotonic() - start < 2.5
 
     def test_threads_spread_over_exits(self, lib, lyrics, rotator):
         origin, proxy, ca = rotator
@@ -894,6 +940,147 @@ def test_the_budget_is_per_thread(lib, lyrics):
         t.start()
         t.join()
     assert inner == [False]  # another worker's deadline is not this thread's
+
+
+@contextmanager
+def item_budget(lyrics, seconds):
+    """Run the body as one track with ``seconds`` of lyrics budget."""
+    config["lyrics"]["per_item_timeout"] = seconds
+    with lyrics.LyricsPlugin().item_budget():
+        yield
+
+
+class _Trickle(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        trickle(self)
+
+
+@pytest.fixture(scope="module")
+def trickler():
+    """A plain-HTTP server whose every response trickles (see ``trickle``)."""
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Trickle)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+
+
+@pytest.mark.parametrize("phase", ["head", "body"])
+def test_a_trickling_response_stops_at_the_track_budget(
+    lib, lyrics, trickler, phase
+):
+    plugin = lyrics.LyricsPlugin()
+    backend = lyrics.LRCLib(plugin.config, plugin._log)
+    start = time.monotonic()
+    with item_budget(lyrics, 0.5), pytest.raises(lyrics.ItemBudgetSpent):
+        backend.get_text(f"{trickler}/{phase}")
+    assert time.monotonic() - start < 2.5
+
+
+def test_a_request_after_the_budget_is_never_sent(lib, lyrics, trickler):
+    plugin = lyrics.LyricsPlugin()
+    backend = lyrics.LRCLib(plugin.config, plugin._log)
+    with item_budget(lyrics, 0.01):
+        time.sleep(0.05)
+        start = time.monotonic()
+        with pytest.raises(lyrics.ItemBudgetSpent):
+            backend.get_text(f"{trickler}/body")
+    assert time.monotonic() - start < 0.5
+
+
+def test_without_a_budget_requests_are_untouched(lib, lyrics, requests_mock):
+    # Outside a track (or with per_item_timeout: 0) nothing is cut short.
+    requests_mock.get("https://lrclib.net/x", text="ok")
+    plugin = lyrics.LyricsPlugin()
+    assert lyrics.LRCLib(plugin.config, plugin._log).get_text(
+        "https://lrclib.net/x") == "ok"
+
+
+def test_a_genius_client_connection_stops_at_the_track_budget(
+    lib, lyrics, trickler
+):
+    pytest.importorskip("lyricsgenius")
+    client = make_genius(lyrics, proxied=False)._make_client("k" * 64)
+    start = time.monotonic()
+    with item_budget(lyrics, 0.5), pytest.raises(requests.exceptions.Timeout):
+        client._session.get(f"{trickler}/body", timeout=15)
+    assert time.monotonic() - start < 2.5
+
+
+def test_running_out_of_time_is_not_the_sources_fault(lib, lyrics):
+    # The budget a source runs out of may have been spent by the sources
+    # before it; parking it for that would punish the wrong one.
+    class OutOfTime(SlowBackend):
+        name = "late"
+
+        def fetch(self, *args):
+            self.calls += 1
+            raise lyrics.ItemBudgetSpent("out of time")
+
+    late = OutOfTime(0)
+    plugin = plugin_with(lyrics, [late])
+    for _ in range(plugin.BACKEND_ERROR_THRESHOLD + 1):
+        assert plugin.get_lyrics("artist", "title", "album", 100) is None
+    assert late.calls == plugin.BACKEND_ERROR_THRESHOLD + 1
+    assert not plugin._backend_on_cooldown("late")
+
+
+class SlowGeniusClient(FakeGeniusClient):
+    """A Genius client whose every search takes ``delay`` seconds first."""
+
+    def __init__(self, name, outcomes=(), delay=0.1):
+        super().__init__(name, outcomes)
+        self.delay = delay
+
+    def search_song(self, title, artist):
+        time.sleep(self.delay)
+        return super().search_song(title, artist)
+
+
+class TestGeniusBudget:
+    def test_rotations_stop_at_the_track_budget(self, lib, lyrics):
+        c = SlowGeniusClient("a", [challenge(lyrics)] * 50)
+        g = make_genius(lyrics, [c], genius_rotations=40)
+        with item_budget(lyrics, 0.25):
+            assert g.fetch("artist", "title") is None
+        assert c.calls <= 4  # ~0.25s / 0.1s, not 1 + 40
+
+    def test_a_track_cut_short_is_not_a_failed_item(self, lib, lyrics):
+        # It never tried all its exits, so it says nothing about whether
+        # Genius is refusing them: no streak, no pause.
+        c = SlowGeniusClient("a", [challenge(lyrics)] * 500)
+        g = make_genius(lyrics, [c], genius_rotations=40)
+        for _ in range(g.EXHAUSTED_STREAK + g.THREAD_GIVE_UP_STREAK):
+            with item_budget(lyrics, 0.15):
+                g.fetch("artist", "title")
+        assert g._exhausted_streak == 0
+        assert g._thread_paused_until == {}
+        assert g._blocked_until == 0.0
+
+    def test_no_other_key_after_the_budget(self, lib, lyrics):
+        slow = SlowGeniusClient(
+            "slow", [requests.exceptions.ConnectionError("reset")], delay=0.3)
+        other = FakeGeniusClient("other")
+        g = make_genius(lyrics, [slow, other])
+        g._genius_counter = itertools.count(0)  # this thread takes "slow"
+        with item_budget(lyrics, 0.2):
+            assert g.fetch("artist", "title") is None
+        assert other.calls == 0
+
+    def test_never_waits_for_a_key_past_the_budget(self, lib, lyrics):
+        c = FakeGeniusClient("a")
+        g = make_genius(lyrics, [c])
+        g._client_cooldown[id(c)] = time.monotonic() + 3  # all keys resting
+        start = time.monotonic()
+        with item_budget(lyrics, 0.2):
+            assert g.fetch("artist", "title") is None
+        assert time.monotonic() - start < 1
+        assert c.calls == 0
 
 
 def test_a_dead_source_is_parked_after_three_tracks(lib, lyrics):

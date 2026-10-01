@@ -20,6 +20,7 @@ import json
 import math
 import os
 import re
+import socket
 import sqlite3
 import textwrap
 import threading
@@ -38,6 +39,8 @@ import requests
 from bs4 import BeautifulSoup
 from confuse import Optional
 from unidecode import unidecode
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
 from urllib3.util.retry import Retry
 from beets import plugins, ui
 from beets.autotag import string_dist
@@ -192,6 +195,139 @@ class LyricsSession(TimeoutAndRetrySession):
     #: HTTP(S) proxy for every request on this session (the ``proxy``
     #: option), set by :class:`LyricsPlugin` before any session is created.
     proxy_url: ClassVar[str | None] = None
+
+
+#: Per thread: ``deadline``, the monotonic time the current track's lyrics
+#: budget ends (set by :meth:`LyricsPlugin.item_budget`, None = unbounded),
+#: and ``guard``, the :class:`_RequestDeadline` of the request in flight.
+#: Module-level so every backend's requests see the track they serve.
+_TRACK = threading.local()
+
+
+def budget_left() -> float | None:
+    """Seconds this thread's track has left for lyrics; None if unbounded."""
+    deadline = getattr(_TRACK, "deadline", None)
+    return None if deadline is None else deadline - time.monotonic()
+
+
+def _within_budget(seconds: float) -> float:
+    """``seconds``, cut to what is left of this thread's track budget."""
+    left = budget_left()
+    return seconds if left is None else max(min(seconds, left), 0.0)
+
+
+class ItemBudgetSpent(requests.exceptions.Timeout):
+    """The track ran out of lyrics time (``per_item_timeout``) mid-request."""
+
+
+class _RequestDeadline:
+    """One request's watchdog: at the track deadline, cut its connection.
+
+    A read timeout restarts with every byte, so a server that trickles its
+    headers or body holds a request open forever. Shutting the socket down
+    from the timer thread ends the blocked read at once, TLS included.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._conn = None
+        self.fired = False
+
+    def attach(self, conn) -> bool:
+        """Watch ``conn`` from now on; False if the deadline already passed."""
+        with self._lock:
+            self._conn = conn
+            return not self.fired
+
+    def fire(self) -> None:
+        with self._lock:
+            self.fired = True
+            sock = getattr(self._conn, "sock", None)
+        if sock is not None:
+            # The base-class call: SSLSocket.shutdown would also drop its
+            # SSL object under the reading thread's feet.
+            with suppress(OSError):
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+
+
+class _GuardedPool:
+    """Connection pool mixin that hands each connection to the request's
+    :class:`_RequestDeadline`, including the retries urllib3 makes inside
+    one request."""
+
+    def _get_conn(self, timeout=None):
+        conn = super()._get_conn(timeout)
+        guard = getattr(_TRACK, "guard", None)
+        if guard is not None and not guard.attach(conn):
+            self._put_conn(conn)
+            raise Urllib3TimeoutError("out of lyrics time for this track")
+        return conn
+
+
+class _GuardedHTTPPool(_GuardedPool, HTTPConnectionPool):
+    pass
+
+
+class _GuardedHTTPSPool(_GuardedPool, HTTPSConnectionPool):
+    pass
+
+
+_GUARDED_POOLS = {"http": _GuardedHTTPPool, "https": _GuardedHTTPSPool}
+
+
+class DeadlineAdapter(RateLimitAdapter):
+    """Rate-limited adapter whose requests end at the track's deadline.
+
+    Outside a track budget a request behaves exactly as before. Inside one,
+    the whole request -- connect, retries, headers and (unless streamed)
+    the body -- must finish by the deadline, else it raises
+    :class:`ItemBudgetSpent`.
+    """
+
+    def init_poolmanager(self, *args, **kwargs) -> None:
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = _GUARDED_POOLS
+
+    def proxy_manager_for(self, proxy, **kwargs):
+        manager = super().proxy_manager_for(proxy, **kwargs)
+        manager.pool_classes_by_scheme = _GUARDED_POOLS
+        return manager
+
+    def send(
+        self, request: requests.PreparedRequest, *args, **kwargs
+    ) -> requests.Response:
+        left = budget_left()
+        if left is None:
+            return super().send(request, *args, **kwargs)
+        if left <= 0:
+            raise ItemBudgetSpent(
+                f"out of lyrics time for this track ({request.url})",
+                request=request,
+            )
+        guard = _RequestDeadline()
+        timer = threading.Timer(left, guard.fire)
+        timer.daemon = True
+        _TRACK.guard = guard
+        timer.start()
+        try:
+            response = super().send(request, *args, **kwargs)
+            if not kwargs.get("stream"):
+                # Session.send reads the body after this returns; read it
+                # here instead, while the watchdog still covers it.
+                _ = response.content
+            return response
+        except Exception as exc:
+            if guard.fired:
+                raise ItemBudgetSpent(
+                    f"out of lyrics time for this track ({request.url})",
+                    request=request,
+                ) from exc
+            raise
+        finally:
+            timer.cancel()
+            _TRACK.guard = None
+
+
 class CappedRetry(Retry):
     """Retry that never sleeps out a whole ``Retry-After``.
 
@@ -208,7 +344,14 @@ class CappedRetry(Retry):
 
     def get_retry_after(self, response: requests.Response) -> float | None:
         wait = super().get_retry_after(response)
-        return None if wait is None else min(wait, self.RETRY_AFTER_CAP)
+        if wait is None:
+            return None
+        return _within_budget(min(wait, self.RETRY_AFTER_CAP))
+
+    def get_backoff_time(self) -> float:
+        # A sleep is not a socket read, so the request deadline cannot cut
+        # it short: never sleep past the track's budget.
+        return _within_budget(super().get_backoff_time())
 
 
 class RotatingRetry(CappedRetry):
@@ -259,7 +402,7 @@ class LyricsRequestHandler(RequestHandler):
             ),
             respect_retry_after_header=not proxy,
         )
-        adapter = RateLimitAdapter(
+        adapter = DeadlineAdapter(
             rate_limit=self.HTTP_RATE_LIMIT,
             max_retries=retry,
             pool_connections=16,
@@ -976,12 +1119,12 @@ class Genius(Backend):
         if "verbose" in params:
             kwargs["verbose"] = False
         client = lyricsgenius.Genius(api_key, **kwargs)
-        if self.min_interval > 0:
-            # One client = one connection = one exit IP, so pacing the client
-            # paces that IP. The adapter survives ``_session.close()``.
-            adapter = RateLimitAdapter(rate_limit=self.min_interval)
-            client._session.mount("https://", adapter)
-            client._session.mount("http://", adapter)
+        # One client = one connection = one exit IP, so pacing the client
+        # paces that IP; the adapter also ends a request at the track's
+        # deadline. It survives ``_session.close()``.
+        adapter = DeadlineAdapter(rate_limit=self.min_interval)
+        client._session.mount("https://", adapter)
+        client._session.mount("http://", adapter)
         client._session.hooks["response"].append(
             partial(self._on_response, client)
         )
@@ -1295,6 +1438,14 @@ class Genius(Backend):
         if lyrics_text:
             return Lyrics(lyrics_text, self.__class__.name, song.url)
         return None
+    def _out_of_time(self) -> bool:
+        """Whether this thread's track has spent its lyrics budget."""
+        left = budget_left()
+        if left is None or left > 0:
+            return False
+        self.debug("Out of time for this track, leaving Genius")
+        return True
+
     def fetch(self, artist: str, title: str, *args) -> Lyrics | None:
         """Fetch lyrics using lyricsgenius.
 
@@ -1315,6 +1466,10 @@ class Genius(Backend):
 
         When every key is resting, wait (once, bounded) for the soonest to
         come back before giving up on this item.
+
+        Nothing here outlives the track's lyrics budget: once it is spent,
+        no further rotation, key or wait is tried, and the item does not
+        count towards either give-up streak (it never tried every exit).
         """
         if not self.genius_available or not self._genius_clients:
             return None
@@ -1338,12 +1493,19 @@ class Genius(Backend):
         rotations = 0
         waited = False
         while tries < len(self._genius_clients):
+            if self._out_of_time():
+                return None
             client, wait = self._next_genius()
             if client is None:
                 if wait is None:
                     self.warn("No Genius API keys available")
                     return None
-                if waited or wait > self.MAX_RATE_LIMIT_WAIT:
+                left = budget_left()
+                if (
+                    waited
+                    or wait > self.MAX_RATE_LIMIT_WAIT
+                    or (left is not None and wait >= left)
+                ):
                     self.debug(
                         "Genius rate-limited ({:.0f}s left), skipping item",
                         wait,
@@ -1855,7 +2017,9 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         self._backend_cooldown_until: dict[str, float] = {}
         self._health_lock = threading.Lock()
         #: Per-thread deadline for the item being fetched (see item_budget).
-        self._item = threading.local()
+        #: The module's, so the backends' requests and Genius's retry loop
+        #: are held to it too.
+        self._item = _TRACK
         self.config.add(
             {
                 "auto": True,
@@ -2419,13 +2583,15 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
     def item_budget(self) -> Iterator[None]:
         """Bound the time one ITEM may spend fetching lyrics.
 
-        Each request is already bounded (timeout + retries), but an item can
-        cost several of them: every search candidate is tried against every
-        source. A source that accepts connections and then says nothing burns
-        ~44s per request, and one that trickles bytes resets the read timeout
-        indefinitely. Lyrics run inside a beets import Soularr kills at 900s,
-        so the item gives up instead, leaving the rest of the album its time.
-        The backend cooldown then keeps later items away from that source.
+        An item can cost many requests: every search candidate is tried
+        against every source. A source that accepts connections and then says
+        nothing burns ~44s per request, and one that trickles bytes resets
+        the read timeout indefinitely. Lyrics run inside a beets import
+        Soularr kills at 900s, so the item gives up instead, leaving the rest
+        of the album its time. The deadline is checked between sources and
+        also enforced inside each request (:class:`DeadlineAdapter`) and
+        Genius's retry loop. The backend cooldown then keeps later items away
+        from a source that keeps failing.
 
         Per thread, so the threaded path bounds each worker's current item.
         """
@@ -2464,6 +2630,14 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 continue
             try:
                 lyrics_info = backend.fetch(artist, title, *args)
+            except ItemBudgetSpent:
+                # Not the source's fault: the sources before it may have
+                # spent the time. Its health is left as it was.
+                self.info(
+                    "  ✗ Out of time for this track ({:.0f}s) in {}",
+                    self.per_item_timeout, name,
+                )
+                return None
             except Exception as exc:
                 self._record_backend_result(name, failed=True)
                 self.warn("  ✗ {} failed: {}", name, exc)
