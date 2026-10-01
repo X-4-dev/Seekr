@@ -2065,6 +2065,10 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 "print": False,
                 "rest_directory": None,
                 "synced": False,
+                # Defaults for `beet lyrics --threads` / `--skip-file`. They
+                # do not affect fetching at import, which is per item.
+                "threads": 1,
+                "skip_file": None,
                 # Musixmatch and Tekstowo are disabled by default as they
                 # currently block requests with the beets user agent.
                 "sources": [
@@ -2147,7 +2151,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             "--skip-file",
             dest="skip_file",
             action="store",
-            default=None,
+            default=self.config["skip_file"].get(Optional(str)),
             metavar="path",
             help="file to track items with no lyrics found; "
                  "skips them on subsequent runs",
@@ -2165,9 +2169,10 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             dest="threads",
             type="int",
             action="store",
-            default=1,
+            default=self.config["threads"].get(int),
             metavar="N",
-            help="number of parallel fetch threads (default: 1)",
+            help="number of parallel fetch threads (default: lyrics.threads,"
+                 " else 1)",
         )
         cmd.parser.add_option(
             "-e",

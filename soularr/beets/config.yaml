@@ -155,6 +155,8 @@ lyrics:
     # times in a row is then skipped for five minutes anyway.
     per_item_timeout: 30
     # Other options of the fork, at their defaults:
+    # threads: 1                       # `beet lyrics` only; the flag still wins
+    # skip_file:                       # `beet lyrics` only; misses go here, skipped next run
     # lrclib:
     #     url: https://lrclib.net/api  # or a local mirror, http://<host>:3300/api
     # lrcmux:

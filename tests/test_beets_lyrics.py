@@ -283,6 +283,82 @@ def test_keep_synced_flags(lib, lyrics, lrclib, config_keep, argv, expect_fetch)
     assert bool(lrclib.searches()) is expect_fetch
 
 
+class TestConfigDefaults:
+    """``lyrics.threads`` and ``lyrics.skip_file`` set what ``--threads`` and
+    ``--skip-file`` default to; the flags still win."""
+
+    @pytest.fixture
+    def pools(self, lyrics, monkeypatch):
+        """max_workers of every thread pool the command builds."""
+        made = []
+        real = lyrics.ThreadPoolExecutor
+
+        def recording(*args, **kwargs):
+            made.append(kwargs.get("max_workers"))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(lyrics, "ThreadPoolExecutor", recording)
+        return made
+
+    def test_threads_from_config(self, lib, lyrics, lrclib, pools):
+        config["lyrics"]["sources"] = ["lrclib"]
+        config["lyrics"]["threads"] = 3
+        lrclib(lrclib_entry())
+        item = add_item(lib)
+
+        run_lyrics(lyrics, lib)
+        item.load()
+        assert item.lyrics == "plain"
+        assert pools == [3]
+
+    def test_threads_flag_overrides_config(self, lib, lyrics, lrclib, pools):
+        config["lyrics"]["sources"] = ["lrclib"]
+        config["lyrics"]["threads"] = 3
+        lrclib(lrclib_entry())
+        add_item(lib)
+
+        run_lyrics(lyrics, lib, "-t", "1")
+        assert pools == []          # the sequential path builds no pool
+
+    def test_threads_default_is_one(self, lib, lyrics, lrclib, pools):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry())
+        add_item(lib)
+
+        run_lyrics(lyrics, lib)
+        assert pools == []
+
+    @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_skip_file_from_config(self, lib, lyrics, lrclib, tmp_path,
+                                   threads):
+        config["lyrics"]["sources"] = ["lrclib"]
+        skips = tmp_path / "skips.txt"
+        config["lyrics"]["skip_file"] = str(skips)
+        lrclib()                    # nothing found
+        item = add_item(lib)
+
+        run_lyrics(lyrics, lib, "-t", threads)
+        assert skips.read_text(encoding="utf-8").split() == [str(item.id)]
+
+        # The next run reads it and asks the source nothing.
+        before = len(lrclib.searches())
+        run_lyrics(lyrics, lib, "-t", threads)
+        assert len(lrclib.searches()) == before
+
+    def test_skip_file_flag_overrides_config(self, lib, lyrics, lrclib,
+                                             tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        configured = tmp_path / "configured.txt"
+        flagged = tmp_path / "flagged.txt"
+        config["lyrics"]["skip_file"] = str(configured)
+        lrclib()
+        item = add_item(lib)
+
+        run_lyrics(lyrics, lib, "--skip-file", str(flagged))
+        assert flagged.read_text(encoding="utf-8").split() == [str(item.id)]
+        assert not configured.exists()
+
+
 @pytest.mark.parametrize("threads", ["1", "2"])
 class TestLRCLibURL:
     """``lrclib.url`` points the backend at another LRCLIB, e.g. a local
