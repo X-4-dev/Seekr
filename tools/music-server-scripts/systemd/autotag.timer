@@ -1,0 +1,12 @@
+# Checks every 15 minutes. Runs never overlap: a tick while a run is still
+# going queues one more start, which runs the gate as soon as that run ends
+# (several such ticks still queue only one).
+[Unit]
+Description=Check for waiting PN uploads every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
