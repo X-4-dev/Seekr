@@ -155,6 +155,8 @@ lyrics:
     # times in a row is then skipped for five minutes anyway.
     per_item_timeout: 30
     # Other options of the fork, at their defaults:
+    # lrclib:
+    #     url: https://lrclib.net/api  # or a local mirror, http://<host>:3300/api
     # lrcmux:
     #     url: https://api.lrcmux.dev
     #     sources: []                  # upstreams lrcmux should ask; [] = its own choice

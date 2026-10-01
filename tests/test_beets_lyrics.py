@@ -12,7 +12,8 @@ Covers what the fork adds on top of upstream and the upstream features merged
 into it (ba1e02e, e8f92b9): instrumentals stored as the [Instrumental] marker
 (which beets >= 2.13 would otherwise leave empty, so they are refetched every
 run), --keep-synced/--no-keep-synced, 3-digit LRC timestamps,
-LRCLib entries without text, the lrcmux backend, the threaded path, and the
+LRCLib entries without text, a configurable LRCLib URL (`lrclib.url`, for a
+local mirror), the lrcmux backend, the threaded path, and the
 `proxy` option with its fresh-exit-IP retry.
 
 Needs beets >= 2.13 (instrumental tracking lives in beets core) plus the
@@ -280,6 +281,43 @@ def test_keep_synced_flags(lib, lyrics, lrclib, config_keep, argv, expect_fetch)
 
     run_lyrics(lyrics, lib, "-f", *argv)
     assert bool(lrclib.searches()) is expect_fetch
+
+
+@pytest.mark.parametrize("threads", ["1", "2"])
+class TestLRCLibURL:
+    """``lrclib.url`` points the backend at another LRCLIB, e.g. a local
+    mirror served from LRCLIB's database dump."""
+
+    MIRROR = "http://mirror.test:3300/api"
+
+    def test_configured_url_is_queried(self, lib, lyrics, requests_mock,
+                                       threads):
+        config["lyrics"]["sources"] = ["lrclib"]
+        # A trailing slash must not double up in the request path.
+        config["lyrics"]["lrclib"]["url"] = f"{self.MIRROR}/"
+        requests_mock.get(f"{self.MIRROR}/search", json=[lrclib_entry()])
+        item = add_item(lib)
+
+        run_lyrics(lyrics, lib, "-t", threads)
+        item.load()
+        assert (item.lyrics, item.lyrics_backend) == ("plain", "lrclib")
+        assert item.lyrics_url == f"{self.MIRROR}/get/1"
+        assert all(r.url.startswith(f"{self.MIRROR}/search?")
+                   for r in requests_mock.request_history)
+
+    def test_get_fallback_uses_configured_url(self, lib, lyrics,
+                                              requests_mock, threads):
+        config["lyrics"]["sources"] = ["lrclib"]
+        config["lyrics"]["lrclib"]["url"] = self.MIRROR
+        requests_mock.get(f"{self.MIRROR}/search", json=[])
+        requests_mock.get(f"{self.MIRROR}/get", json=lrclib_entry())
+        item = add_item(lib)
+
+        run_lyrics(lyrics, lib, "-t", threads)
+        item.load()
+        assert item.lyrics == "plain"
+        assert [r.path for r in requests_mock.request_history] == [
+            "/api/search", "/api/get"]
 
 
 @pytest.mark.parametrize("threads", ["1", "2"])

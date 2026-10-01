@@ -613,9 +613,23 @@ class LRCLyrics:
         return ""
 class LRCLib(Backend):
     """Fetch lyrics from the LRCLib API."""
-    BASE_URL = "https://lrclib.net/api"
-    GET_URL = f"{BASE_URL}/get"
-    SEARCH_URL = f"{BASE_URL}/search"
+    DEFAULT_URL = "https://lrclib.net/api"
+    #: The endpoints at the default ``lrclib.url``.
+    GET_URL = f"{DEFAULT_URL}/get"
+    SEARCH_URL = f"{DEFAULT_URL}/search"
+    @cached_property
+    def base_url(self) -> str:
+        """``lrclib.url``: the API root, e.g. a local mirror served from
+        LRCLIB's database dump. Resolved once per run (read on worker
+        threads).
+        """
+        return self.config["lrclib"]["url"].get(str).rstrip("/")
+    @cached_property
+    def get_url(self) -> str:
+        return f"{self.base_url}/get"
+    @cached_property
+    def search_url(self) -> str:
+        return f"{self.base_url}/search"
     @cached_property
     def want_synced(self) -> bool:
         """Whether synced lyrics are preferred, resolved once per run.
@@ -624,7 +638,7 @@ class LRCLib(Backend):
         return self.config["synced"].get(bool)
     def warm(self) -> None:
         super().warm()
-        _ = self.want_synced
+        _ = self.get_url, self.search_url, self.want_synced
     def fetch_candidates(
         self, artist: str, title: str, album: str, length: int
     ) -> Iterator[list[LRCLibAPI.Item]]:
@@ -640,9 +654,9 @@ class LRCLib(Backend):
         get_params = {**base_params, "duration": length}
         if album:
             get_params["album_name"] = album
-        yield self.get_json(self.SEARCH_URL, params=base_params)
+        yield self.get_json(self.search_url, params=base_params)
         with suppress(HTTPNotFoundError):
-            yield [self.get_json(self.GET_URL, params=get_params)]
+            yield [self.get_json(self.get_url, params=get_params)]
     @classmethod
     def pick_best_match(cls, lyrics: Iterable[LRCLyrics]) -> LRCLyrics | None:
         """Return best matching lyrics item from the given list."""
@@ -680,7 +694,7 @@ class LRCLib(Backend):
                     return Lyrics(
                         lyrics,
                         self.__class__.name,
-                        f"{self.GET_URL}/{item.id}",
+                        f"{self.get_url}/{item.id}",
                     )
                 self.debug(
                     "Best match {} has no lyrics text, skipping", item.id
@@ -2042,6 +2056,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 # source and search candidate (0 disables). See item_budget.
                 "per_item_timeout": 30.0,
                 "proxy": None,
+                "lrclib": {"url": LRCLib.DEFAULT_URL},
                 "lrcmux": {"url": LRCMux.DEFAULT_URL, "sources": []},
                 "fallback": None,
                 "force": False,
