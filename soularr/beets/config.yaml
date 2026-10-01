@@ -156,7 +156,8 @@ lyrics:
     per_item_timeout: 30
     # Other options of the fork, at their defaults:
     # threads: 1                       # `beet lyrics` only; the flag still wins
-    # skip_file:                       # `beet lyrics` only; misses go here, skipped next run
+    # skip_file:                       # `beet lyrics` only; confirmed misses go here, skipped next run
+    # log_file:                        # `beet lyrics` only; one TSV line per item: status, source, path, why failed
     # lrclib:
     #     url: https://lrclib.net/api  # or a local mirror, http://<host>:3300/api
     # lrcmux:

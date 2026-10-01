@@ -51,7 +51,7 @@ pytest.importorskip("requests_mock", reason="needs requests-mock")
 import requests  # noqa: E402
 from beets import config, plugins  # noqa: E402
 from beets.library import Item, Library  # noqa: E402
-from beets.util import cached_classproperty  # noqa: E402
+from beets.util import cached_classproperty, displayable_path  # noqa: E402
 from beets.util.lyrics import Lyrics  # noqa: E402
 
 if "instrumental" not in getattr(Lyrics, "__dataclass_fields__", {}):
@@ -357,6 +357,189 @@ class TestConfigDefaults:
         run_lyrics(lyrics, lib, "--skip-file", str(flagged))
         assert flagged.read_text(encoding="utf-8").split() == [str(item.id)]
         assert not configured.exists()
+
+    def test_empty_skip_file_flag_ignores_the_configured_one(
+            self, lib, lyrics, lrclib, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        skips = tmp_path / "skips.txt"
+        config["lyrics"]["skip_file"] = str(skips)
+        lrclib()
+        item = add_item(lib)
+        skips.write_text(f"{item.id}\n", encoding="utf-8")
+
+        run_lyrics(lyrics, lib, "--skip-file", "")
+        assert len(lrclib.searches()) == 1      # asked despite the entry
+        assert skips.read_text(encoding="utf-8") == f"{item.id}\n"
+
+    @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_a_failed_item_is_not_skipped(self, lib, lyrics, monkeypatch,
+                                          tmp_path, threads):
+        config["lyrics"]["sources"] = ["lrclib"]
+        skips = tmp_path / "skips.txt"
+        config["lyrics"]["skip_file"] = str(skips)
+
+        def broken(*_):
+            raise ValueError("bad JSON")
+
+        monkeypatch.setattr(lyrics.LRCLib, "fetch", broken)
+        add_item(lib)
+
+        run_lyrics(lyrics, lib, "-t", threads)
+        assert not skips.exists() or skips.read_text(encoding="utf-8") == ""
+
+
+class TestLogFile:
+    """``--log-file`` (or ``lyrics.log_file``) appends one tab-separated line
+    per item the command handles: what happened and which source found it."""
+
+    @staticmethod
+    def rows(path):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        return [line.split("\t") for line in lines]
+
+    @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_found_and_not_found(self, lib, lyrics, requests_mock, tmp_path,
+                                 threads):
+        config["lyrics"]["sources"] = ["lrclib"]
+        requests_mock.get(lyrics.LRCLib.GET_URL,
+                          status_code=HTTPStatus.NOT_FOUND)
+        requests_mock.get(lyrics.LRCLib.SEARCH_URL, json=[])
+        requests_mock.get(lyrics.LRCLib.SEARCH_URL
+                          + "?artist_name=artist&track_name=hit",
+                          json=[lrclib_entry(id=7, trackName="hit")])
+        hit = add_item(lib, title="hit", path=b"/music/a/01 hit.flac")
+        miss = add_item(lib, title="miss", path=b"/music/a/02 miss.flac")
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "-t", threads, "--log-file", str(log))
+        header, *body = self.rows(log)
+        assert header == lyrics.LOG_FILE_COLUMNS
+        hit.load()                  # the stored path, as the plugin reads it
+        miss.load()
+        by_id = {row[3]: row for row in body}
+        assert len(body) == 2
+        _, status, source, _, path, url, detail = by_id[str(hit.id)]
+        assert (status, source, path) == ("found", "lrclib",
+                                          displayable_path(hit.path))
+        assert url.endswith("/get/7")
+        assert detail == ""
+        assert by_id[str(miss.id)][1:3] == ["not_found", ""]
+        assert by_id[str(miss.id)][4:] == [displayable_path(miss.path), "", ""]
+
+    @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_a_source_error_is_failed_not_not_found(
+            self, lib, lyrics, monkeypatch, tmp_path, threads):
+        config["lyrics"]["sources"] = ["lrclib"]
+
+        def broken(*_):
+            raise ValueError("bad JSON")
+
+        monkeypatch.setattr(lyrics.LRCLib, "fetch", broken)
+        add_item(lib)
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "-t", threads, "--log-file", str(log))
+        row = self.rows(log)[1]
+        assert row[1:3] == ["failed", ""]
+        assert row[6] == "lrclib: bad JSON"
+
+    @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_running_out_of_time_is_failed(
+            self, lib, lyrics, monkeypatch, tmp_path, threads):
+        config["lyrics"]["sources"] = ["lrclib"]
+
+        def slow(*_):
+            raise lyrics.ItemBudgetSpent("deadline")
+
+        monkeypatch.setattr(lyrics.LRCLib, "fetch", slow)
+        add_item(lib)
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "-t", threads, "--log-file", str(log))
+        row = self.rows(log)[1]
+        assert row[1] == "failed"
+        assert row[6] == "lrclib: out of time (30s)"
+
+    def test_a_tag_write_error_is_failed_but_names_the_source(
+            self, lib, lyrics, lrclib, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry())
+        item = add_item(lib, path=str(tmp_path / "missing.mp3").encode())
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "-w", "--log-file", str(log))
+        row = self.rows(log)[1]
+        assert row[1:3] == ["failed", "lrclib"]
+        assert row[6].startswith("tag write: ")
+        item.load()
+        assert item.lyrics == "plain"   # still stored in the library
+
+    def test_from_config_appends_without_a_second_header(
+            self, lib, lyrics, lrclib, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        log = tmp_path / "lyrics.tsv"
+        config["lyrics"]["log_file"] = str(log)
+        lrclib()
+        add_item(lib)
+
+        run_lyrics(lyrics, lib)
+        run_lyrics(lyrics, lib)
+        rows = self.rows(log)
+        assert [r[1] for r in rows] == ["status", "not_found", "not_found"]
+
+    def test_flag_overrides_config(self, lib, lyrics, lrclib, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        configured = tmp_path / "configured.tsv"
+        flagged = tmp_path / "flagged.tsv"
+        config["lyrics"]["log_file"] = str(configured)
+        lrclib()
+        add_item(lib)
+
+        run_lyrics(lyrics, lib, "--log-file", str(flagged))
+        assert len(self.rows(flagged)) == 2
+        assert not configured.exists()
+
+    @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_items_left_alone_are_logged_too(self, lib, lyrics, lrclib,
+                                             tmp_path, threads):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry())
+        present = add_item(lib, title="plain", lyrics="already here")
+        synced = add_item(lib, title="synced", lyrics="[00:01.500] synced")
+        log = tmp_path / "lyrics.tsv"
+
+        # Explicit query args: the default query only selects lyric-less items.
+        run_lyrics(lyrics, lib, "-t", threads, "--log-file", str(log),
+                   "title:plain")
+        # keep_synced only matters under --force; without it "present" wins.
+        run_lyrics(lyrics, lib, "-t", threads, "-f", "--keep-synced",
+                   "--log-file", str(log), "title:synced")
+        by_id = {row[3]: row[1] for row in self.rows(log)[1:]}
+        assert by_id == {str(present.id): "present",
+                         str(synced.id): "kept_synced"}
+        assert lrclib.searches() == []
+
+    def test_instrumental(self, lib, lyrics, lrclib, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry(instrumental=True, syncedLyrics=None,
+                            plainLyrics=None))
+        add_item(lib)
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "--log-file", str(log))
+        assert self.rows(log)[1][1:3] == ["instrumental", "lrclib"]
+
+    def test_tabs_and_newlines_in_a_path_stay_on_one_row(
+            self, lib, lyrics, lrclib, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib()
+        add_item(lib, path=b"/music/odd\tname\n.flac")
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "--log-file", str(log))
+        rows = self.rows(log)
+        assert len(rows) == 2 and len(rows[1]) == 7
+        assert rows[1][4].endswith("odd name .flac")
 
 
 @pytest.mark.parametrize("threads", ["1", "2"])

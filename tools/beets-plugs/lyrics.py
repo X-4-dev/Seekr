@@ -79,6 +79,7 @@ class LyricsCLIOpts(Protocol):
     reset_skips: bool
     threads: int
     error_log: str | None
+    log_file: str | None
 class CaptchaError(requests.exceptions.HTTPError):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__("Captcha is required", *args, **kwargs)
@@ -1983,6 +1984,46 @@ class RestFiles:
 BACKEND_BY_NAME = {
     b.name: b for b in [LRCLib, Google, Genius, Tekstowo, MusiXmatch, LRCMux]
 }
+#: Header of the ``--log-file`` TSV. ``status`` is one of found,
+#: instrumental, not_found (every source answered: none has lyrics), failed
+#: (not found while some source errored, ran out of time or was cooling
+#: down, so it is unconfirmed; or found but the tag write failed), present
+#: (already had lyrics) or kept_synced. ``source`` and ``url`` are empty
+#: unless a source answered; ``detail`` says why an item failed.
+LOG_FILE_COLUMNS = [
+    "time", "status", "source", "item_id", "path", "url", "detail",
+]
+class ItemLog:
+    """Appends one TSV row per item ``beet lyrics`` handles.
+
+    Written from the command's main thread only, so threaded runs need no
+    lock. Line-buffered, so a crash loses at most the row being written.
+    """
+    def __init__(self, path: Path) -> None:
+        self._fh = open(path, "a", encoding="utf-8", buffering=1)
+        if self._fh.tell() == 0:
+            self._fh.write("\t".join(LOG_FILE_COLUMNS) + "\n")
+    def write(
+        self,
+        item: Item,
+        status: str,
+        lyrics: Lyrics | None = None,
+        problems: Iterable[str] = (),
+    ) -> None:
+        fields = [
+            datetime.now().astimezone().isoformat(timespec="seconds"),
+            status,
+            (lyrics and lyrics.backend) or "",
+            str(item.id),
+            displayable_path(item.path),
+            (lyrics and lyrics.url) or "",
+            "; ".join(problems),
+        ]
+        self._fh.write(
+            "\t".join(re.sub(r"[\t\r\n]", " ", f) for f in fields) + "\n"
+        )
+    def close(self) -> None:
+        self._fh.close()
 class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
     #: Number of consecutive errors after which a backend is put on cooldown.
     #: 3, not 5: a source that accepts connections and never answers costs
@@ -2065,10 +2106,12 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 "print": False,
                 "rest_directory": None,
                 "synced": False,
-                # Defaults for `beet lyrics --threads` / `--skip-file`. They
-                # do not affect fetching at import, which is per item.
+                # Defaults for `beet lyrics --threads` / `--skip-file` /
+                # `--log-file`. They do not affect fetching at import, which
+                # is per item.
                 "threads": 1,
                 "skip_file": None,
+                "log_file": None,
                 # Musixmatch and Tekstowo are disabled by default as they
                 # currently block requests with the beets user agent.
                 "sources": [
@@ -2153,8 +2196,9 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             action="store",
             default=self.config["skip_file"].get(Optional(str)),
             metavar="path",
-            help="file to track items with no lyrics found; "
-                 "skips them on subsequent runs",
+            help="file to track items no source has lyrics for (not ones "
+                 "that failed); skips them on subsequent runs. '' ignores "
+                 "a configured lyrics.skip_file for this run",
         )
         cmd.parser.add_option(
             "--reset-skips",
@@ -2182,6 +2226,15 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             default=None,
             metavar="path",
             help="log files that fail tag writing to this file",
+        )
+        cmd.parser.add_option(
+            "--log-file",
+            dest="log_file",
+            action="store",
+            default=self.config["log_file"].get(Optional(str)),
+            metavar="path",
+            help="append one tab-separated line per item to this file: "
+                 "found or not, and the source (default: lyrics.log_file)",
         )
         def func(lib: Library, opts: LyricsCLIOpts, args: list[str]) -> None:
             # The "write to files" option corresponds to the
@@ -2245,6 +2298,16 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             else:
                 self._write_error_fh = None
 
+            item_log = ItemLog(Path(opts.log_file)) if opts.log_file else None
+            if item_log:
+                self.info("Logging each item to {}", opts.log_file)
+
+            def log_item(
+                item: Item, status: str, lyrics=None, problems=()
+            ) -> None:
+                if item_log:
+                    item_log.write(item, status, lyrics, problems)
+
             # Get item IDs without constructing full Item objects.
             if args:
                 item_ids = [item.id for item in lib.items(args)]
@@ -2280,12 +2343,30 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             rest_items: list[Item] = []
 
             def handle_result(
-                item: Item, new_lyrics: Lyrics | None, label
+                item: Item,
+                new_lyrics: Lyrics | None,
+                label,
+                problems: list[str],
             ) -> bool:
                 """Store a fetched result and emit skip/print/rest output."""
-                had_lyrics = self._apply_lyrics(item, new_lyrics, write, label)
-                if not had_lyrics and skip_fh:
-                    skip_fh.write(f"{item.id}\n")
+                # Source problems only matter when nothing was found; a tag
+                # write problem (added below) matters either way.
+                problems = [] if new_lyrics else list(problems)
+                had_lyrics = self._apply_lyrics(
+                    item, new_lyrics, write, label, problems
+                )
+                if problems:
+                    log_item(item, "failed", new_lyrics, problems)
+                elif not new_lyrics:
+                    log_item(item, "not_found")
+                    # Only a confirmed miss is skipped next run: a failed
+                    # item may have lyrics a source could not return.
+                    if not had_lyrics and skip_fh:
+                        skip_fh.write(f"{item.id}\n")
+                elif getattr(new_lyrics, "instrumental", False):
+                    log_item(item, "instrumental", new_lyrics)
+                else:
+                    log_item(item, "found", new_lyrics)
                 if had_lyrics and opts.print:
                     ui.print_(item.lyrics)
                 if opts.rest_directory and had_lyrics:
@@ -2304,14 +2385,16 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                             continue
                         if not force and item.lyrics:
                             self.info("🔵 Lyrics already present: {}", item)
+                            log_item(item, "present")
                             continue
                         if keep_synced and has_synced_text(item.lyrics):
                             self.info("🔵 Keeping synced lyrics: {}", item)
+                            log_item(item, "kept_synced")
                             continue
-                        new_lyrics = self.find_lyrics(item)
+                        new_lyrics, problems = self.find_lyrics_noting(item)
                         if new_lyrics:
                             total_found += 1
-                        handle_result(item, new_lyrics, item)
+                        handle_result(item, new_lyrics, item, problems)
                         if total_processed % 50 == 0:
                             self.info(
                                 "Progress: {}/{} processed, {} found",
@@ -2335,13 +2418,13 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                     def fetch_worker(work):
                         """Fetch lyrics using pre-extracted search data."""
                         item_id, candidates, album, length, item_str = work
-                        with self.item_budget():
+                        with self.item_budget() as problems:
                             for artist, title in candidates:
                                 if lyrics := self.get_lyrics(
                                     artist, title, album, length
                                 ):
-                                    return item_id, lyrics, item_str
-                        return item_id, None, item_str
+                                    return item_id, lyrics, item_str, problems
+                        return item_id, None, item_str, problems
 
                     def iter_work():
                         """Yield work tuples, skipping items already done."""
@@ -2355,6 +2438,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                                 self.info(
                                     "🔵 Lyrics already present: {}", item
                                 )
+                                log_item(item, "present")
                                 total_processed += 1
                                 del item
                                 continue
@@ -2362,6 +2446,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                                 self.info(
                                     "🔵 Keeping synced lyrics: {}", item
                                 )
+                                log_item(item, "kept_synced")
                                 total_processed += 1
                                 del item
                                 continue
@@ -2393,7 +2478,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                                 inflight, return_when=FIRST_COMPLETED
                             )
                             for future in done:
-                                item_id, new_lyrics, item_str = (
+                                item_id, new_lyrics, item_str, problems = (
                                     future.result()
                                 )
                                 total_processed += 1
@@ -2406,7 +2491,9 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                                         item_id,
                                     )
                                 else:
-                                    handle_result(item, new_lyrics, item_str)
+                                    handle_result(
+                                        item, new_lyrics, item_str, problems
+                                    )
 
                                 # Keep the pool topped up.
                                 if (
@@ -2431,6 +2518,8 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             finally:
                 if skip_fh:
                     skip_fh.close()
+                if item_log:
+                    item_log.close()
                 if self._write_error_fh:
                     self._write_error_fh.close()
                     self._write_error_fh = None
@@ -2452,23 +2541,33 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             self.add_item_lyrics(item, False)
     def find_lyrics(self, item: Item) -> Lyrics | None:
         """Return the first lyrics match from the configured source search."""
+        return self.find_lyrics_noting(item)[0]
+    def find_lyrics_noting(
+        self, item: Item
+    ) -> tuple[Lyrics | None, list[str]]:
+        """``find_lyrics``, plus the item's problems (see ``item_budget``)."""
         album, length = item.album, round(item.length)
-        with self.item_budget():
+        with self.item_budget() as problems:
             matches = (
                 self.get_lyrics(a, t, album, length)
                 for a, t in unique_search_candidates(search_pairs(item))
             )
-            return next(filter(None, matches), None)
+            return next(filter(None, matches), None), problems
     def _try_write_item(
-        self, item: Item, sylt_data: list[tuple[str, int]] | None = None
+        self,
+        item: Item,
+        sylt_data: list[tuple[str, int]] | None = None,
+        problems: list[str] | None = None,
     ) -> None:
         """Write tags (including SYLT data, when synced) to the media file,
-        logging failures to the error log."""
+        logging failures to the error log and to ``problems``."""
         try:
             item.write(tags={"synced_lyrics": sylt_data})
         except Exception as exc:
             path = displayable_path(item.path)
             self.warn("Failed to write tags for {}: {}", path, exc)
+            if problems is not None:
+                problems.append(f"tag write: {exc}")
             if getattr(self, "_write_error_fh", None):
                 self._write_error_fh.write(f"{path}\t{exc}\n")
                 self._write_error_fh.flush()
@@ -2492,12 +2591,14 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         new_lyrics: Lyrics | None,
         write: bool,
         label: object,
+        problems: list[str] | None = None,
     ) -> bool:
         """Store ``new_lyrics`` (or the configured fallback) on ``item``.
 
         Applies translation and metadata, stores the item, and optionally
-        writes tags to the file. ``label`` is only used for logging. Returns
-        whether the item has lyrics afterwards.
+        writes tags to the file; a failed write is added to ``problems``.
+        ``label`` is only used for logging. Returns whether the item has
+        lyrics afterwards.
         """
         if new_lyrics:
             self.info("🟢 Found lyrics: {}", label)
@@ -2549,7 +2650,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             item.lyrics = lyrics_text
             item.store()
             if write:
-                self._try_write_item(item, sylt_data)
+                self._try_write_item(item, sylt_data, problems)
         return bool(item.lyrics)
 
     def add_item_lyrics(self, item: Item, write: bool) -> None:
@@ -2614,16 +2715,29 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         from a source that keeps failing.
 
         Per thread, so the threaded path bounds each worker's current item.
+        Yields the item's problem list: every source that errored, ran out of
+        time or was skipped on cooldown, so "no source has lyrics" can be told
+        apart from "a source could not be asked" (logged as ``failed``).
         """
         budget = self.per_item_timeout
-        previous = getattr(self._item, "deadline", None)
+        previous = (
+            getattr(self._item, "deadline", None),
+            getattr(self._item, "problems", None),
+        )
         self._item.deadline = (
             time.monotonic() + budget if budget > 0 else None
         )
+        problems: list[str] = []
+        self._item.problems = problems
         try:
-            yield
+            yield problems
         finally:
-            self._item.deadline = previous
+            self._item.deadline, self._item.problems = previous
+    def _note_problem(self, problem: str) -> None:
+        """Record why a source gave no answer for the current item."""
+        problems = getattr(self._item, "problems", None)
+        if problems is not None and problem not in problems:
+            problems.append(problem)
 
     def _budget_spent(self) -> bool:
         """Whether this item's lyrics budget is used up."""
@@ -2644,9 +2758,14 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                     "  ✗ Out of time for this track ({:.0f}s), skipping the"
                     " remaining source(s)", self.per_item_timeout,
                 )
+                self._note_problem(
+                    f"out of time ({self.per_item_timeout:.0f}s)"
+                    f" before {name}"
+                )
                 return None
             if self._backend_on_cooldown(name):
                 self.debug("  – Skipping {} (cooling down)", name)
+                self._note_problem(f"{name}: cooling down")
                 continue
             try:
                 lyrics_info = backend.fetch(artist, title, *args)
@@ -2657,10 +2776,14 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                     "  ✗ Out of time for this track ({:.0f}s) in {}",
                     self.per_item_timeout, name,
                 )
+                self._note_problem(
+                    f"{name}: out of time ({self.per_item_timeout:.0f}s)"
+                )
                 return None
             except Exception as exc:
                 self._record_backend_result(name, failed=True)
                 self.warn("  ✗ {} failed: {}", name, exc)
+                self._note_problem(f"{name}: {exc}")
                 continue
             self._record_backend_result(name, failed=False)
             if lyrics_info:

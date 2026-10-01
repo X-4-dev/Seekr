@@ -15,7 +15,15 @@ Every beets plugin in the repo lives here, for two deploy targets:
 - `lyrics.py`: the lyrics fork, used by both (Soularr fetches lyrics as each album
   imports so they arrive in the tags). Fork of beets' lyrics plugin (upstream
   2.14.1): adds threaded
-  `beet lyrics -t N`, a skip file (`-s`), a write-error log (`-e`), a per-backend
+  `beet lyrics -t N`, a skip file (`-s`; only `not_found` items, so `failed`
+  ones are retried; `--skip-file ''` ignores a configured one for a run,
+  `--reset-skips` clears it), a write-error log (`-e`), a per-item
+  log (`--log-file`, or `lyrics.log_file`: one TSV row per item with time,
+  status, source, item id, path, URL, detail; appended, header written once.
+  Status is `found`, `instrumental`, `not_found` (every source answered
+  "none"), `failed` (not found while a source errored, ran out of time or was
+  cooling down, or found but the tag write failed; `detail` says which),
+  `present` or `kept_synced`), a per-backend
   circuit breaker, multi-key Genius, the `proxy` option, and keeps instrumentals
   as `[Instrumental]`. It shadows the bundled plugin, so it must be in
   `pluginpath`. Tests: `tests/test_beets_lyrics.py` (run with the repo `.venv`).
