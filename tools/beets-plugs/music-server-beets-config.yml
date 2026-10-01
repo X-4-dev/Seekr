@@ -82,10 +82,11 @@ lyrics:
     auto: yes
     fallback: ''
     dist_thresh: 0.20
-    sources: [lrcmux, lrclib, genius]
+    sources: [lrclib, lrcmux, genius]
     synced: no
-    genius_api_keys_file: ~/beets/genius_keys.txt
+    genius_api_keys_file: /home/debian/beets/genius_keys.txt
     proxy: http://100.64.10.14:3128
+    no_proxy: [lrclib.net]
     threads: 4
 
 fetchart:
