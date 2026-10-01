@@ -117,6 +117,90 @@ class ContainsAudioFilesTest(_TreeTest):
             collectioninv.contains_audio_files(self.root / "Album"))
 
 
+class WalkAlbumTest(_TreeTest):
+    """walk_album is the three primitives above, from ONE traversal.
+
+    The oracle is the three originals themselves, kept for exactly this.
+    Equality has to be exact, quirks included: the signature is the key of
+    the production incremental cache, so a formula that drifts by one file
+    makes the next incremental run re-read the whole collection.
+    """
+
+    def _assert_same_as_the_three(self, album: Path) -> None:
+        expected = collectioninv.AlbumWalk(
+            signature=collectioninv.album_signature(album),
+            sample=collectioninv.first_audio_file(album),
+            files=collectioninv.read_album_files(album),
+        )
+        self.assertEqual(collectioninv.walk_album(album), expected)
+
+    def _symlink(self, link: Path, target: Path, *, is_dir=False) -> None:
+        try:
+            link.symlink_to(target, target_is_directory=is_dir)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable on this platform")
+
+    def test_a_flat_album_with_artwork_and_notes(self):
+        for name in ("01.flac", "02.flac", "03.flac"):
+            self._write(f"Album/{name}", b"audio" * 10)
+        self._write("Album/cover.jpg", b"img")
+        self._write("Album/info.nfo", b"nfo")
+        self._assert_same_as_the_three(self.root / "Album")
+
+    def test_a_multi_disc_rip_has_no_top_level_sample(self):
+        self._write("Album/CD1/01.flac")
+        self._write("Album/CD2/01.flac", b"xy")
+        walk = collectioninv.walk_album(self.root / "Album")
+        self.assertIsNone(walk.sample)
+        self.assertEqual(walk.signature[0], 2)
+        self._assert_same_as_the_three(self.root / "Album")
+
+    def test_mixed_case_extensions_and_non_audio_sorting_first(self):
+        self._write("Album/00.txt")
+        self._write("Album/01.FLAC")
+        self._write("Album/02.mp3")
+        self._assert_same_as_the_three(self.root / "Album")
+
+    def test_no_audio_means_no_signature_and_no_sample(self):
+        self._write("Album/cover.jpg")
+        walk = collectioninv.walk_album(self.root / "Album")
+        self.assertIsNone(walk.signature)
+        self.assertIsNone(walk.sample)
+        self._assert_same_as_the_three(self.root / "Album")
+
+    def test_dotfiles_are_seen_exactly_as_the_originals_see_them(self):
+        self._write("Album/.hidden.flac")
+        self._write("Album/01.flac")
+        self._write("Album/.meta/notes.txt")
+        self._assert_same_as_the_three(self.root / "Album")
+
+    def test_a_missing_directory_is_empty_not_a_crash(self):
+        self._assert_same_as_the_three(self.root / "Nope")
+
+    def test_a_symlinked_audio_file_counts_but_is_not_in_the_manifest(self):
+        outside = self._write("outside.flac", b"secret!")
+        self._write("Album/02.flac")
+        (self.root / "Album" / "01.flac").parent.mkdir(exist_ok=True)
+        self._symlink(self.root / "Album" / "01.flac", outside)
+        walk = collectioninv.walk_album(self.root / "Album")
+        self.assertEqual(walk.signature[0], 2)
+        self.assertEqual([r for r, _s, _m in walk.files], ["02.flac"])
+        self._assert_same_as_the_three(self.root / "Album")
+
+    def test_a_symlinked_directory_is_treated_as_the_originals_treat_it(self):
+        self._write("elsewhere/01.flac")
+        self._write("Album/02.flac")
+        self._symlink(self.root / "Album" / "CD9", self.root / "elsewhere",
+                      is_dir=True)
+        self._assert_same_as_the_three(self.root / "Album")
+
+    def test_a_dangling_symlink_is_skipped(self):
+        self._write("Album/01.flac")
+        self._symlink(self.root / "Album" / "02.flac",
+                      self.root / "gone.flac")
+        self._assert_same_as_the_three(self.root / "Album")
+
+
 
 # ---------------------------------------------------------------------------
 # Audio fixtures.

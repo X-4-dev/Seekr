@@ -183,6 +183,10 @@ def main(argv=None) -> int:
     phases = {name: _Timer(name) for name in
               ("signature", "sample-tags", "track-signal", "file-manifest")}
     whole = _Timer("inventory (all four)")
+    # The three traversals walk_album replaced, against walk_album itself.
+    # `pick` is first_audio_file alone, which sample-tags also contains.
+    pick = _Timer("sample pick")
+    single = _Timer("single-walk")
     albums = 0
     files = 0
 
@@ -205,7 +209,8 @@ def main(argv=None) -> int:
                     continue
                 albums += 1
                 with phases["sample-tags"]:
-                    sample = collectioninv.first_audio_file(album_dir)
+                    with pick:
+                        sample = collectioninv.first_audio_file(album_dir)
                     if sample is not None:
                         collectioninv.read_file_tags(
                             sample, ID3, NoHeader, MutagenFile)
@@ -215,6 +220,12 @@ def main(argv=None) -> int:
                 with phases["file-manifest"]:
                     manifest = collectioninv.read_album_files(album_dir)
                 files += len(manifest)
+        # Outside `whole`, so the total above still means what it did. Runs
+        # AFTER the three on a cache they warmed -- the same warmth the
+        # three themselves enjoyed after the first of them.
+        for album_dir in album_dirs:
+            with single:
+                collectioninv.walk_album(album_dir)
         if n % 10 == 0:
             print(f"  {n}/{len(dirs)}  {whole.total:.1f}s", file=sys.stderr)
 
@@ -234,6 +245,12 @@ def main(argv=None) -> int:
         share = (timer.total / accounted * 100) if accounted else 0
         print(f"{timer.name:16} {timer.total:9.1f} {share:6.1f}% "
               f"{timer.total / albums * 1000:9.0f}")
+    print()
+    three = (phases["signature"].total + pick.total
+             + phases["file-manifest"].total)
+    print(f"the three walks (signature + sample pick + manifest): "
+          f"{three:.2f}s; walk_album, which replaces them: "
+          f"{single.total:.2f}s")
     print()
 
     signal = phases["track-signal"].total

@@ -112,6 +112,97 @@ def read_album_files(album_dir: Path) -> list:
     return out
 
 
+@dataclass(slots=True)
+class AlbumWalk:
+    """What one traversal of an album folder yields. See :func:`walk_album`."""
+    signature: Optional[tuple]
+    sample: Optional[Path]
+    files: list
+
+
+def walk_album(album_dir: Path) -> AlbumWalk:
+    """:func:`album_signature`, :func:`first_audio_file` and
+    :func:`read_album_files` from ONE traversal of the folder.
+
+    The three each walked the same folder: an rglob, an iterdir and an
+    os.walk, with an `is_file` and a `stat` per file in two of them -- up to
+    six filesystem calls per file and three listings per album, on every
+    album of every scan. Here a file costs one `lstat`; `DirEntry` answers
+    the type questions from the directory listing itself on Linux, where the
+    agent runs.
+
+    **The result is identical to the three, quirks included**, and
+    WalkAlbumTest pins it against them -- they are kept as the oracle. The
+    signature is the key of the production incremental cache: a formula that
+    drifted by one file would make the next incremental scan re-read the
+    whole collection. So, exactly as before:
+
+    * the signature counts audio files, FOLLOWING a symlinked file (the
+      original's `is_file()` and `stat()` both follow) but never descending
+      into a symlinked directory;
+    * the sample is the sorted-first audio file at the TOP level only,
+      symlinks followed;
+    * the manifest lists every regular file and NO symlink, `st_mtime` as a
+      float, sorted by POSIX relpath.
+
+    `os.lstat` rather than `DirEntry.stat()`: on Linux they are the same
+    single call, but on Windows the DirEntry's numbers come from the
+    directory entry, which NTFS updates lazily for a file still being
+    written -- the local backend must see what the old `Path.stat()` saw.
+    """
+    count = 0
+    total_size = 0
+    max_mtime = 0
+    top_audio: list = []
+    files: list = []
+
+    def visit(dirpath: Path, rel: str, top: bool) -> None:
+        nonlocal count, total_size, max_mtime
+        try:
+            with os.scandir(dirpath) as it:
+                entries = list(it)
+        except OSError:
+            return
+        subdirs: list = []
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    subdirs.append(entry.name)
+                    continue
+                audio = Path(entry.name).suffix.lower() in MUSIC_EXTENSIONS
+                if entry.is_symlink():
+                    # Counted and eligible as the sample, as the originals'
+                    # following is_file()/stat() had it -- but never in the
+                    # manifest, so a planted link cannot smuggle a file out.
+                    if not (audio and entry.is_file()):
+                        continue
+                    st = os.stat(entry.path)
+                else:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = os.lstat(entry.path)
+                    files.append((rel + entry.name, st.st_size, st.st_mtime))
+            except OSError:
+                continue
+            if audio:
+                count += 1
+                total_size += st.st_size
+                if st.st_mtime_ns > max_mtime:
+                    max_mtime = st.st_mtime_ns
+                if top:
+                    top_audio.append(dirpath / entry.name)
+        for name in sorted(subdirs):
+            visit(dirpath / name, f"{rel}{name}/", False)
+
+    visit(album_dir, "", True)
+    files.sort(key=lambda t: t[0])
+    return AlbumWalk(
+        signature=(count, total_size, max_mtime) if count else None,
+        sample=min(top_audio) if top_audio else None,
+        files=files,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Tag reading. Every function below this line was lifted verbatim from the
 # `seekr` CLI by AST extraction, not retyped -- retyping 20 functions is the
@@ -851,7 +942,10 @@ def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
         album_dirs = []
 
     for album_dir in album_dirs:
-        signature = album_signature(album_dir)
+        # ONE traversal for the signature, the sample and the manifest; they
+        # were three walks of the same folder. See walk_album.
+        walk = walk_album(album_dir)
+        signature = walk.signature
         if signature is None:
             continue  # no audio anywhere under it: not an album
         raw = album_dir.name.strip()
@@ -861,7 +955,7 @@ def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
         # ONE open of the sample file for all six answers. A multi-disc rip
         # keeps its audio in subdirectories, so there is no sample at this
         # level -- the album still counts, it just arrives untagged.
-        sample = first_audio_file(album_dir)
+        sample = walk.sample
         tags = (read_file_tags(sample, ID3, NoHeader, MutagenFile)
                 if sample is not None else FileTags())
         titles, durations = (
@@ -898,7 +992,7 @@ def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
             isrc=tags.release_keys.get("isrc"),
             track_titles=titles, track_durations=durations,
             track_tags=track_tags,
-            files=read_album_files(album_dir),
+            files=walk.files,
         ))
 
     return ArtistInventory(
