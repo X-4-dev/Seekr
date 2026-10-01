@@ -79,13 +79,14 @@ match:
         medium: 0.2
 
 lyrics:
-    auto: no
+    auto: yes
     fallback: ''
     dist_thresh: 0.20
     sources: [lrcmux, lrclib, genius]
     synced: no
     genius_api_keys_file: ~/beets/genius_keys.txt
-
+    proxy: http://100.64.10.14:3128
+    threads: 4
 
 fetchart:
     midwidth: 400
