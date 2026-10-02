@@ -691,6 +691,32 @@ class BlockedImportTest(_DBFixture):
         self.assertEqual(held["source"], "local")
         self.assertTrue(held["blocked"])
 
+    def test_a_name_resolving_to_a_blocked_mbid_is_tallied_blocked(self):
+        """The pre-pool gate only sees the feed's name and MBID. A name it
+        lets through can still RESOLVE to a blocked MBID, which
+        add_and_sync_artist's own gate holds as a placeholder. That must
+        land in the blocked bucket -- not 'Already present' -- and no want
+        step may run on the placeholder (which carries no MBID, so it is not
+        derived-blocked: the popular pass used to ask Last.fm about it)."""
+        va = "89ad4ac3-39f7-470e-963a-56509c546377"
+        for scope in ("popular", "all"):
+            with self.subTest(scope=scope), patch.object(
+                    sync, "_resolve_mb_anchor", return_value=(va, None, None)):
+                summary = sync._import_artist_list(
+                    _exploding_sources(), self.db,
+                    [{"name": "Diverse Interpreten", "mbid": None}],
+                    seed_key="tag", seed_value="test", want_scope=scope,
+                )
+                self.assertEqual(summary["blocked"], 1)
+                self.assertEqual(summary["blocked_names"],
+                                 ["Diverse Interpreten"])
+                self.assertEqual(len(summary["blocked_artist_ids"]), 1)
+                self.assertEqual(summary["already_existing"], 0)
+                self.assertEqual(summary["failed"], 0)
+                if scope == "popular":
+                    self.assertEqual(summary["popular_no_data"], 0)
+                    self.assertEqual(summary["popular_unmatched_tracks"], [])
+
     def test_holding_is_idempotent_across_imports(self):
         for _ in range(2):
             sync._import_artist_list(

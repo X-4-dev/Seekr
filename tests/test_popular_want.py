@@ -29,6 +29,18 @@ def _tracks(*titles):
             for i, t in enumerate(titles)]
 
 
+class _FakeLB:
+    """ListenBrainz stand-in: top_tracks keyed on mbid only."""
+
+    def __init__(self, by_mbid=None):
+        self._by_mbid = by_mbid or {}
+        self.calls = []
+
+    def top_tracks(self, *, mbid=None, name=None, limit=10):
+        self.calls.append({"mbid": mbid, "limit": limit})
+        return self._by_mbid.get(mbid, [])
+
+
 class _FakeLastfm:
     """Records top_tracks calls; per-key return values keyed on 'mbid:<x>' /
     'name:<x>'."""
@@ -217,6 +229,43 @@ class WantPopularForArtistTest(unittest.TestCase):
         # Studio release preferred over the compilation for "Hit One".
         self.assertEqual(self._wanted_ids(), {studio, other})
 
+    def test_albums_marked_counts_only_newly_wanted(self):
+        """A re-run must not report the same album as marked again: the
+        count means "newly put on the Wanted page", the same thing the
+        whole-discography sweep and the release feed count."""
+        debut = self._add_album("Debut", ["Hit One"])
+        sources = self._sources(_tracks("Hit One"))
+        first = sync.want_popular_for_artist(
+            sources, self.db, self.artist_id, top_n=1)
+        second = sync.want_popular_for_artist(
+            sources, self.db, self.artist_id, top_n=1)
+        self.assertEqual(first["albums_marked"], 1)
+        self.assertEqual(second["albums_marked"], 0)
+        # Still a match, and still wanted -- only the count changed.
+        self.assertEqual(second["tracks_matched"], 1)
+        self.assertEqual(self._wanted_ids(), {debut})
+
+    def test_import_want_step_failure_keeps_the_artist_in_its_bucket(self):
+        """The row exists before the want step runs, so a failure there must
+        not report the artist as Failed -- it lands in its bucket and the
+        error is surfaced separately."""
+        self._add_album("Debut", ["Hit One"])
+        sources = SimpleNamespace(
+            lastfm=_FakeLastfm(), deezer=_FakeDeezer(), musicbrainz=None,
+            priority=["musicbrainz"],
+        )
+        with patch.object(sync, "want_popular_for_artist",
+                          side_effect=RuntimeError("database is locked")):
+            summary = sync._import_artist_list(
+                sources, self.db, [{"name": "A", "mbid": "u1"}],
+                seed_key="tag", seed_value="t", want_scope="popular",
+            )
+        self.assertEqual(summary["failed"], 0)
+        self.assertEqual(summary["already_existing"], 1)
+        self.assertEqual(len(summary["errors"]), 1)
+        self.assertIn("database is locked", summary["errors"][0])
+        self.assertIn("A:", summary["errors"][0])
+
     def test_owned_album_satisfies_track(self):
         owned = self._add_album("Debut", ["Hit One"])
         self.db.set_owned(owned, True)
@@ -285,6 +334,131 @@ class WantPopularForArtistTest(unittest.TestCase):
         self.assertEqual(
             lastfm.calls[0]["limit"], 10 * sync._POPULAR_VARIANT_OVERFETCH,
         )
+
+
+class PopularSourceFitTest(unittest.TestCase):
+    """want_popular_for_artist checks the first popularity answer against the
+    artist's own catalogue and asks the next source when it fits poorly —
+    review #5, 2026-10-02. Measured that day: Last.fm's MBID lookup answered
+    28 of 54 namesake MBIDs with another artist's page ("Nirvana, 60s band
+    from the UK" got US Nirvana's chart)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = Database(str(Path(self._tmp.name) / "test.db"))
+        self.db.init()
+        self.artist_id, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id="u1", name="Nirvana",
+            mb_id="u1", deezer_id=42, monitor_mode="all",
+        )
+        # The UK band's catalogue.
+        self.db.upsert_albums(self.artist_id, [
+            _album_record("The Story of Simon Simopath", 1967),
+            _album_record("All of Us", 1968),
+        ])
+        ids = {a["title"]: a["id"]
+               for a in self.db.get_albums_for_artist(self.artist_id)}
+        self.simon, self.all_of_us = (ids["The Story of Simon Simopath"],
+                                      ids["All of Us"])
+        self.db.save_tracks(self.simon, [
+            {"medium_number": 1, "position": 1, "title": "Pentecost Hotel"},
+            {"medium_number": 1, "position": 2, "title": "Wings of Love"},
+        ])
+        self.db.save_tracks(self.all_of_us, [
+            {"medium_number": 1, "position": 1, "title": "Rainbow Chaser"},
+            # A generic title the famous band's chart also carries.
+            {"medium_number": 1, "position": 2, "title": "Lithium"},
+        ])
+
+    def tearDown(self):
+        self.db.close()
+        self._tmp.cleanup()
+
+    FAMOUS = ("Smells Like Teen Spirit", "Come as You Are", "Lithium",
+              "Heart-Shaped Box")
+
+    def _wanted(self):
+        return {a["id"] for a in self.db.get_albums_for_artist(self.artist_id)
+                if a["wanted"]}
+
+    def test_a_fitting_first_answer_asks_nobody_else(self):
+        deezer = _FakeDeezer(_tracks("Rainbow Chaser"))
+        sources = SimpleNamespace(
+            lastfm=_FakeLastfm({"mbid:u1": _tracks(
+                "Pentecost Hotel", "Rainbow Chaser")}),
+            listenbrainz=_FakeLB(), deezer=deezer)
+        stats = sync.want_popular_for_artist(
+            sources, self.db, self.artist_id, top_n=2)
+        self.assertEqual(stats["popularity_source"], "lastfm")
+        self.assertEqual(stats["popularity_sources_tried"], 1)
+        self.assertEqual(deezer.calls, [])
+        self.assertEqual(sources.listenbrainz.calls, [])
+        self.assertEqual(sources.lastfm.calls[0]["mbid"], "u1")
+        self.assertEqual(len(sources.lastfm.calls), 1)
+
+    def test_a_namesakes_chart_is_passed_over_for_a_fitting_one(self):
+        """Last.fm's MBID lookup hands back the famous band's chart: one
+        generic title of four is in this catalogue. Deezer, keyed on the
+        artist's own id, fits — and its albums are the ones wanted, not the
+        album the generic 'Lithium' would have reached."""
+        lastfm = _FakeLastfm({"mbid:u1": _tracks(*self.FAMOUS),
+                              "name:Nirvana": _tracks(*self.FAMOUS)})
+        deezer = _FakeDeezer(_tracks("Pentecost Hotel", "Wings of Love"))
+        sources = SimpleNamespace(lastfm=lastfm, listenbrainz=_FakeLB(),
+                                  deezer=deezer)
+        stats = sync.want_popular_for_artist(
+            sources, self.db, self.artist_id, top_n=4)
+        self.assertEqual(stats["popularity_source"], "deezer")
+        self.assertEqual(self._wanted(), {self.simon})
+        self.assertEqual(stats["tracks_unmatched"], 0)
+        # The name lookup returned the same page as the MBID lookup: asked,
+        # but not counted as a second opinion.
+        self.assertEqual(stats["popularity_sources_tried"], 2)
+        self.assertEqual(len(lastfm.calls), 2)
+
+    def test_the_name_lookup_can_be_the_fitting_answer(self):
+        """The reverse case (Last.fm files 'Kiss' under another MBID): the
+        MBID lookup lands elsewhere, the name lookup is this artist's own
+        page. Its answer fits, so the chain stops there."""
+        lastfm = _FakeLastfm({
+            "mbid:u1": _tracks(*self.FAMOUS),
+            "name:Nirvana": _tracks("Rainbow Chaser", "Pentecost Hotel"),
+        })
+        deezer = _FakeDeezer(_tracks("Wings of Love"))
+        sources = SimpleNamespace(lastfm=lastfm, listenbrainz=_FakeLB(),
+                                  deezer=deezer)
+        stats = sync.want_popular_for_artist(
+            sources, self.db, self.artist_id, top_n=2)
+        self.assertEqual(stats["popularity_source"], "lastfm")
+        self.assertEqual(stats["popularity_sources_tried"], 2)
+        self.assertEqual(deezer.calls, [])
+        self.assertEqual(self._wanted(), {self.simon, self.all_of_us})
+
+    def test_nothing_fits_takes_the_best_match_earliest_first(self):
+        """No answer clears the bar: the one matching most songs wins, and
+        a tie goes to the earlier source — so it can never do worse than
+        taking the first answer did."""
+        lastfm = _FakeLastfm({"mbid:u1": _tracks(*self.FAMOUS)})
+        deezer = _FakeDeezer(_tracks("Unknown 1", "Unknown 2", "Lithium",
+                                     "Unknown 3"))
+        sources = SimpleNamespace(lastfm=lastfm, listenbrainz=_FakeLB(),
+                                  deezer=deezer)
+        stats = sync.want_popular_for_artist(
+            sources, self.db, self.artist_id, top_n=4)
+        self.assertEqual(stats["popularity_source"], "lastfm")
+        self.assertEqual(stats["popularity_sources_tried"], 2)
+        self.assertEqual(stats["tracks_matched"], 1)
+
+    def test_listenbrainz_is_asked_before_deezer(self):
+        lastfm = _FakeLastfm({"mbid:u1": _tracks(*self.FAMOUS)})
+        lb = _FakeLB({"u1": _tracks("Wings of Love", "Rainbow Chaser")})
+        deezer = _FakeDeezer(_tracks("Pentecost Hotel"))
+        sources = SimpleNamespace(lastfm=lastfm, listenbrainz=lb,
+                                  deezer=deezer)
+        stats = sync.want_popular_for_artist(
+            sources, self.db, self.artist_id, top_n=2)
+        self.assertEqual(stats["popularity_source"], "listenbrainz")
+        self.assertEqual(deezer.calls, [])
 
 
 if __name__ == "__main__":

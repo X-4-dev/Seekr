@@ -209,8 +209,11 @@ SECTIONS = (
                 "SEEKR_POPULAR_TRACKS_DEFAULT", KIND_PLAIN, "10",
                 "Default top-track count for the 'popular releases only' "
                 "wanted scope when adding or importing artists: the albums "
-                "containing the artist's N most-streamed tracks (Last.fm, "
-                "Deezer fallback) are marked wanted.",
+                "containing the artist's N most-streamed tracks are marked "
+                "wanted. Popularity comes from Last.fm; ListenBrainz and "
+                "Deezer are asked when Last.fm has nothing, or when its "
+                "answer barely matches the artist's catalogue (a namesake's "
+                "chart).",
                 editable=True,
                 value_type="int", min_value=1, max_value=100,
                 default="10",

@@ -20,7 +20,7 @@ import os
 import re
 import sqlite3
 import threading
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Optional, NamedTuple
@@ -3812,73 +3812,108 @@ def _group_title_variants(
     return [groups[key] for key in order[:max(0, limit)]]
 
 
-def _fetch_top_track_titles(
+def _iter_top_track_titles(
     sources: SourceRegistry, db: Database, artist_id: int, limit: int,
-) -> tuple[list[str], Optional[str]]:
-    """Top-`limit` most-streamed track titles for an artist, most popular
-    first, plus which source supplied them ('lastfm' | 'deezer' | None).
+) -> Iterator[tuple[list[str], str]]:
+    """Every popularity source's answer for an artist, one hop at a time, as
+    ``(titles, source)`` — most popular first, empty answers skipped.
 
-    Chain: Last.fm keyed on the artist's mb_id; if an mbid attempt returned
-    nothing, retry Last.fm by (de-disambiguated) name — Last.fm's mbid index
-    is patchy; if still nothing, Deezer /artist/{id}/top via deezer_id.
+    Order: Last.fm keyed on the artist's mb_id; Last.fm by (de-disambiguated)
+    name — Last.fm's mbid index is patchy; ListenBrainz by mb_id; Deezer
+    /artist/{id}/top via deezer_id. Lazy, so a caller that is satisfied by
+    the first answer spends exactly the requests the old first-answer chain
+    did, and nothing past it.
+
     Every hop is null-tolerant and exception-swallowing (an import worker
-    thread must never die here); an artist unknown everywhere yields
-    ([], None).
+    thread must never die here).
     """
     artist = db.get_artist(artist_id)
     if not artist:
-        return [], None
+        return
+    name = strip_disambiguation(artist["name"])
 
-    hits: list = []
-    tried_mbid = False
-    try:
-        if artist["mb_id"]:
-            tried_mbid = True
-            hits = sources.lastfm.top_tracks(mbid=artist["mb_id"], limit=limit)
-        else:
-            hits = sources.lastfm.top_tracks(
-                name=strip_disambiguation(artist["name"]), limit=limit,
-            )
-    except Exception:
-        log.exception("Last.fm top_tracks failed for artist %s", artist_id)
-    if not hits and tried_mbid:
+    def _hop(label: str, call) -> list[str]:
         try:
-            hits = sources.lastfm.top_tracks(
-                name=strip_disambiguation(artist["name"]), limit=limit,
-            )
+            hits = call() or []
         except Exception:
-            log.exception(
-                "Last.fm top_tracks name retry failed for artist %s", artist_id,
-            )
-    if hits:
-        return [t.title for t in hits[:limit]], "lastfm"
+            log.exception("%s top_tracks failed for artist %s",
+                          label, artist_id)
+            return []
+        return [t.title for t in hits[:limit]]
 
-    # ListenBrainz popularity — complementary to Last.fm and MBID-keyed, so
-    # only attempted when the artist carries an mb_id (the endpoint has no name
-    # lookup). Fills gaps where Last.fm's patchy mbid index came up empty. LB's
-    # popularity API is periodically disabled under load; top_tracks returns []
-    # then and we fall through to Deezer. `listenbrainz` is guaranteed on the
-    # real registry; getattr keeps partial source stand-ins tolerant of its
-    # absence (the source is optional discovery, never sync-integrity).
+    if artist["mb_id"]:
+        titles = _hop("Last.fm", lambda: sources.lastfm.top_tracks(
+            mbid=artist["mb_id"], limit=limit))
+        if titles:
+            yield titles, "lastfm"
+    titles = _hop("Last.fm", lambda: sources.lastfm.top_tracks(
+        name=name, limit=limit))
+    if titles:
+        yield titles, "lastfm"
+
+    # ListenBrainz popularity is MBID-only (no name lookup). Keyless, it is
+    # mostly unusable: measured 2026-10-02, 401 on all but one of a dozen
+    # calls, the one 200 a repeat of an artist asked minutes earlier. It
+    # costs a request only when an earlier answer was refused or absent.
+    # `listenbrainz` is guaranteed on the real registry; getattr keeps
+    # partial source stand-ins tolerant of its absence.
     lb = getattr(sources, "listenbrainz", None)
     if lb is not None and artist["mb_id"]:
-        try:
-            hits = lb.top_tracks(mbid=artist["mb_id"], limit=limit)
-        except Exception:
-            log.exception(
-                "ListenBrainz top_tracks failed for artist %s", artist_id,
-            )
-        if hits:
-            return [t.title for t in hits[:limit]], "listenbrainz"
+        titles = _hop("ListenBrainz", lambda: lb.top_tracks(
+            mbid=artist["mb_id"], limit=limit))
+        if titles:
+            yield titles, "listenbrainz"
 
     if artist["deezer_id"]:
-        try:
-            hits = sources.deezer.top_tracks(artist["deezer_id"], limit=limit)
-        except Exception:
-            log.exception("Deezer top_tracks failed for artist %s", artist_id)
-        if hits:
-            return [t.title for t in hits[:limit]], "deezer"
-    return [], None
+        titles = _hop("Deezer", lambda: sources.deezer.top_tracks(
+            artist["deezer_id"], limit=limit))
+        if titles:
+            yield titles, "deezer"
+
+
+def _fetch_top_track_titles(
+    sources: SourceRegistry, db: Database, artist_id: int, limit: int,
+) -> tuple[list[str], Optional[str]]:
+    """The FIRST popularity source to answer for an artist: ``(titles,
+    source)`` with source 'lastfm' | 'listenbrainz' | 'deezer', or
+    ``([], None)`` when none does. See ``_iter_top_track_titles`` for the
+    order; ``want_popular_for_artist`` reads further when the first answer
+    does not fit the artist's catalogue."""
+    return next(_iter_top_track_titles(sources, db, artist_id, limit),
+                ([], None))
+
+
+# How much of a popularity answer must match the artist's own catalogue
+# before it is believed without asking the next source.
+#
+# Why an answer needs checking at all — measured 2026-10-02 against the live
+# APIs, 57 MusicBrainz artists sharing 30 common names: Last.fm answered 54
+# of them BY MBID, and 28 of those 54 answers were a page Last.fm files
+# under a different MBID — "Nirvana, 60s band from the UK" is handed US
+# Nirvana's chart. The page's MBID cannot decide it: it differs for the
+# famous artists too (Last.fm files "Bob Marley" and "Kiss" under other
+# MusicBrainz entities, none of them merges), so a refuse-on-mismatch rule
+# would refuse KISS's correct chart. What does decide it is whether the
+# titles are this artist's songs, and the catalogue already in hand says.
+#
+# 0.5 sits far from both populations: a right chart matches most of its
+# songs (unmatched ran 2.4% for mainstream artists and 10–20% for the long
+# tail, measured 2026-08-27), and a namesake's chart matches almost none.
+_POPULAR_ACCEPT_MATCH_RATE = 0.5
+
+
+def _count_matched_songs(
+    groups: list[list[str]],
+    index: dict[str, list[dict]],
+    loose_index: dict[str, list[dict]],
+) -> int:
+    """How many of `groups` (songs) the catalogue holds under either tier of
+    `_want_albums_containing_track_groups`' ladder."""
+    return sum(
+        1 for spellings in groups
+        if _lookup_spellings(index, spellings)
+        or _lookup_spellings(loose_index, spellings, key=_song_key)
+    )
 
 
 def want_popular_for_artist(
@@ -3890,59 +3925,97 @@ def want_popular_for_artist(
     album_executor: Optional[ThreadPoolExecutor] = None,
 ) -> dict:
     """Mark wanted the albums best containing the artist's top-N most-
-    streamed tracks (Last.fm, Deezer fallback).
+    streamed tracks (Last.fm, then ListenBrainz/Deezer).
+
+    The first source's answer is checked against the artist's own
+    catalogue. When less than ``_POPULAR_ACCEPT_MATCH_RATE`` of its songs
+    are there — the signature of a source answering for a namesake — the
+    next source is asked, and the answer matching the most songs wins
+    (earlier source on a tie). The first answer is always a candidate, so
+    this never matches fewer songs than taking it would; an answer that fits
+    costs nothing extra.
 
     Returns the _want_albums_containing_tracks stats dict plus
-    {"top_tracks_found": int, "popularity_source": str | None}.
+    {"top_tracks_found": int, "popularity_source": str | None,
+    "popularity_sources_tried": int}.
     When no source has popularity data, marks NOTHING wanted (the caller
     chose a narrow scope; flooding the whole discography would be worse)
     and returns top_tracks_found=0 so callers can surface it.
     """
+    no_data = {
+        "tracks_matched": 0,
+        "tracks_owned": 0,
+        "tracks_unmatched": 0,
+        "albums_marked": 0,
+        "tracks_resolved_loose": 0,
+        "unmatched": [],
+        "top_tracks_found": 0,
+        "popularity_source": None,
+        "popularity_sources_tried": 0,
+    }
     if db.is_artist_blocked(artist_id):
         # Same shape as the "no popularity data" exit below: nothing was
         # marked, and the caller reads top_tracks_found to say so.
         log.info("skipping popularity fetch for blocked artist %s", artist_id)
-        return {
-            "tracks_matched": 0,
-            "tracks_owned": 0,
-            "tracks_unmatched": 0,
-            "albums_marked": 0,
-            "tracks_resolved_loose": 0,
-            "unmatched": [],
-            "top_tracks_found": 0,
-            "popularity_source": None,
-        }
+        return no_data
     n = top_n if top_n else (
         settings.resolve_typed(db, "SEEKR_POPULAR_TRACKS_DEFAULT") or 10
     )
     # Read deeper than n and collapse variants back to n songs: see
     # _group_title_variants. Still a single request per source.
-    titles, src = _fetch_top_track_titles(
+    answers = _iter_top_track_titles(
         sources, db, artist_id, n * _POPULAR_VARIANT_OVERFETCH,
     )
-    if not titles:
+    first = next(answers, None)
+    if first is None:
         log.info(
             "no popularity data for artist %s — nothing marked wanted",
             artist_id,
         )
-        return {
-            "tracks_matched": 0,
-            "tracks_owned": 0,
-            "tracks_unmatched": 0,
-            "albums_marked": 0,
-            "tracks_resolved_loose": 0,
-            "unmatched": [],
-            "top_tracks_found": 0,
-            "popularity_source": None,
-        }
-    groups = _group_title_variants(titles, n)
+        return no_data
+
+    # Built once, after we know some source answered (so an artist with no
+    # popularity data still costs no track fetch), and shared by the fit
+    # check and the marking below.
+    indexes = _catalogue_title_indexes(
+        sources, db, artist_id, album_executor=album_executor,
+    )
+
+    best = None             # (matched, groups, source)
+    tried = 0
+    seen: set[tuple] = set()
+    for titles, src in itertools.chain([first], answers):
+        groups = _group_title_variants(titles, n)
+        signature = tuple(tuple(g) for g in groups)
+        if signature in seen:
+            # Last.fm's name lookup often lands on the very page its mbid
+            # lookup did; the same answer twice is not a second opinion.
+            continue
+        seen.add(signature)
+        tried += 1
+        matched = _count_matched_songs(groups, *indexes)
+        if best is None or matched > best[0]:
+            best = (matched, groups, src)
+        if matched >= len(groups) * _POPULAR_ACCEPT_MATCH_RATE:
+            break
+        log.info(
+            "popularity answer from %s fits artist %s poorly (%d of %d "
+            "songs in the catalogue) — asking the next source",
+            src, artist_id, matched, len(groups),
+        )
+    _, groups, src = best
+    if tried > 1:
+        log.info("popularity for artist %s: chose %s after %d answers",
+                 artist_id, src, tried)
     stats = _want_albums_containing_track_groups(
         sources, db, artist_id, groups, album_executor=album_executor,
+        indexes=indexes,
     )
     # Distinct SONGS, not raw titles — the over-fetched spellings are an
     # implementation detail and must not inflate what the panel reports.
     return {
         **stats, "top_tracks_found": len(groups), "popularity_source": src,
+        "popularity_sources_tried": tried,
     }
 
 
@@ -4141,7 +4214,9 @@ def _want_albums_containing_tracks(
     it's monitored.
 
     Returns {tracks_matched, tracks_owned, tracks_unmatched, albums_marked,
-    tracks_resolved_loose, unmatched: [titles]}.
+    tracks_resolved_loose, unmatched: [titles]}. ``albums_marked`` counts
+    albums this call NEWLY put on the Wanted page; one already wanted is a
+    match but not a mark (same meaning as _want_release_groups').
 
     Every title is counted separately — the Spotify tracks mode needs one
     tally entry per playlist entry. The popular scope wants several spellings
@@ -4154,28 +4229,17 @@ def _want_albums_containing_tracks(
     )
 
 
-def _want_albums_containing_track_groups(
+def _catalogue_title_indexes(
     sources: SourceRegistry,
     db: Database,
     artist_id: int,
-    groups: list[list[str]],
     *,
     album_executor: Optional[ThreadPoolExecutor] = None,
-) -> dict:
-    """``_want_albums_containing_tracks`` over groups of spellings.
-
-    Each group is ONE song, and every spelling in it is tried before the song
-    counts as unmatched — so a top-ranked "Hit - Radio Edit" no longer misses
-    while the library's plain "Hit" sits unconsulted two slots below. The best
-    album is chosen across the union of every spelling's candidates, which
-    prefers the studio release over the compilation that happens to carry the
-    radio edit. The tally counts songs; ``unmatched`` reports each missing
-    song under its highest-ranked spelling.
-
-    The ladder runs per SONG, not per spelling: the loose tier is consulted
-    only once every spelling has missed exactly, so one spelling matching
-    word-for-word still decides the album for the whole group.
-    """
+) -> tuple[dict[str, list[dict]], dict[str, list[dict]]]:
+    """The artist's stored track titles as ``(index, loose_index)``:
+    ``normalize_title`` -> albums holding it, and ``_song_key`` -> albums
+    holding it — the two tiers of ``_want_albums_containing_track_groups``.
+    Fetches missing track listings first."""
     # Track listings may not exist yet for a freshly-added (or long-idle)
     # artist; fetch them first — same recipe as _want_all_unowned. A failure
     # is non-fatal: match against whatever listings exist.
@@ -4210,6 +4274,40 @@ def _want_albums_containing_track_groups(
                 )
                 if loose:
                     loose_index.setdefault(loose, []).append(albums[album_id])
+    return index, loose_index
+
+
+def _want_albums_containing_track_groups(
+    sources: SourceRegistry,
+    db: Database,
+    artist_id: int,
+    groups: list[list[str]],
+    *,
+    album_executor: Optional[ThreadPoolExecutor] = None,
+    indexes: Optional[tuple[dict, dict]] = None,
+) -> dict:
+    """``_want_albums_containing_tracks`` over groups of spellings.
+
+    Each group is ONE song, and every spelling in it is tried before the song
+    counts as unmatched — so a top-ranked "Hit - Radio Edit" no longer misses
+    while the library's plain "Hit" sits unconsulted two slots below. The best
+    album is chosen across the union of every spelling's candidates, which
+    prefers the studio release over the compilation that happens to carry the
+    radio edit. The tally counts songs; ``unmatched`` reports each missing
+    song under its highest-ranked spelling.
+
+    The ladder runs per SONG, not per spelling: the loose tier is consulted
+    only once every spelling has missed exactly, so one spelling matching
+    word-for-word still decides the album for the whole group.
+
+    `indexes` is a ``_catalogue_title_indexes`` result the caller already
+    built (want_popular_for_artist checks a source's answer against it
+    first); None builds it here.
+    """
+    index, loose_index = indexes if indexes is not None else (
+        _catalogue_title_indexes(
+            sources, db, artist_id, album_executor=album_executor)
+    )
 
     stats = {
         "tracks_matched": 0,
@@ -4269,7 +4367,13 @@ def _want_albums_containing_track_groups(
             ),
         )
         stats["tracks_matched"] += 1
-        if best["monitored"] and best["id"] not in marked:
+        # NEWLY wanted only. An album already on the Wanted page is left
+        # alone and not counted: counting it reported the same N on every
+        # re-run, and made Fill discographies sum this against
+        # _want_whole_discography's newly-wanted count as if they meant the
+        # same thing.
+        if (best["monitored"] and not best["wanted"]
+                and best["id"] not in marked):
             db.set_album_wanted(best["id"], True)
             marked.add(best["id"])
     stats["albums_marked"] = len(marked)
@@ -5917,6 +6021,16 @@ def _import_artist_list(
             # add was refused before db.add_artist, so there is even less of a
             # row here than in the empty case.
             return {"status": result["status"], "namesakes": namesakes}
+        if result["status"] == "blocked":
+            # The name was not on the blocklist (the pre-pool gate let it
+            # through) but what it RESOLVED to is: add_and_sync_artist's own
+            # gate caught the MBID and held a local placeholder. Same outcome
+            # as a pre-pool refusal, so the same bucket. Falling through used
+            # to run the want step on the placeholder -- which carries no
+            # MBID, so it is not derived-blocked and the popular pass asked
+            # Last.fm about it by name -- and then the tally's catch-all
+            # reported the refusal as "Already present".
+            return {"status": "blocked", "artist_id": result["artist_id"]}
         is_new = result["status"] == "ok"
         # add_and_sync_artist deliberately skips the sync for an artist that
         # already exists. When asked to, refresh its discography so releases
@@ -5937,16 +6051,26 @@ def _import_artist_list(
         # already existed (both are re-monitored to 'all' so their unowned
         # albums qualify). "none" and 'selected'/'none' monitor modes leave
         # the wanted choice to the user.
+        #
+        # Guarded like the hook and the genre gather below: the artist row is
+        # already added (or already existed) by now, so a failure here must
+        # not raise out of _do -- that tallied an artist the run DID add as
+        # "Failed", with nothing to say it was kept. It lands in its bucket
+        # and the error rides along to the summary's error list instead.
         if monitor_mode == "all":
-            if want_scope == "all":
-                _want_all_unowned(result["artist_id"], artist["name"])
-            elif want_scope == "popular":
-                result = {
-                    **result,
-                    "popular": _want_popular_unowned(
-                        result["artist_id"], artist["name"]
-                    ),
-                }
+            try:
+                if want_scope == "all":
+                    _want_all_unowned(result["artist_id"], artist["name"])
+                elif want_scope == "popular":
+                    result = {
+                        **result,
+                        "popular": _want_popular_unowned(
+                            result["artist_id"], artist["name"]
+                        ),
+                    }
+            except Exception as exc:
+                log.exception("want step failed for %s", artist["name"])
+                result = {**result, "want_error": str(exc)}
         if per_artist_hook is not None:
             try:
                 per_artist_hook(artist, result)
@@ -6053,12 +6177,28 @@ def _import_artist_list(
                     f"{artist['name']}: source unavailable — not imported, "
                     f"retry later"
                 )
+            elif result["status"] == "blocked":
+                # Blocked by the MBID the name resolved to (see _do). Same
+                # bucket as the pre-pool refusals above.
+                summary["blocked"] += 1
+                summary["blocked_names"].append(artist["name"])
+                if result.get("artist_id") is not None and (
+                        result["artist_id"]
+                        not in summary["blocked_artist_ids"]):
+                    summary["blocked_artist_ids"].append(result["artist_id"])
             elif result["status"] == "ok":
                 summary["added"] += 1
                 summary["added_names"].append(artist["name"])
             else:  # "exists"
                 summary["already_existing"] += 1
                 summary["already_existing_names"].append(artist["name"])
+            if result.get("want_error"):
+                # The artist is in its bucket above; the wanting is what
+                # failed, and the operator needs to know it did not happen.
+                summary["errors"].append(
+                    f"{artist['name']}: added, but marking albums wanted "
+                    f"failed — {result['want_error']}"
+                )
             # Orthogonal to the buckets above: this artist imported fine, and
             # separately MusicBrainz holds another real artist of the same
             # name. Tallied after the if/elif rather than inside "ok" because
