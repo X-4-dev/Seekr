@@ -7,6 +7,7 @@ All sync logic lives in sync.py; source clients in sources/*.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 import re
@@ -73,6 +74,7 @@ from sync import (
     enrich_library_genres,
     fetch_tracks_for_single_album,
     fetch_tracks_only_for_artist,
+    fill_just_wanted,
     import_lastfm_similar,
     import_lastfm_tag,
     import_listenbrainz_chart,
@@ -884,6 +886,9 @@ async def lifespan(app: FastAPI):
     # Fill missing track durations for wanted albums, in place, a batch at a
     # time -- what the downloader's duration gate compares against.
     _duration_backfill_stop.clear()
+    _duration_backfill_wake.clear()
+    if _hint_just_wanted not in db._wanted_listeners:
+        db.add_wanted_listener(_hint_just_wanted)
     threading.Thread(target=_duration_backfill_loop, args=(sources,),
                      name="duration-backfill", daemon=True).start()
 
@@ -899,6 +904,7 @@ async def lifespan(app: FastAPI):
         _claim_reaper_stop.set()
         _fleet_alert_stop.set()
         _duration_backfill_stop.set()
+        _duration_backfill_wake.set()
         _planner_stats_stop.set()
         sources.close()
 
@@ -2353,10 +2359,43 @@ def _fleet_alert_loop() -> None:
 # so without this the downloader's duration gate has nothing to compare for
 # almost every album it is asked to fetch. 20 albums per 5 minutes is at most
 # ~60 source calls per pass, well inside the per-IP Discogs budget a full sync
-# also draws on, and walks a wanted list of thousands in a few days.
+# also draws on, and walks a wanted list of thousands in a few days. The
+# backlog is read in queue order (db.albums_needing_durations).
+#
+# Albums that have JUST been queued go first: db.add_wanted_listener hands
+# their ids to _hint_just_wanted, which wakes the loop at once. A pass then
+# takes up to one batch of them (sync.fill_just_wanted) instead of the
+# backlog, and while hints remain the next pass comes after
+# DURATION_HINT_GAP_SECONDS rather than the full interval -- a "want all" of
+# a big artist drains at ~80 albums a minute, not 20 per 5 minutes, without
+# letting a burst take the Discogs budget a running sync needs.
 DURATION_BACKFILL_INTERVAL_SECONDS = 300
 DURATION_BACKFILL_BATCH = 20
+DURATION_HINT_GAP_SECONDS = 15
 _duration_backfill_stop = threading.Event()
+# Set by a hint or by stop: the loop's sleep. Separate from the stop event so
+# a hint cannot be mistaken for shutdown.
+_duration_backfill_wake = threading.Event()
+# Just-wanted album ids, oldest hint first (a dict as an ordered set).
+_duration_hints: dict[int, None] = {}
+_duration_hints_lock = threading.Lock()
+
+
+def _hint_just_wanted(album_ids: list[int]) -> None:
+    """db wanted-listener: queue the ids and wake the backfill. Runs on the
+    wanting request's thread, so it only records and signals."""
+    with _duration_hints_lock:
+        for album_id in album_ids:
+            _duration_hints[album_id] = None
+    _duration_backfill_wake.set()
+
+
+def _take_hints(limit: int) -> list[int]:
+    with _duration_hints_lock:
+        taken = list(itertools.islice(_duration_hints, limit))
+        for album_id in taken:
+            del _duration_hints[album_id]
+    return taken
 
 
 def _duration_backfill_once(sources_registry) -> int:
@@ -2371,9 +2410,39 @@ def _duration_backfill_once(sources_registry) -> int:
     return filled
 
 
+def _duration_fill_hinted_once(sources_registry, album_ids: list[int]) -> int:
+    """One pass over just-wanted albums. Never raises, like the backlog
+    pass. Returns the number of tracks filled."""
+    try:
+        _albums, filled = fill_just_wanted(sources_registry, db, album_ids)
+    except Exception:
+        log.exception("just-wanted duration fill failed")
+        return 0
+    return filled
+
+
 def _duration_backfill_loop(sources_registry) -> None:
-    while not _duration_backfill_stop.wait(DURATION_BACKFILL_INTERVAL_SECONDS):
-        _duration_backfill_once(sources_registry)
+    # The backlog keeps its own clock, so a steady trickle of hints -- each
+    # one a wake -- cannot postpone the backlog pass for ever.
+    last_backlog = time.monotonic()
+    timeout = DURATION_BACKFILL_INTERVAL_SECONDS
+    while True:
+        _duration_backfill_wake.wait(timeout)
+        if _duration_backfill_stop.is_set():
+            return
+        _duration_backfill_wake.clear()
+        hinted = _take_hints(DURATION_BACKFILL_BATCH)
+        if hinted:
+            _duration_fill_hinted_once(sources_registry, hinted)
+        if time.monotonic() - last_backlog >= DURATION_BACKFILL_INTERVAL_SECONDS:
+            _duration_backfill_once(sources_registry)
+            last_backlog = time.monotonic()
+        with _duration_hints_lock:
+            more = bool(_duration_hints)
+        until_backlog = max(0.0, DURATION_BACKFILL_INTERVAL_SECONDS
+                            - (time.monotonic() - last_backlog))
+        timeout = (min(DURATION_HINT_GAP_SECONDS, until_backlog) if more
+                   else until_backlog)
 
 
 # Planner statistics that have fallen behind the library

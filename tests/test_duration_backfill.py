@@ -17,7 +17,9 @@ for DURATION_RECHECK_DAYS.
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
+import db as db_module
 import sync
 from sources import RemoteTrack
 from tests.test_sync import _FakeDeezer, _FakeDiscogs, _FakeMB, _FakeRegistry, _SyncDBFixture
@@ -238,3 +240,251 @@ class BackgroundJobTest(_Fixture):
         finally:
             client.__exit__(None, None, None)
         self.assertTrue(self._main._duration_backfill_stop.is_set())
+
+
+class WantedListenerTest(_Fixture):
+    """db.add_wanted_listener: told exactly which albums just became wanted."""
+
+    def setUp(self):
+        super().setUp()
+        self.heard: list[list[int]] = []
+        self.db.add_wanted_listener(self.heard.append)
+
+    def _unwanted(self, title, **kw):
+        return self._album(title, wanted=False, **kw)
+
+    def test_a_single_want_reports_the_album(self):
+        aid = self._unwanted("One")
+        self.db.set_album_wanted(aid, True)
+        self.assertEqual(self.heard, [[aid]])
+
+    def test_re_wanting_an_already_wanted_album_reports_nothing(self):
+        aid = self._album("Already")  # wanted by the fixture
+        self.heard.clear()
+        self.db.set_album_wanted(aid, True)
+        self.db.set_albums_wanted_bulk([aid], True)
+        self.assertEqual(self.heard, [])
+
+    def test_unwanting_reports_nothing(self):
+        aid = self._album("Leaving")
+        self.heard.clear()
+        self.db.set_album_wanted(aid, False)
+        self.assertEqual(self.heard, [])
+
+    def test_bulk_reports_only_the_albums_that_flipped(self):
+        a = self._unwanted("A")
+        b = self._album("B")  # already wanted
+        self.heard.clear()
+        self.db.set_albums_wanted_bulk([a, b, 999_999], True)
+        self.assertEqual(self.heard, [[a]])
+
+    def test_want_all_for_an_artist_reports_its_flipped_albums(self):
+        aid = self._unwanted("Artist Album")
+        artist_id = self.db.get_album(aid)["artist_id"]
+        self.db.set_wanted_for_artist(artist_id, True)
+        self.assertEqual(self.heard, [[aid]])
+
+    def test_a_blocked_artist_reports_nothing(self):
+        aid = self._unwanted("Blocked")
+        self.db.add_artist_block(name="Artist Blocked")
+        self.db.set_album_wanted(aid, True)
+        self.assertEqual(self.heard, [])
+
+    def test_a_failing_listener_never_fails_the_write(self):
+        def _boom(ids):
+            raise RuntimeError("listener boom")
+        self.db.add_wanted_listener(_boom)
+        aid = self._unwanted("Sturdy")
+        with self.assertLogs("db", level="ERROR"):
+            self.db.set_album_wanted(aid, True)
+        self.assertEqual(self.db.get_album(aid)["wanted"], 1)
+        self.assertEqual(self.heard, [[aid]])  # the other listener still ran
+
+
+class QueueOrderTest(_Fixture):
+    """The backlog follows the downloader's queue order, not album id."""
+
+    def test_a_prioritised_artist_is_filled_before_older_albums(self):
+        old = self._album("Old", tracks=self._rows(("A", None)))
+        new = self._album("New", tracks=self._rows(("B", None)))
+        self.assertEqual([a["id"] for a in self.db.albums_needing_durations(10)],
+                         [old, new])
+        self.db.reorder_wanted_artists([self.db.get_album(new)["artist_id"]])
+        self.assertEqual([a["id"] for a in self.db.albums_needing_durations(10)],
+                         [new, old])
+
+    def test_it_is_the_claim_order(self):
+        # Whatever the downloader would claim first is filled first.
+        ids = [self._album(t, tracks=self._rows(("x", None))) for t in "CAB"]
+        self.db.reorder_wanted_artists(
+            [self.db.get_album(ids[2])["artist_id"],
+             self.db.get_album(ids[0])["artist_id"]])
+        claim_order = [r["id"] for r in self.db._connect().execute(
+            db_module.CLAIM_SELECT_SQL, (0, "w", 0, 10))]
+        self.assertEqual([a["id"] for a in self.db.albums_needing_durations(10)],
+                         claim_order)
+
+    def test_artist_fifo_counts_every_wanted_album(self):
+        # Artist X was queued first (its complete album is oldest); its gapped
+        # album came later. The FIFO key must still rank X ahead of Y.
+        x_done = self._album("X", tracks=self._rows(("a", 100)))
+        y_gap = self._album("Y", tracks=self._rows(("b", None)))
+        x_artist = self.db.get_album(x_done)["artist_id"]
+        self.db.upsert_albums(x_artist, [{
+            "title": "X Later", "year": 1999, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": 900,
+            "discogs_release_id": None, "mb_release_group_id": None,
+            "deezer_album_id": None}])
+        x_gap = next(a["id"] for a in self.db.get_albums_for_artist(x_artist)
+                     if a["title"] == "X Later")
+        self.db.save_tracks(x_gap, self._rows(("c", None)))
+        self.db.set_album_wanted(x_gap, True)
+        self.assertEqual([a["id"] for a in self.db.albums_needing_durations(10)],
+                         [x_gap, y_gap])
+
+
+class WantedToFillTest(_Fixture):
+    def test_picks_trackless_and_gapped_albums_in_the_order_given(self):
+        gapped = self._album("Gapped", tracks=self._rows(("a", None)))
+        trackless = self._album("Trackless", tracks=None)
+        complete = self._album("Complete", tracks=self._rows(("a", 100)))
+        unwanted = self._album("Unwanted", wanted=False, tracks=None)
+        got = self.db.wanted_albums_to_fill([trackless, complete, gapped, unwanted])
+        self.assertEqual([a["id"] for a in got], [trackless, gapped])
+
+    def test_recently_checked_albums_are_left_alone(self):
+        gapped = self._album("Gapped", tracks=self._rows(("a", None)))
+        trackless = self._album("Trackless", tracks=None)
+        self.db.mark_durations_checked(gapped)
+        self.db.mark_tracks_checked(trackless)
+        self.assertEqual(self.db.wanted_albums_to_fill([gapped, trackless]), [])
+
+
+class FillJustWantedTest(_Fixture):
+    def test_a_trackless_album_gets_a_tracklist_with_durations(self):
+        aid = self._album("Fresh", tracks=None)
+        reg = _FakeRegistry(
+            discogs=_FakeDiscogs(tracks={100: [RemoteTrack(1, 1, "Airbag", None)]}),
+            musicbrainz=_FakeMB(tracks={"rg-1": [RemoteTrack(1, 1, "Airbag", 284)]}))
+        self.assertEqual(sync.fill_just_wanted(reg, self.db, [aid]), (1, 1))
+        self.assertEqual(self._durations(aid), [284])
+
+    def test_a_gapped_album_is_filled_in_place(self):
+        aid = self._album("Gapped", tracks=self._rows(("Airbag", None)))
+        reg = _FakeRegistry(musicbrainz=_FakeMB(
+            tracks={"rg-1": [RemoteTrack(1, 1, "Airbag", 284)]}))
+        self.assertEqual(sync.fill_just_wanted(reg, self.db, [aid]), (1, 1))
+        self.assertEqual(self._durations(aid), [284])
+        self.assertIsNotNone(self._checked_at(aid))
+
+    def test_one_album_raising_does_not_stop_the_rest(self):
+        bad = self._album("Bad", tracks=self._rows(("x", None)))
+        good = self._album("Good", tracks=self._rows(("Airbag", None)))
+        reg = _FakeRegistry(musicbrainz=_FakeMB(
+            tracks={"rg-1": [RemoteTrack(1, 1, "Airbag", 284)]}))
+        real = sync._backfill_album
+
+        def _flaky(sources, db, album):
+            if album["id"] == bad:
+                raise RuntimeError("boom")
+            return real(sources, db, album)
+
+        with patch.object(sync, "_backfill_album", side_effect=_flaky), \
+                self.assertLogs("sync", level="ERROR"):
+            sync.fill_just_wanted(reg, self.db, [bad, good])
+        self.assertEqual(self._durations(good), [284])
+
+
+class HintLoopTest(_Fixture):
+    """main's backfill loop: a just-wanted album is filled at once, not when
+    the 5-minute pass comes round."""
+
+    def setUp(self):
+        super().setUp()
+        import main
+        self._main = main
+        with main._duration_hints_lock:
+            main._duration_hints.clear()
+        main._duration_backfill_stop.clear()
+        main._duration_backfill_wake.clear()
+
+    def tearDown(self):
+        self._main._duration_backfill_stop.set()
+        self._main._duration_backfill_wake.set()
+        super().tearDown()
+
+    def test_hints_keep_their_order_and_dedupe(self):
+        self._main._hint_just_wanted([3, 1])
+        self._main._hint_just_wanted([1, 2])
+        self.assertEqual(self._main._take_hints(2), [3, 1])
+        self.assertEqual(self._main._take_hints(10), [2])
+
+    def test_a_hint_is_filled_without_waiting_for_the_interval(self):
+        import threading
+        filled = threading.Event()
+        seen: list[list[int]] = []
+
+        def _fill(_reg, ids):
+            seen.append(ids)
+            filled.set()
+            return 0
+
+        with patch.object(self._main, "DURATION_BACKFILL_INTERVAL_SECONDS", 3600), \
+                patch.object(self._main, "_duration_fill_hinted_once", side_effect=_fill), \
+                patch.object(self._main, "_duration_backfill_once") as backlog:
+            worker = threading.Thread(
+                target=self._main._duration_backfill_loop, args=(object(),))
+            worker.start()
+            self._main._hint_just_wanted([7, 8])
+            self.assertTrue(filled.wait(5))
+            self._main._duration_backfill_stop.set()
+            self._main._duration_backfill_wake.set()
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(seen, [[7, 8]])
+        backlog.assert_not_called()  # the 1-hour backlog clock never ran out
+
+    def test_a_flood_drains_in_batches_with_the_short_gap(self):
+        import threading
+        seen: list[list[int]] = []
+        done = threading.Event()
+
+        def _fill(_reg, ids):
+            seen.append(ids)
+            if sum(map(len, seen)) >= 5:
+                done.set()
+            return 0
+
+        with patch.object(self._main, "DURATION_BACKFILL_INTERVAL_SECONDS", 3600), \
+                patch.object(self._main, "DURATION_BACKFILL_BATCH", 2), \
+                patch.object(self._main, "DURATION_HINT_GAP_SECONDS", 0.05), \
+                patch.object(self._main, "_duration_fill_hinted_once", side_effect=_fill), \
+                patch.object(self._main, "_duration_backfill_once"):
+            worker = threading.Thread(
+                target=self._main._duration_backfill_loop, args=(object(),))
+            worker.start()
+            self._main._hint_just_wanted([1, 2, 3, 4, 5])
+            self.assertTrue(done.wait(5))
+            self._main._duration_backfill_stop.set()
+            self._main._duration_backfill_wake.set()
+            worker.join(5)
+        self.assertEqual(seen, [[1, 2], [3, 4], [5]])
+
+    def test_the_lifespan_registers_the_listener(self):
+        from unittest.mock import MagicMock
+        from starlette.testclient import TestClient
+        saved = (self._main.db, getattr(self._main.app.state, "db", None),
+                 self._main.SEEKR_API_KEY)
+        self._main.db = self.db
+        self._main.app.state.db = self.db
+        self._main.SEEKR_API_KEY = "test-key"
+        try:
+            with patch.object(self._main, "build_sources_from_env",
+                              return_value=MagicMock()):
+                with TestClient(self._main.app):
+                    self.assertIn(self._main._hint_just_wanted,
+                                  self.db._wanted_listeners)
+        finally:
+            (self._main.db, self._main.app.state.db,
+             self._main.SEEKR_API_KEY) = saved

@@ -740,6 +740,48 @@ def backfill_wanted_durations(
     return albums_seen, tracks_filled
 
 
+def fill_just_wanted(
+    sources: SourceRegistry, db: Database, album_ids: list[int],
+) -> tuple[int, int]:
+    """Fill albums that have just been queued (wanted), ahead of the backlog.
+
+    The duration backfill otherwise reaches an album only when its turn in
+    the queue-ordered backlog comes round -- after the downloader may already
+    have searched for it, with no durations for its duration gate to compare.
+    Of `album_ids`, each album still eligible (db.wanted_albums_to_fill):
+
+    - with NO tracklist: fetch one, as the sync would. The fetch fills
+      durations itself (_borrow_durations), and an album no source has a
+      tracklist for is recorded as such (m048) rather than asked forever.
+      Deezer is asked only by the album's own Deezer id here -- there is no
+      artist catalog to resolve one by title -- so an album without one is
+      never recorded tracklist-less from this path; the next sync decides.
+    - with a tracklist missing durations: fill them in place
+      (_backfill_album), stamping durations_checked_at unless a source was
+      down.
+
+    Returns (albums looked at, tracks filled; a fetched tracklist counts its
+    tracks). One album's failure is logged and the rest go on.
+    """
+    albums_seen = filled_total = 0
+    for album in db.wanted_albums_to_fill(album_ids):
+        albums_seen += 1
+        try:
+            if album.get("tracks_synced_at") is None:
+                artist = db.get_artist(album["artist_id"])
+                if artist and _fetch_one_album_tracks(
+                        sources, db, artist, album, None):
+                    filled_total += len(db.get_album_track_rows(album["id"]))
+            else:
+                filled_total += _backfill_album(sources, db, album)[0]
+        except Exception:
+            log.exception("just-wanted fill failed for album %s", album.get("id"))
+    if albums_seen:
+        log.info("duration fill: %d just-wanted album(s) checked, %d track(s) "
+                 "filled", albums_seen, filled_total)
+    return albums_seen, filled_total
+
+
 def _fetch_tracks_from_source(
     sources: SourceRegistry,
     db: Database,
