@@ -1250,7 +1250,11 @@ class RateFloorWiringTest(unittest.TestCase):
                 "RATE_FLOOR_MUSICBRAINZ_LOCAL": "0.02",
             })
         try:
-            self.assertEqual(self._floors(reg, "musicbrainz"), {0.02})
+            # 0.02 is the rate of ALL the mirror's lanes together, so each
+            # lane carries its share: 0.02 x lanes between its own calls.
+            lanes = len(reg.musicbrainz._pool.lanes)
+            (floor,) = self._floors(reg, "musicbrainz")
+            self.assertAlmostEqual(floor, 0.02 * lanes)
         finally:
             reg.close()
 
@@ -1728,7 +1732,17 @@ class FetchTracksDurationFillTest(_SyncDBFixture):
     The winning source keeps its structure and titles; only missing durations
     are filled, and only from a tracklist with the same length whose titles
     match in order. A tracklist that does not line up lends nothing.
+
+    Pinned to the Discogs-first TRACKLIST order these cases were measured
+    under, so Discogs' durationless vinyl wins and the borrowing is what is
+    exercised. The default order now asks MusicBrainz first (see
+    TrackSourceOrderTest), which on these albums would simply win outright.
     """
+
+    def setUp(self):
+        super().setUp()
+        self.db.set_setting("config.TRACK_SOURCE_PRIORITY",
+                            "discogs,musicbrainz,deezer")
 
     def _album(self):
         aid, _ = self.db.add_artist(
@@ -3081,3 +3095,135 @@ class SyncTelemetryTest(_SyncDBFixture):
             reports = self._run()
         self.assertEqual(len(reports), 2)
         self.assertTrue(any("sync telemetry" in m for m in logs.output))
+
+
+class TrackSourceOrderTest(_SyncDBFixture):
+    """TRACK_SOURCE_PRIORITY / DURATION_SOURCE_PRIORITY: track lookups follow
+    their own source orders, not SOURCE_PRIORITY's metadata order. MEASURED
+    2026-10-02: a full sync was bound by Discogs in every interval, and every
+    album lookup started with a Discogs request."""
+
+    def _album(self, *, mb="rg-1", deezer=55, master=100):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Radiohead",
+            discogs_id=10, monitor_mode="all")
+        self.db.upsert_albums(aid, [{
+            "title": "OK Computer", "year": 1997, "thumb": None,
+            "release_type": "Album", "source": "discogs", "source_priority": 0,
+            "discogs_master_id": master, "discogs_release_id": None,
+            "mb_release_group_id": mb, "deezer_album_id": deezer}])
+        return self.db.get_albums_for_artist(aid)[0], self.db.get_artist(aid)
+
+    @staticmethod
+    def _calls():
+        calls: list[str] = []
+
+        class D(_FakeDiscogs):
+            def fetch_tracks(self, master_id, strict=False):
+                calls.append("discogs")
+                return super().fetch_tracks(master_id, strict)
+
+        class M(_FakeMB):
+            def fetch_tracks(self, rg_id, strict=False):
+                calls.append("musicbrainz")
+                return super().fetch_tracks(rg_id, strict)
+
+        class Z(_FakeDeezer):
+            def fetch_tracks(self, album_id, strict=False):
+                calls.append("deezer")
+                return super().fetch_tracks(album_id, strict)
+
+        return calls, D, M, Z
+
+    def _set(self, name, value):
+        self.db.set_setting(f"config.{name}", value)
+
+    def test_by_default_musicbrainz_answers_and_discogs_is_never_asked(self):
+        album, artist = self._album()
+        calls, D, M, Z = self._calls()
+        reg = _FakeRegistry(
+            discogs=D(tracks={100: [RemoteTrack(1, 1, "Airbag")]}),
+            musicbrainz=M(tracks={"rg-1": [RemoteTrack(1, 1, "Airbag", 284)]}),
+            deezer=Z(tracks={55: [RemoteTrack(1, 1, "Airbag", 284)]}))
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertEqual([t.duration_s for t in tracks], [284])
+        self.assertEqual(calls, ["musicbrainz"])
+
+    def test_without_an_mb_id_discogs_answers_and_deezer_lends_durations(self):
+        # The tracklist order falls through to Discogs; its durationless
+        # tracklist then borrows in DURATION order, skipping MB, which was
+        # already asked and had nothing.
+        album, artist = self._album(mb=None)
+        calls, D, M, Z = self._calls()
+        reg = _FakeRegistry(
+            discogs=D(tracks={100: [RemoteTrack(1, 1, "Airbag")]}),
+            musicbrainz=M(),
+            deezer=Z(tracks={55: [RemoteTrack(1, 1, "Airbag", 284)]}))
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertEqual([t.duration_s for t in tracks], [284])
+        self.assertEqual(calls, ["discogs", "deezer"])
+
+    def test_a_source_that_had_no_tracklist_is_not_asked_again_for_durations(self):
+        # MB has the release group but no tracklist for it; Discogs' wins
+        # without durations. Borrowing must go straight to Deezer -- asking
+        # MB again would spend a request on an answer already known.
+        album, artist = self._album()
+        calls, D, M, Z = self._calls()
+        reg = _FakeRegistry(
+            discogs=D(tracks={100: [RemoteTrack(1, 1, "Airbag")]}),
+            musicbrainz=M(tracks={}),
+            deezer=Z(tracks={55: [RemoteTrack(1, 1, "Airbag", 284)]}))
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertEqual([t.duration_s for t in tracks], [284])
+        self.assertEqual(calls, ["musicbrainz", "discogs", "deezer"])
+
+    def test_durations_are_borrowed_in_their_own_order(self):
+        self._set("TRACK_SOURCE_PRIORITY", "discogs,musicbrainz,deezer")
+        self._set("DURATION_SOURCE_PRIORITY", "deezer,musicbrainz,discogs")
+        album, artist = self._album()
+        calls, D, M, Z = self._calls()
+        reg = _FakeRegistry(
+            discogs=D(tracks={100: [RemoteTrack(1, 1, "Airbag")]}),
+            musicbrainz=M(tracks={"rg-1": [RemoteTrack(1, 1, "Airbag", 284)]}),
+            deezer=Z(tracks={55: [RemoteTrack(1, 1, "Airbag", 285)]}))
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertEqual([t.duration_s for t in tracks], [285])  # Deezer's
+        self.assertEqual(calls, ["discogs", "deezer"])
+
+    def test_the_duration_fill_follows_the_duration_order(self):
+        album, _artist = self._album()
+        self.db.save_tracks(album["id"], [
+            {"medium_number": 1, "position": 1, "title": "Airbag", "duration_s": None}])
+        calls, D, M, Z = self._calls()
+        reg = _FakeRegistry(
+            discogs=D(tracks={100: [RemoteTrack(1, 1, "Airbag", 1)]}),
+            musicbrainz=M(tracks={"rg-1": [RemoteTrack(1, 1, "Airbag", 284)]}),
+            deezer=Z(tracks={55: [RemoteTrack(1, 1, "Airbag", 2)]}))
+        self.assertEqual(sync.backfill_album_durations(reg, self.db, album), 1)
+        self.assertEqual(calls, ["musicbrainz"])
+
+    def test_a_source_source_priority_leaves_out_is_never_asked(self):
+        self._set("TRACK_SOURCE_PRIORITY", "deezer,discogs")
+        album, artist = self._album()
+        calls, D, M, Z = self._calls()
+        reg = _FakeRegistry(
+            order=("discogs", "musicbrainz"),  # Deezer not enabled
+            discogs=D(tracks={100: [RemoteTrack(1, 1, "Airbag", 284)]}),
+            musicbrainz=M(), deezer=Z(tracks={55: [RemoteTrack(1, 1, "x", 1)]}))
+        sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertNotIn("deezer", calls)
+        self.assertEqual(calls, ["discogs"])
+
+    def test_an_order_naming_no_enabled_source_falls_back(self):
+        self._set("TRACK_SOURCE_PRIORITY", "deezer")
+        reg = _FakeRegistry(order=("discogs", "musicbrainz"))
+        self.assertEqual(sync._source_order(reg, self.db, "TRACK_SOURCE_PRIORITY"),
+                         ["discogs", "musicbrainz"])
+
+    def test_an_edit_applies_to_the_next_album(self):
+        reg = _FakeRegistry()
+        self.assertEqual(sync._source_order(reg, self.db, "TRACK_SOURCE_PRIORITY"),
+                         ["musicbrainz", "discogs", "deezer"])
+        self._set("TRACK_SOURCE_PRIORITY", "deezer,musicbrainz,discogs")
+        self.assertEqual(sync._source_order(reg, self.db, "TRACK_SOURCE_PRIORITY"),
+                         ["deezer", "musicbrainz", "discogs"])

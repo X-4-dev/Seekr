@@ -112,6 +112,22 @@ _RATE_PROFILE_PER_LANE = dict(min_sleep=_MB_PER_IP_FLOOR, max_sleep=2.0, headroo
 # thing absorbing a burst.
 _RATE_PROFILE_LOCAL = dict(min_sleep=0.05, max_sleep=0.5, headroom=0)
 
+# Connections to the mirror, sharing that one 20/s budget (see
+# _local_profile). One connection could not spend it: a lane is held for the
+# whole call, and RateLimiter sleeps the floor before every call, so each
+# request cost the floor PLUS the mirror's ~85 ms answer, one after another.
+# MEASURED 2026-10-02 against an 85 ms fake mirror at the 20/s floor: 1 lane
+# 7.0 req/s, 4 lanes 13.6 req/s (each lane: 0.2 s floor + 85 ms answer).
+_MB_LOCAL_LANES = 4
+
+
+def _local_profile(lanes: int) -> dict:
+    """The mirror's limiter config for `lanes` connections sharing ONE
+    budget: the floor is multiplied by the lane count, so N lanes together
+    send at the single-lane rate, as DeezerClient's direct mode does."""
+    return dict(_RATE_PROFILE_LOCAL,
+                min_sleep=_RATE_PROFILE_LOCAL["min_sleep"] * max(1, lanes))
+
 
 def _phrase(value: str) -> str:
     """`value` as a quoted Lucene phrase for an MB search query.
@@ -259,6 +275,7 @@ class MusicBrainzClient(BaseClient):
         connect_timeout: Optional[float] = None,
         read_timeout: Optional[float] = None,
         api_base: Optional[str] = None,
+        local_lanes: Optional[int] = None,
     ):
         self.api_base = (api_base or API_BASE).rstrip("/")
 
@@ -269,9 +286,11 @@ class MusicBrainzClient(BaseClient):
         #   * No proxy. The forwarder is a TAILNET address; routing it through
         #     the VPN rotator is wrong and would fail. The forwarder reaches
         #     upstream through the proxy itself, for the searches that need it.
-        #   * One lane. Lanes exist to spread load across exit IPs, and there is
-        #     exactly one forwarder — extra lanes buy no diversity and only
-        #     multiply concurrent load on it.
+        #   * A few lanes on ONE budget. Lanes exist to spread load across exit
+        #     IPs, and there is exactly one forwarder, so they buy no
+        #     diversity -- but a single lane cannot even spend the budget (see
+        #     _MB_LOCAL_LANES). The floor is split between them, so the
+        #     aggregate rate is unchanged.
         #   * Faster pacing. The per-IP floor protects musicbrainz.org from us;
         #     lookups and browses now come from local Postgres, and the
         #     forwarder enforces the upstream ceiling on everyone's behalf.
@@ -283,10 +302,15 @@ class MusicBrainzClient(BaseClient):
             proxy_url = None
         proxied = bool(proxy_url) and rate_limit_profile == "proxy"
         if local:
-            cfg = _RATE_PROFILE_LOCAL
+            lane_count = max(1, local_lanes or _MB_LOCAL_LANES)
+            cfg = _local_profile(lane_count)
         else:
             cfg = _RATE_PROFILE_PER_LANE if proxied else _RATE_PROFILE_DEFAULT
-        lane_count = 1 if local else (max(1, proxy_ip_count) if proxied else 1)
+            lane_count = max(1, proxy_ip_count) if proxied else 1
+        #: Scales a configured floor onto the lanes sharing the mirror's one
+        #: budget (see set_rate_floor). 1 against musicbrainz.org, where each
+        #: lane is its own exit IP and the floor is per lane already.
+        self._floor_lane_multiplier = lane_count if local else 1
         kwargs = {
             "user_agent": user_agent,
             "rate_limiter_factory": lambda: RateLimiter(**cfg),
@@ -313,6 +337,21 @@ class MusicBrainzClient(BaseClient):
         if read_timeout is not None:
             kwargs["read_timeout"] = read_timeout
         super().__init__(**kwargs)
+
+    def set_rate_floor(self, seconds: Optional[float]) -> None:
+        """Re-floor the lanes, reading `seconds` against the mirror as the
+        rate of ALL lanes together.
+
+        RATE_FLOOR_MUSICBRAINZ_LOCAL means "this many seconds between calls
+        to my mirror", the only figure an operator can reason about against
+        the mirror's measured ceiling; scaling by the lane count makes it
+        mean that however many lanes share it. Against musicbrainz.org the
+        multiplier is 1 and this is the base class unchanged. None reverts to
+        the compiled default, which was already scaled at construction.
+        """
+        if seconds is not None:
+            seconds = seconds * self._floor_lane_multiplier
+        super().set_rate_floor(seconds)
 
     def _url(self, path: str) -> str:
         """Absolute URLs pass through; everything else hangs off api_base.

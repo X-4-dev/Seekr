@@ -6,9 +6,10 @@ and then fetch tracks for any monitored, unowned albums. Each source has
 its own rate limiter so multiple artists can sync in parallel — concurrency
 is bounded by `max_workers` in `sync_all_artists`.
 
-Track-fetch source priority follows the user-configured SOURCE_PRIORITY,
-not a hard-coded order. The first source that returns a non-empty track
-list wins.
+Album metadata follows SOURCE_PRIORITY. Track lookups have their own orders:
+TRACK_SOURCE_PRIORITY for which source's tracklist is stored (the first that
+returns a non-empty one wins), DURATION_SOURCE_PRIORITY for where missing
+durations are borrowed from (see _source_order).
 """
 
 from __future__ import annotations
@@ -193,6 +194,7 @@ class SourceRegistry:
         mb_api_base: str = "",
         deezer_direct: bool = False,
         deezer_direct_lanes: Optional[int] = None,
+        mb_local_lanes: Optional[int] = None,
     ):
         if rate_limit_profile == "proxy" and not proxy_url:
             # Without a proxy, 'proxy' mode's N lanes would all exit the one
@@ -217,7 +219,8 @@ class SourceRegistry:
         # artist searches that a db-only mirror cannot answer, and only the
         # forwarder knows to send those upstream.
         self.musicbrainz = MusicBrainzClient(
-            mb_token, mb_user_agent, api_base=mb_api_base or None, **client_kwargs
+            mb_token, mb_user_agent, api_base=mb_api_base or None,
+            local_lanes=mb_local_lanes, **client_kwargs
         )
         # Deezer only: it is the one source whose per-IP allowance a single
         # host can spend by itself (50 req/5s), and the one whose edge answers
@@ -537,24 +540,62 @@ def _fetch_tracks_for_album(
     deezer_catalog: Optional[dict[str, int]],
 ) -> Optional[list[RemoteTrack]]:
     """
-    Try each source in priority order until one returns tracks. If that
-    tracklist lacks durations, fill them from the later sources whose
-    tracklist lines up with it (_borrow_durations).
+    Try each source in TRACK_SOURCE_PRIORITY order until one returns tracks.
+    If that tracklist lacks durations, fill them from the other sources, in
+    DURATION_SOURCE_PRIORITY order, whose tracklist lines up with it
+    (_borrow_durations). Sources that already came back empty are not asked
+    again as donors.
 
     Side effects: stores any newly resolved source IDs (deezer_album_id,
     mb_release_group_id) on the album row.
     """
-    order = list(sources.ordered_sources())
-    for index, source_name in enumerate(order):
+    asked: list[str] = []
+    for source_name in _source_order(sources, db, "TRACK_SOURCE_PRIORITY"):
         tracks = _fetch_tracks_from_source(
             sources, db, album, source_name, deezer_catalog)
         if tracks:
             if any(t.duration_s is None for t in tracks):
                 tracks = _borrow_durations(
-                    sources, db, album, tracks, order[index + 1:], deezer_catalog)
+                    sources, db, album, tracks,
+                    _duration_donors(sources, db, [*asked, source_name]),
+                    deezer_catalog)
             return tracks
+        asked.append(source_name)
 
     return None
+
+
+def _source_order(sources: SourceRegistry, db: Database,
+                  setting: str) -> list[str]:
+    """The source order a track lookup follows: `setting`
+    (TRACK_SOURCE_PRIORITY or DURATION_SOURCE_PRIORITY), resolved LIVE so a
+    settings-page edit applies to the next album, narrowed to the sources
+    SOURCE_PRIORITY enables. Empty after that narrowing (or unset) falls back
+    to SOURCE_PRIORITY's own order, the behaviour before these settings
+    existed.
+
+    Separate from SOURCE_PRIORITY because the two jobs want different
+    sources. Album metadata is best from Discogs; a tracklist is best from
+    MusicBrainz (the earliest official release, nearly always with
+    durations), and Discogs is the slowest source by far -- 60/min per IP --
+    so asking it first for every tracklist spent the budget the discography
+    listings are bound by. MEASURED 2026-10-02 on a test-stack full sync
+    under the old Discogs-first order: Discogs saturated in every interval
+    (10,092 requests in 40 minutes), while 3,388 album lookups -- every one
+    with a Discogs id asked Discogs first -- drew on that same budget.
+    """
+    enabled = list(sources.ordered_sources())
+    configured = settings.resolve_typed(db, setting) or []
+    order = [name for name in configured if name in enabled]
+    return order or enabled
+
+
+def _duration_donors(sources: SourceRegistry, db: Database,
+                     exclude: list[str]) -> list[str]:
+    """DURATION_SOURCE_PRIORITY minus the sources already asked for this
+    album's tracklist (the winner, and any that had none)."""
+    return [name for name in _source_order(sources, db, "DURATION_SOURCE_PRIORITY")
+            if name not in exclude]
 
 
 def _aligned(ours: list[RemoteTrack], theirs: list[RemoteTrack]) -> bool:
@@ -661,7 +702,8 @@ def _backfill_album(
     outages: list[str] = []
     if ours and any(t.duration_s is None for t in ours):
         borrowed = _borrow_durations(
-            sources, db, album, ours, list(sources.ordered_sources()), None,
+            sources, db, album, ours,
+            _source_order(sources, db, "DURATION_SOURCE_PRIORITY"), None,
             outages=outages)
         fills = [(b.medium_number, b.position, b.duration_s)
                  for o, b in zip(_in_order(ours), borrowed)
@@ -861,8 +903,8 @@ def _confirm_no_tracklist(
     if (deezer_catalog is None and artist.get("deezer_id")
             and not album.get("deezer_album_id")):
         return None
-    order = list(sources.ordered_sources())
-    for index, source_name in enumerate(order):
+    asked: list[str] = []
+    for source_name in _source_order(sources, db, "TRACK_SOURCE_PRIORITY"):
         try:
             tracks = _fetch_tracks_from_source(
                 sources, db, album, source_name, deezer_catalog, strict=True)
@@ -873,8 +915,11 @@ def _confirm_no_tracklist(
         if tracks:
             if any(t.duration_s is None for t in tracks):
                 tracks = _borrow_durations(
-                    sources, db, album, tracks, order[index + 1:], deezer_catalog)
+                    sources, db, album, tracks,
+                    _duration_donors(sources, db, [*asked, source_name]),
+                    deezer_catalog)
             return tracks
+        asked.append(source_name)
     log.info("track check: no source has a tracklist for %r (album %s); "
              "not asking again for %d days", album.get("title"),
              album.get("id"), TRACKS_RECHECK_DAYS)
@@ -6918,6 +6963,9 @@ def build_sources_from_env(
         # between them, so this changes how much of the budget is in flight
         # at once, never how large the budget is.
         deezer_direct_lanes=_typed("DEEZER_DIRECT_LANES"),
+        # Connections to the MusicBrainz mirror, sharing its one rate floor.
+        # Ignored against musicbrainz.org.
+        mb_local_lanes=_typed("MB_LOCAL_LANES"),
     )
 
     # Configured per-lane rate floors, applied before the registry is handed

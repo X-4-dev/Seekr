@@ -35,7 +35,9 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(
             sorted(settings.EDITABLE_NAMES),
             sorted([
-                "SOURCE_PRIORITY", "USER_AGENT", "MB_USER_AGENT",
+                "SOURCE_PRIORITY", "TRACK_SOURCE_PRIORITY",
+                "DURATION_SOURCE_PRIORITY", "MB_LOCAL_LANES",
+                "USER_AGENT", "MB_USER_AGENT",
                 "SEEKR_GENRE_MIN_SHARE", "SEEKR_GENRE_MIN_ALBUMS_FOR_AGG",
                 "SEEKR_GENRE_MAX_PER_ARTIST", "RATE_LIMIT_PROFILE",
                 "PROXY_IP_COUNT", "PROXY_VERIFY_LANES",

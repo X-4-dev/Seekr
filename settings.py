@@ -125,11 +125,41 @@ SECTIONS = (
         "vars": (
             Setting(
                 "SOURCE_PRIORITY", KIND_PLAIN, "discogs,musicbrainz,deezer",
-                "Comma-separated source priority — lower index wins for both "
-                "album metadata and track lookups.",
+                "Comma-separated source priority for album metadata (title, "
+                "year, type, cover) -- lower index wins. Track lookups have "
+                "their own orders below.",
                 editable=True, restart_required=True,
                 value_type="csv", choices=_SOURCES,
                 default="discogs,musicbrainz,deezer",
+            ),
+            Setting(
+                "TRACK_SOURCE_PRIORITY", KIND_PLAIN, "musicbrainz,discogs,deezer",
+                "Order in which sources are asked for an album's TRACKLIST; "
+                "the first that has one wins and is what the downloader "
+                "matches files against. MusicBrainz first: its tracklist is "
+                "the earliest official release (no reissue bonus tracks), "
+                "nearly always carries durations, and a local mirror answers "
+                "it without touching Discogs' 60/min-per-IP budget. Deezer "
+                "last: it often lists one particular edition. Only sources "
+                "also in SOURCE_PRIORITY are asked. Applies immediately on "
+                "save; tracklists already stored are not refetched.",
+                editable=True,
+                value_type="csv", choices=_SOURCES,
+                default="musicbrainz,discogs,deezer",
+            ),
+            Setting(
+                "DURATION_SOURCE_PRIORITY", KIND_PLAIN, "musicbrainz,deezer,discogs",
+                "Order in which sources are asked for missing track "
+                "DURATIONS -- when the winning tracklist lacks them, and by "
+                "the duration fill. Only durations are copied, and only from "
+                "a tracklist that lines up track for track, so a source's "
+                "edition does not matter here; what does is how cheaply it "
+                "answers and how often it has durations. Discogs last: its "
+                "master tracklists often have none. Only sources also in "
+                "SOURCE_PRIORITY are asked. Applies immediately on save.",
+                editable=True,
+                value_type="csv", choices=_SOURCES,
+                default="musicbrainz,deezer,discogs",
             ),
             Setting(
                 "USER_AGENT", KIND_PLAIN, "seekr/2.0 +https://github.com/seekr",
@@ -547,6 +577,21 @@ SECTIONS = (
                 default="4",
             ),
             Setting(
+                "MB_LOCAL_LANES", KIND_PLAIN, "4",
+                "Concurrent connections to your MusicBrainz mirror (when "
+                "MUSICBRAINZ_API_BASE points at one). Like "
+                "DEEZER_DIRECT_LANES, raising this does NOT raise the request "
+                "rate -- RATE_FLOOR_MUSICBRAINZ_LOCAL sets that, split "
+                "between the connections. One connection waits out each "
+                "response (~85 ms from the mirror) as well as the floor "
+                "before its next call: MEASURED 2026-10-02 against an 85 ms "
+                "fake mirror at the 20/s floor, 1 connection made 7.0 "
+                "req/s and 4 made 13.6.",
+                editable=True, restart_required=True,
+                value_type="int", min_value=1, max_value=16,
+                default="4",
+            ),
+            Setting(
                 "RATE_LIMIT_PROFILE", KIND_PLAIN, "default",
                 "'default' uses single-IP citizen sleeps (one lane); 'proxy' "
                 "opens one lane per upstream IP, each throttled at the "
@@ -646,7 +691,8 @@ SECTIONS = (
             Setting(
                 "RATE_FLOOR_MUSICBRAINZ_LOCAL", KIND_PLAIN, "0.05",
                 "Seconds between calls when MUSICBRAINZ_API_BASE points at "
-                "your own mirror. 0.05 (20/s) was measured against a ~47/s "
+                "your own mirror, across ALL MB_LOCAL_LANES connections "
+                "together. 0.05 (20/s) was measured against a ~47/s "
                 "ceiling, but nothing enforces an AGGREGATE limit -- every "
                 "beets install on the mirror draws on the same box, and the "
                 "remaining headroom is all that absorbs a burst. Applies "

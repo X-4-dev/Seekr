@@ -83,24 +83,108 @@ class ForwarderModeTest(unittest.TestCase):
         finally:
             c.close()
 
-    def test_forwarder_mode_uses_a_single_lane(self):
-        # Lanes exist to spread load across exit IPs. There is one forwarder, so
-        # extra lanes buy nothing and only multiply concurrent load on it.
+    def test_forwarder_mode_shares_one_budget_across_a_few_lanes(self):
+        # Lanes exist to spread load across exit IPs, and there is one
+        # forwarder -- so not one lane per proxy IP. But one lane cannot spend
+        # the budget either (it waits out each response before the next
+        # call), so a few lanes share it: the floor is split between them and
+        # the aggregate stays at the mirror's one rate.
         c = MusicBrainzClient(
             "", "ua/1.0", api_base=FORWARDER,
             proxy_url="http://100.64.10.14:3128", rate_limit_profile="proxy",
             proxy_ip_count=13,
         )
         try:
-            self.assertEqual(len(c._pool._lanes), 1)
+            lanes = c._pool._lanes
+            self.assertEqual(len(lanes), 4)
+            self.assertAlmostEqual(lanes[0].limiter.min_sleep / len(lanes), 0.05)
         finally:
             c.close()
+
+    def test_one_lane_can_be_asked_for(self):
+        c = MusicBrainzClient("", "ua/1.0", api_base=FORWARDER, local_lanes=1)
+        try:
+            self.assertEqual(len(c._pool._lanes), 1)
+            self.assertAlmostEqual(c._pool._lanes[0].limiter.min_sleep, 0.05)
+        finally:
+            c.close()
+
+    def test_the_local_floor_setting_means_all_lanes_together(self):
+        # RATE_FLOOR_MUSICBRAINZ_LOCAL=0.1 is "10 calls a second to my
+        # mirror", however many lanes share it.
+        c = MusicBrainzClient("", "ua/1.0", api_base=FORWARDER)
+        try:
+            c.set_rate_floor(0.1)
+            for lane in c._pool._lanes:
+                self.assertAlmostEqual(lane.limiter.min_sleep, 0.4)
+            c.set_rate_floor(None)  # back to the compiled, scaled default
+            for lane in c._pool._lanes:
+                self.assertAlmostEqual(lane.limiter.min_sleep, 0.2)
+        finally:
+            c.close()
+
+    def test_the_public_floor_stays_per_lane(self):
+        c = MusicBrainzClient(
+            "", "ua/1.0",
+            proxy_url="http://100.64.10.14:3128", rate_limit_profile="proxy",
+            proxy_ip_count=13,
+        )
+        try:
+            c.set_rate_floor(1.5)
+            self.assertAlmostEqual(c._pool._lanes[0].limiter.min_sleep, 1.5)
+        finally:
+            c.close()
+
+    def test_the_lanes_reach_the_rate_one_lane_could_not(self):
+        # MEASURED 2026-10-02: one lane against an ~85 ms mirror achieved
+        # 7 req/s of a 20/s floor. A fake mirror with the same latency;
+        # several lanes must do clearly better on the same aggregate floor.
+        import threading
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _Slow(BaseHTTPRequestHandler):
+            def do_GET(self):
+                time.sleep(0.085)
+                body = b'{"id": "x"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Slow)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}/ws/2"
+
+        def _rate(lanes: int) -> float:
+            c = MusicBrainzClient("", "ua/1.0", api_base=base, local_lanes=lanes)
+            try:
+                started = time.monotonic()
+                with ThreadPoolExecutor(8) as ex:
+                    list(ex.map(lambda i: c.get(f"/release/{i}"), range(24)))
+                return 24 / (time.monotonic() - started)
+            finally:
+                c.close()
+
+        try:
+            one, four = _rate(1), _rate(4)
+        finally:
+            srv.shutdown()
+        self.assertGreater(four, 1.5 * one, f"1 lane {one:.1f}/s, 4 lanes {four:.1f}/s")
 
     def test_forwarder_mode_is_faster_than_the_per_ip_floor(self):
         c = MusicBrainzClient("", "ua/1.0", api_base=FORWARDER)
         direct = MusicBrainzClient("", "ua/1.0")
         try:
-            local = c._pool._lanes[0].limiter._min_sleep
+            # Aggregate across lanes: the comparison is the rate, not one
+            # lane's share of it.
+            local = (c._pool._lanes[0].limiter._min_sleep
+                     / len(c._pool._lanes))
             remote = direct._pool._lanes[0].limiter._min_sleep
             self.assertLess(
                 local, remote,
@@ -129,6 +213,14 @@ class RegistryWiringTest(unittest.TestCase):
         reg = sync.build_sources_from_env({"MUSICBRAINZ_API_BASE": FORWARDER})
         try:
             self.assertEqual(reg.musicbrainz.api_base, FORWARDER)
+        finally:
+            reg.close()
+
+    def test_lane_count_override_reaches_the_client(self):
+        reg = sync.build_sources_from_env(
+            {"MUSICBRAINZ_API_BASE": FORWARDER, "MB_LOCAL_LANES": "2"})
+        try:
+            self.assertEqual(len(reg.musicbrainz._pool._lanes), 2)
         finally:
             reg.close()
 
@@ -163,7 +255,9 @@ class RegistryWiringTest(unittest.TestCase):
                 "DEEZER_DIRECT": "0",
             })
             try:
-                self.assertEqual(len(reg.musicbrainz._pool._lanes), 1)
+                # The mirror's own lane count (MB_LOCAL_LANES), never one
+                # lane per proxy IP.
+                self.assertEqual(len(reg.musicbrainz._pool._lanes), 4)
                 self.assertEqual(len(reg.discogs._pool._lanes), 13)
                 self.assertEqual(len(reg.deezer._pool._lanes), 13)
             finally:
