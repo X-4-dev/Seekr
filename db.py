@@ -265,6 +265,69 @@ DURATION_RECHECK_DAYS = 30
 TRACKS_RECHECK_DAYS = 7
 
 
+# What upsert_albums' conflict arm writes into each column, ONE expression
+# per column, used twice: as the SET, and in the WHERE that skips the update
+# when no column would change. Both come from this table, so the skip test is
+# the SET itself and cannot drift from it.
+#
+# Without the skip, every re-sync rewrote every album row once per source
+# (and bumped updated_at, the stale-wanted diagnostic's clock): the SET
+# always names title, and SQLite fires `UPDATE OF title` triggers on any
+# update naming it (m049 guards those).
+#
+# release_type: MusicBrainz has the richest type vocabulary
+# (Compilation/Live/Soundtrack/Remix/Mixtape/Demo/Other in addition to
+# Album/EP/Single), so its label wins regardless of source_priority. "The row
+# has MB's label" is read off the row having an MB release group, NOT
+# albums.source: source is the PRIORITY winner, so with Deezer or Discogs
+# outranking MB, a non-MB source upserted after MB (sync_artist's order is
+# Discogs, MB, Deezer) used to overwrite MB's label on every sync -- and under
+# the default order Discogs did, until MB restored it, or for good when MB
+# failed that sync. If neither side is MB, source_priority decides.
+_ALBUM_UPSERT_COLUMNS: dict[str, str] = {
+    "title": """CASE
+                        WHEN excluded.source_priority <= albums.source_priority
+                        THEN excluded.title ELSE albums.title END""",
+    "year": """CASE
+                        WHEN albums.year IS NULL THEN excluded.year
+                        WHEN excluded.source_priority <= albums.source_priority
+                        THEN excluded.year ELSE albums.year END""",
+    "release_type": """CASE
+                        WHEN excluded.source = 'musicbrainz' THEN excluded.release_type
+                        WHEN albums.source = 'musicbrainz'
+                          OR albums.mb_release_group_id IS NOT NULL
+                        THEN albums.release_type
+                        WHEN excluded.source_priority <= albums.source_priority
+                        THEN excluded.release_type ELSE albums.release_type END""",
+    "thumb": """CASE
+                        WHEN albums.thumb IS NULL OR albums.thumb = ''
+                        THEN excluded.thumb
+                        WHEN excluded.source_priority <= albums.source_priority
+                        THEN excluded.thumb ELSE albums.thumb END""",
+    "source": """CASE
+                        WHEN excluded.source_priority <= albums.source_priority
+                        THEN excluded.source ELSE albums.source END""",
+    "source_priority":
+        "MIN(albums.source_priority, excluded.source_priority)",
+    "discogs_master_id":
+        "COALESCE(excluded.discogs_master_id, albums.discogs_master_id)",
+    "discogs_release_id":
+        "COALESCE(excluded.discogs_release_id, albums.discogs_release_id)",
+    "mb_release_group_id":
+        "COALESCE(excluded.mb_release_group_id, albums.mb_release_group_id)",
+    "deezer_album_id":
+        "COALESCE(excluded.deezer_album_id, albums.deezer_album_id)",
+}
+_ALBUM_UPSERT_SET = (
+    ",\n".join(f"                    {col} = {expr}"
+               for col, expr in _ALBUM_UPSERT_COLUMNS.items())
+    + ",\n                    updated_at = excluded.updated_at\n"
+    + "                WHERE "
+    + "\n                   OR ".join(f"({expr}) IS NOT albums.{col}"
+                                     for col, expr in _ALBUM_UPSERT_COLUMNS.items())
+)
+
+
 def _epoch_now() -> int:
     """Whole seconds since the epoch, UTC. The claim-expiry clock.
 
@@ -2330,7 +2393,7 @@ class Database:
                 )
             if rows:
                 conn.executemany(
-                    """
+                    f"""
                 INSERT INTO albums (
                     artist_id,
                     title, normalized_title,
@@ -2346,75 +2409,7 @@ class Database:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, NULL, ?, ?, ?, ?)
 
                 ON CONFLICT(artist_id, normalized_title) DO UPDATE SET
-                    title = CASE
-                        WHEN excluded.source_priority <= albums.source_priority
-                        THEN excluded.title ELSE albums.title END,
-                    year = CASE
-                        WHEN albums.year IS NULL THEN excluded.year
-                        WHEN excluded.source_priority <= albums.source_priority
-                        THEN excluded.year ELSE albums.year END,
-                    release_type = CASE
-                        -- MusicBrainz has the richest type vocabulary
-                        -- (Compilation/Live/Soundtrack/Remix/Mixtape/Demo/Other
-                        -- in addition to Album/EP/Single), so its label wins
-                        -- regardless of source_priority. If neither side is
-                        -- MB, fall back to source_priority like other columns.
-                        --
-                        -- "The row has MB's label" is read off the row having
-                        -- an MB release group, NOT albums.source: source is
-                        -- the PRIORITY winner, so with Deezer or Discogs
-                        -- outranking MB, a non-MB source upserted after MB
-                        -- (sync_artist's order is Discogs, MB, Deezer) used to
-                        -- overwrite MB's label on every sync -- and under the
-                        -- default order Discogs did, until MB restored it, or
-                        -- for good when MB failed that sync.
-                        WHEN excluded.source = 'musicbrainz' THEN excluded.release_type
-                        WHEN albums.source   = 'musicbrainz'
-                          OR albums.mb_release_group_id IS NOT NULL
-                        THEN albums.release_type
-                        WHEN excluded.source_priority <= albums.source_priority
-                        THEN excluded.release_type ELSE albums.release_type END,
-                    thumb = CASE
-                        WHEN albums.thumb IS NULL OR albums.thumb = ''
-                        THEN excluded.thumb
-                        WHEN excluded.source_priority <= albums.source_priority
-                        THEN excluded.thumb ELSE albums.thumb END,
-                    source = CASE
-                        WHEN excluded.source_priority <= albums.source_priority
-                        THEN excluded.source ELSE albums.source END,
-                    source_priority =
-                        MIN(albums.source_priority, excluded.source_priority),
-                    discogs_master_id =
-                        COALESCE(excluded.discogs_master_id, albums.discogs_master_id),
-                    discogs_release_id =
-                        COALESCE(excluded.discogs_release_id, albums.discogs_release_id),
-                    mb_release_group_id =
-                        COALESCE(excluded.mb_release_group_id, albums.mb_release_group_id),
-                    deezer_album_id =
-                        COALESCE(excluded.deezer_album_id, albums.deezer_album_id),
-                    updated_at = excluded.updated_at
-                -- Skip the write when the record is field-for-field what the
-                -- row already holds: every CASE above then yields the stored
-                -- value, so the update would change nothing but updated_at.
-                -- Deliberately NOT a mirror of the CASEs (a copy that drifted
-                -- would drop real updates); it only catches the exact no-op,
-                -- which is the common one: a source re-listing its own row.
-                -- That keeps a re-sync from rewriting every album and its
-                -- updated_at (the stale-wanted diagnostic's clock).
-                WHERE excluded.title IS NOT albums.title
-                   OR excluded.year IS NOT albums.year
-                   OR excluded.thumb IS NOT albums.thumb
-                   OR excluded.release_type IS NOT albums.release_type
-                   OR excluded.source IS NOT albums.source
-                   OR excluded.source_priority IS NOT albums.source_priority
-                   OR (excluded.discogs_master_id IS NOT NULL AND
-                       excluded.discogs_master_id IS NOT albums.discogs_master_id)
-                   OR (excluded.discogs_release_id IS NOT NULL AND
-                       excluded.discogs_release_id IS NOT albums.discogs_release_id)
-                   OR (excluded.mb_release_group_id IS NOT NULL AND
-                       excluded.mb_release_group_id IS NOT albums.mb_release_group_id)
-                   OR (excluded.deezer_album_id IS NOT NULL AND
-                       excluded.deezer_album_id IS NOT albums.deezer_album_id)
+{_ALBUM_UPSERT_SET}
                     """,
                     rows,
                 )

@@ -461,6 +461,34 @@ class UpsertAlbumsTest(_DBFixture):
                 self.assertNotEqual(self._updated_at(), "2000-01-01T00:00:00+00:00")
                 self.db.upsert_albums(self.aid, [_album_record(**base)])
 
+    def test_a_lower_priority_source_that_changes_nothing_writes_nothing(self):
+        # The commonest multi-source case: MB and Deezer re-list an album
+        # Discogs owns, with their own spelling, type, thumb and priority --
+        # every one of which loses. Matching only identical records left
+        # this rewriting the row (and its updated_at) on every sync.
+        self.db.upsert_albums(self.aid, [_album_record(
+            "Dummy", 1994, discogs_master_id=5, thumb="dg.jpg")])
+        self.db.upsert_albums(self.aid, [_album_record(
+            "DUMMY!", 1995, source="deezer", source_priority=2,
+            release_type="EP", thumb="dz.jpg", deezer_album_id=9)])
+        self._backdate()
+        self.db.upsert_albums(self.aid, [_album_record(
+            "DUMMY!", 1995, source="deezer", source_priority=2,
+            release_type="EP", thumb="dz.jpg", deezer_album_id=9)])
+        album = self.db.get_albums_for_artist(self.aid)[0]
+        self.assertEqual(album["updated_at"], "2000-01-01T00:00:00+00:00")
+        self.assertEqual((album["title"], album["year"], album["thumb"]),
+                         ("Dummy", 1994, "dg.jpg"))
+
+    def test_a_lower_priority_source_still_fills_an_empty_thumb(self):
+        self.db.upsert_albums(self.aid, [_album_record("Dummy", 1994)])
+        self._backdate()
+        self.db.upsert_albums(self.aid, [_album_record(
+            "Dummy", 1994, source="deezer", source_priority=2, thumb="dz.jpg")])
+        album = self.db.get_albums_for_artist(self.aid)[0]
+        self.assertEqual(album["thumb"], "dz.jpg")
+        self.assertNotEqual(album["updated_at"], "2000-01-01T00:00:00+00:00")
+
     def test_a_lower_priority_source_still_folds_in_its_id(self):
         self.db.upsert_albums(self.aid, [_album_record("Dummy", 1994)])
         self.db.upsert_albums(self.aid, [_album_record(
