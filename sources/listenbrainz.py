@@ -21,8 +21,8 @@ LB spans two hosts, both reachable through the same client:
 Most endpoints are keyless. The popularity API is not: since 2026-08-27 it
 answers 401 ("you need to provide an Auth token for this endpoint") for all
 but a few cached artists. A user token (free, listenbrainz.org/settings/)
-opens it; pass it as `token` (LISTENBRAINZ_TOKEN) and every request carries
-it.
+opens it; pass it as `token` (LISTENBRAINZ_TOKEN). Only the popularity call
+carries it — the keyless endpoints keep their own per-IP budgets.
 
 Every method is null-tolerant and never raises: discovery/popularity data is
 not sync-integrity data, so a transport failure, an error payload, or LB's
@@ -144,32 +144,35 @@ class ListenBrainzClient(BaseClient):
         read_timeout: Optional[float] = None,
         token: str = "",
     ):
-        token = (token or "").strip()
+        self._token = (token or "").strip()
         proxied = bool(proxy_url) and rate_limit_profile == "proxy"
-        # ONE lane when a token is set. Keyless, LB limits each client IP, so
-        # one lane per proxy IP paces each IP — the model every client here
-        # uses. A token is one identity however many IPs it arrives from;
-        # its budget is very likely counted per token, so N lanes each
-        # pacing themselves to LB's 30/window would spend it N times over
-        # and buy 429 sleeps. Not confirmed which way LB counts — this is
-        # the choice that is right either way. The cost is nothing that
-        # matters: one lane is 3 req/s, and the popularity hop is asked once
-        # per artist at most.
-        lane_count = max(1, proxy_ip_count) if proxied and not token else 1
+        # One lane per proxy IP, token or not. The token rides ONLY the
+        # popularity call (see top_tracks), the one endpoint that needs it:
+        # sending it everywhere would bill the keyless charts, similar-
+        # artists and genre traffic to the token's single budget, and
+        # pacing everything as one identity would cut genre enrichment and
+        # the importers to one lane. If LB counts a token's budget across
+        # IPs, X-RateLimit-Remaining (fed to every lane's limiter below)
+        # reports the shared figure, so each lane slows as it runs out.
+        lane_count = max(1, proxy_ip_count) if proxied else 1
         kwargs = {
             "user_agent": user_agent,
             "rate_limiter_factory": lambda: RateLimiter(**_RATE_PROFILE),
             "lane_count": lane_count,
             "proxy_url": proxy_url,
-            "default_headers": (
-                {"Authorization": f"Token {token}"} if token else None
-            ),
         }
         if connect_timeout is not None:
             kwargs["connect_timeout"] = connect_timeout
         if read_timeout is not None:
             kwargs["read_timeout"] = read_timeout
         super().__init__(**kwargs)
+
+    @property
+    def has_token(self) -> bool:
+        """Whether a user token is configured. Without one the popularity
+        API answers 401 for all but a few cached artists, so callers skip
+        it rather than spend a request on a known refusal."""
+        return bool(self._token)
 
     def get_json(
         self,
@@ -180,7 +183,8 @@ class ListenBrainzClient(BaseClient):
     ) -> Optional[dict]:
         """BaseClient.get_json with LB's remaining-calls header fed to the
         lane's limiter by default, so it slows as the window runs out instead
-        of finding out by 429."""
+        of finding out by 429. (labs.api sends no such header; that is safe
+        because the limiter forgets a count once its window has passed.)"""
         return super().get_json(
             url, params=params, headers=headers,
             rate_limit_header=rate_limit_header,
@@ -210,6 +214,10 @@ class ListenBrainzClient(BaseClient):
 
         data = self.get_json(
             f"{API_BASE}/1/popularity/top-recordings-for-artist/{mbid}",
+            headers=(
+                {"Authorization": f"Token {self._token}"}
+                if self._token else None
+            ),
         )
         if not isinstance(data, list):
             return []

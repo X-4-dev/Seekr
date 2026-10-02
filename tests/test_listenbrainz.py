@@ -1928,63 +1928,83 @@ class RankCoercionTest(unittest.TestCase):
 
 class TokenAndPacingTest(unittest.TestCase):
     """LISTENBRAINZ_TOKEN (2026-10-02). The popularity API answers 401
-    keyless, so the token has to reach every request; a token is one
-    identity across all proxy IPs, so it must not be paced as if it were N
-    separate budgets; and LB's remaining-calls header has to reach the
-    limiter, which it never did before."""
+    keyless, so the token has to reach THAT call -- and only that call: the
+    keyless endpoints keep their per-IP budgets and their lanes. LB's
+    remaining-calls header has to reach the limiter, which it never did, and
+    a count from one window must not outlive it."""
 
     PROXY = dict(proxy_url="http://proxy:8080", rate_limit_profile="proxy",
                  proxy_ip_count=13)
 
-    def _headers(self, client):
+    def _session_auth(self, client):
         return [lane.session.headers.get("Authorization")
                 for lane in client._pool.lanes]
 
-    def test_token_rides_every_request_as_a_token_header(self):
+    def _call_headers(self, client, fn):
+        with patch.object(client, "_get_json_with_status",
+                          return_value=([], 200)) as call:
+            fn()
+        return call.call_args.kwargs
+
+    def test_the_token_rides_the_popularity_call(self):
         c = ListenBrainzClient("ua", token=" 01ce-token ")
-        self.assertEqual(self._headers(c), ["Token 01ce-token"])
+        self.assertTrue(c.has_token)
+        kw = self._call_headers(c, lambda: c.top_tracks(mbid="u1"))
+        self.assertEqual(kw["headers"], {"Authorization": "Token 01ce-token"})
+
+    def test_the_token_rides_nothing_else(self):
+        """Charts, similar artists, genres: keyless endpoints, billed to the
+        per-IP budget as before -- not to the token's."""
+        c = ListenBrainzClient("ua", token="t")
+        self.assertEqual(self._session_auth(c), [None])
+        kw = self._call_headers(
+            c, lambda: c.top_artists_sitewide("all_time", 5))
+        self.assertIsNone(kw["headers"])
 
     def test_no_token_sends_no_authorization(self):
-        self.assertEqual(self._headers(ListenBrainzClient("ua")), [None])
-        self.assertEqual(
-            self._headers(ListenBrainzClient("ua", token="   ")), [None])
+        for token in ("", "   "):
+            c = ListenBrainzClient("ua", token=token)
+            self.assertFalse(c.has_token)
+            kw = self._call_headers(c, lambda: c.top_tracks(mbid="u1"))
+            self.assertIsNone(kw["headers"])
 
-    def test_keyless_keeps_one_lane_per_proxy_ip(self):
-        """Keyless, LB limits per client IP: one lane per IP, as before."""
-        c = ListenBrainzClient("ua", **self.PROXY)
-        self.assertEqual(len(c._pool.lanes), 13)
-
-    def test_a_token_collapses_the_lanes_to_one(self):
-        """One identity, one pace — 13 lanes each pacing to 30/window would
-        spend one token's budget 13 times over."""
-        c = ListenBrainzClient("ua", token="t", **self.PROXY)
-        self.assertEqual(len(c._pool.lanes), 1)
-        self.assertEqual(self._headers(c), ["Token t"])
+    def test_lanes_are_one_per_proxy_ip_token_or_not(self):
+        """A token must not cut genre enrichment and the importers to one
+        lane: it only changes the popularity call."""
+        for token in ("", "t"):
+            c = ListenBrainzClient("ua", token=token, **self.PROXY)
+            self.assertEqual(len(c._pool.lanes), 13, token)
 
     def test_remaining_header_reaches_the_limiter_by_default(self):
         c = ListenBrainzClient("ua")
-        with patch.object(c, "_get_json_with_status",
-                          return_value=([], 200)) as call:
-            c.get_json("https://api.listenbrainz.org/x")
-        self.assertEqual(call.call_args.kwargs["rate_limit_header"],
-                         "X-RateLimit-Remaining")
-        # Every real call goes through it: top_tracks included.
-        with patch.object(c, "_get_json_with_status",
-                          return_value=([], 200)) as call:
-            c.top_tracks(mbid="u1")
-        self.assertEqual(call.call_args.kwargs["rate_limit_header"],
-                         "X-RateLimit-Remaining")
+        kw = self._call_headers(
+            c, lambda: c.get_json("https://api.listenbrainz.org/x"))
+        self.assertEqual(kw["rate_limit_header"], "X-RateLimit-Remaining")
+        kw = self._call_headers(c, lambda: c.top_tracks(mbid="u1"))
+        self.assertEqual(kw["rate_limit_header"], "X-RateLimit-Remaining")
 
     def test_an_exhausted_window_sleeps_lbs_window_not_a_minute(self):
         """LB's window is ~10 s (X-RateLimit-Reset-In). The limiter's
         default 60 s would park the lane six times longer than asked."""
         c = ListenBrainzClient("ua")
         limiter = c._pool.lanes[0].limiter
-        limiter.update_from_headers("0")
-        with patch("sources._lanes.time.sleep") as sleep, \
-                patch("sources._lanes.time.monotonic", return_value=1000.0):
+        with patch("sources._lanes.time.monotonic", return_value=1000.0):
+            limiter.update_from_headers("0")
+        with patch("sources._lanes.time.sleep") as sleep,                 patch("sources._lanes.time.monotonic", return_value=1000.0):
             limiter.acquire()
         self.assertLessEqual(sleep.call_args.args[0], 15)
+
+    def test_a_stale_zero_expires_with_its_window(self):
+        """labs.api sends no X-RateLimit headers, so a 0 read on the main
+        host is never replaced by a labs response. Once its window has
+        passed it must stop forcing the exhausted-budget backoff."""
+        c = ListenBrainzClient("ua")
+        limiter = c._pool.lanes[0].limiter
+        with patch("sources._lanes.time.monotonic", return_value=1000.0):
+            limiter.update_from_headers("0")
+        with patch("sources._lanes.time.sleep") as sleep,                 patch("sources._lanes.time.monotonic", return_value=1100.0):
+            limiter.acquire()
+        self.assertLess(sleep.call_args.args[0] if sleep.called else 0, 1)
 
     def test_registry_reads_listenbrainz_token_from_env(self):
         import os
@@ -1995,8 +2015,11 @@ class TokenAndPacingTest(unittest.TestCase):
         }, clear=False):
             reg = sync.build_sources_from_env()
         try:
-            self.assertEqual(self._headers(reg.listenbrainz),
-                             ["Token env-token"])
+            kw = self._call_headers(
+                reg.listenbrainz,
+                lambda: reg.listenbrainz.top_tracks(mbid="u1"))
+            self.assertEqual(kw["headers"],
+                             {"Authorization": "Token env-token"})
         finally:
             reg.close()
 

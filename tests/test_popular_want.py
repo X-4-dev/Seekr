@@ -32,8 +32,9 @@ def _tracks(*titles):
 class _FakeLB:
     """ListenBrainz stand-in: top_tracks keyed on mbid only."""
 
-    def __init__(self, by_mbid=None):
+    def __init__(self, by_mbid=None, has_token=True):
         self._by_mbid = by_mbid or {}
+        self.has_token = has_token
         self.calls = []
 
     def top_tracks(self, *, mbid=None, name=None, limit=10):
@@ -264,7 +265,8 @@ class WantPopularForArtistTest(unittest.TestCase):
         self.assertEqual(summary["already_existing"], 1)
         self.assertEqual(len(summary["errors"]), 1)
         self.assertIn("database is locked", summary["errors"][0])
-        self.assertIn("A:", summary["errors"][0])
+        # The artist already existed: the line must not claim it was added.
+        self.assertIn("A: present, but", summary["errors"][0])
 
     def test_owned_album_satisfies_track(self):
         owned = self._add_album("Debut", ["Hit One"])
@@ -448,6 +450,47 @@ class PopularSourceFitTest(unittest.TestCase):
         self.assertEqual(stats["popularity_source"], "lastfm")
         self.assertEqual(stats["popularity_sources_tried"], 2)
         self.assertEqual(stats["tracks_matched"], 1)
+
+    def test_listenbrainz_is_skipped_without_a_token(self):
+        """Keyless, LB's popularity API answers 401: don't spend a request
+        on a known refusal -- go straight to Deezer."""
+        lastfm = _FakeLastfm({"mbid:u1": _tracks(*self.FAMOUS)})
+        lb = _FakeLB({"u1": _tracks("Wings of Love")}, has_token=False)
+        deezer = _FakeDeezer(_tracks("Pentecost Hotel", "Rainbow Chaser"))
+        sources = SimpleNamespace(lastfm=lastfm, listenbrainz=lb,
+                                  deezer=deezer)
+        stats = sync.want_popular_for_artist(
+            sources, self.db, self.artist_id, top_n=2)
+        self.assertEqual(lb.calls, [])
+        self.assertEqual(stats["popularity_source"], "deezer")
+
+    def test_an_empty_catalogue_takes_the_first_answer_alone(self):
+        """No stored titles: every answer scores 0, the first would win the
+        tie anyway, so nothing past it is asked."""
+        for album_id in (self.simon, self.all_of_us):
+            self.db.save_tracks(album_id, [])
+        lastfm = _FakeLastfm({"mbid:u1": _tracks(*self.FAMOUS)})
+        deezer = _FakeDeezer(_tracks("Pentecost Hotel"))
+        sources = SimpleNamespace(lastfm=lastfm, listenbrainz=_FakeLB(),
+                                  deezer=deezer)
+        stats = sync.want_popular_for_artist(
+            sources, self.db, self.artist_id, top_n=4)
+        self.assertEqual(stats["popularity_source"], "lastfm")
+        self.assertEqual(stats["popularity_sources_tried"], 1)
+        self.assertEqual(len(lastfm.calls), 1)
+        self.assertEqual(deezer.calls, [])
+
+    def test_a_chart_of_symbol_only_titles_does_not_stop_the_chain(self):
+        """'...' and '♥' normalise to nothing: zero songs is no evidence of
+        fit, so the chain carries on to a real answer."""
+        lastfm = _FakeLastfm({"mbid:u1": _tracks("...", "♥", "!!!")})
+        deezer = _FakeDeezer(_tracks("Pentecost Hotel", "Rainbow Chaser"))
+        sources = SimpleNamespace(lastfm=lastfm, listenbrainz=_FakeLB(),
+                                  deezer=deezer)
+        stats = sync.want_popular_for_artist(
+            sources, self.db, self.artist_id, top_n=2)
+        self.assertEqual(stats["popularity_source"], "deezer")
+        self.assertEqual(self._wanted(), {self.simon, self.all_of_us})
 
     def test_listenbrainz_is_asked_before_deezer(self):
         lastfm = _FakeLastfm({"mbid:u1": _tracks(*self.FAMOUS)})

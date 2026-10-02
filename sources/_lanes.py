@@ -67,6 +67,15 @@ class RateLimiter:
         self._window_seconds = window_seconds
         self._headroom = headroom
         self._remaining: Optional[int] = None  # None = no info yet
+        # When `_remaining` was last read off a response. A remaining-calls
+        # count describes ONE window; once that window has passed it says
+        # nothing, and a response without the header (another host behind
+        # the same client, a timeout) never replaces it. Kept, a stale 0
+        # made every later call sleep a full backoff -- ListenBrainz's labs
+        # host sends no X-RateLimit headers, so one exhausted window on the
+        # main host would have stalled every labs call on that lane.
+        # None = never stamped (set directly), which never expires.
+        self._remaining_at: Optional[float] = None
         self._next_call_at = 0.0
 
     @property
@@ -96,6 +105,10 @@ class RateLimiter:
         """Block until it's safe to make a request, then return."""
         with self._lock:
             now = time.monotonic()
+            if (self._remaining_at is not None
+                    and now - self._remaining_at > self._window_seconds):
+                self._remaining = None
+                self._remaining_at = None
 
             if self._remaining is not None and self._remaining <= 0:
                 sleep_for = self._window_seconds + 5
@@ -125,6 +138,7 @@ class RateLimiter:
             return
         with self._lock:
             self._remaining = value
+            self._remaining_at = time.monotonic()
 
 
 @dataclass(slots=True)

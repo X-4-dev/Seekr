@@ -3858,12 +3858,13 @@ def _iter_top_track_titles(
 
     # ListenBrainz popularity is MBID-only (no name lookup). It needs
     # LISTENBRAINZ_TOKEN: keyless, it answered 401 on all but one of a dozen
-    # calls (2026-10-02; the one 200 was a cached famous artist). It costs a
-    # request only when an earlier answer was refused or absent.
+    # calls (2026-10-02; the one 200 was a cached famous artist), so with no
+    # token the hop is skipped rather than spent on a known refusal.
     # `listenbrainz` is guaranteed on the real registry; getattr keeps
-    # partial source stand-ins tolerant of its absence.
+    # partial source stand-ins tolerant of its absence (and of has_token's).
     lb = getattr(sources, "listenbrainz", None)
-    if lb is not None and artist["mb_id"]:
+    if (lb is not None and artist["mb_id"]
+            and getattr(lb, "has_token", True)):
         titles = _hop("ListenBrainz", lambda: lb.top_tracks(
             mbid=artist["mb_id"], limit=limit))
         if titles:
@@ -3907,17 +3908,47 @@ def _fetch_top_track_titles(
 _POPULAR_ACCEPT_MATCH_RATE = 0.5
 
 
+def _song_candidates(
+    spellings: list[str],
+    index: dict[str, list[dict]],
+    loose_index: dict[str, list[dict]],
+) -> tuple[list[dict], bool]:
+    """The albums holding one song, by the matcher's two-tier ladder, and
+    whether the loose tier was needed: ``(candidates, loose)``.
+
+    Tier 1 is the union of every spelling's word-for-word hits. Only when
+    that is empty does tier 2 retry on `_song_key`, which folds "(feat. X)",
+    "[Tune Of The Week]" and a " - <version>" tail off both sides. Measured
+    2026-08-27 over 120 long-tail artists: decoration is 44 of 158 misses,
+    the only share a title rule can recover — the remaining 58% are the
+    source attributing another act's record to this artist, which nothing
+    here can reach because the recording is not in the catalogue.
+
+    Strictly a FALLBACK, never merged into tier 1: an exact hit is stronger
+    evidence than a stripped one, so a compilation that holds the real
+    title must beat a studio album that only holds a decorated spelling,
+    even though the matcher's tie-break would prefer the studio album.
+
+    The ONE statement of the ladder: the fit check (`_count_matched_songs`)
+    and the marking (`_want_albums_containing_track_groups`) both call it,
+    so they cannot disagree about what "in the catalogue" means.
+    """
+    candidates = _lookup_spellings(index, spellings)
+    if candidates:
+        return candidates, False
+    candidates = _lookup_spellings(loose_index, spellings, key=_song_key)
+    return candidates, bool(candidates)
+
+
 def _count_matched_songs(
     groups: list[list[str]],
     index: dict[str, list[dict]],
     loose_index: dict[str, list[dict]],
 ) -> int:
-    """How many of `groups` (songs) the catalogue holds under either tier of
-    `_want_albums_containing_track_groups`' ladder."""
+    """How many of `groups` (songs) the catalogue holds (`_song_candidates`)."""
     return sum(
         1 for spellings in groups
-        if _lookup_spellings(index, spellings)
-        or _lookup_spellings(loose_index, spellings, key=_song_key)
+        if spellings and _song_candidates(spellings, index, loose_index)[0]
     )
 
 
@@ -3986,6 +4017,11 @@ def want_popular_for_artist(
         sources, db, artist_id, album_executor=album_executor,
     )
 
+    # Nothing stored to check against (no listings yet, or the fetch just
+    # failed): every answer would score 0 and the first would win the tie
+    # anyway, so asking the rest only spends requests.
+    catalogue_empty = not indexes[0] and not indexes[1]
+
     best = None             # (matched, groups, source)
     tried = 0
     seen: set[tuple] = set()
@@ -4001,7 +4037,11 @@ def want_popular_for_artist(
         matched = _count_matched_songs(groups, *indexes)
         if best is None or matched > best[0]:
             best = (matched, groups, src)
-        if matched >= len(groups) * _POPULAR_ACCEPT_MATCH_RATE:
+        # `groups` can be empty although the source answered: titles made
+        # only of symbols ("...", "♥") normalise to nothing. Zero songs is
+        # no evidence of fit, and must not stop the chain vacuously.
+        if catalogue_empty or (
+                groups and matched >= len(groups) * _POPULAR_ACCEPT_MATCH_RATE):
             break
         log.info(
             "popularity answer from %s fits artist %s poorly (%d of %d "
@@ -4326,27 +4366,7 @@ def _want_albums_containing_track_groups(
     for spellings in groups:
         if not spellings:
             continue
-        # Tier 1: the union of every spelling's word-for-word hits.
-        candidates = _lookup_spellings(index, spellings)
-        loose = False
-        if not candidates:
-            # Nothing matched word-for-word. Retry on `_song_key`, which
-            # folds "(feat. X)", "[Tune Of The Week]" and a " - <version>"
-            # tail off both sides. Measured 2026-08-27 over 120 long-tail
-            # artists: decoration is 44 of 158 misses, the only share a
-            # title rule can recover — the remaining 58% are the source
-            # attributing another act's record to this artist, which nothing
-            # here can reach because the recording is not in the catalogue.
-            #
-            # Strictly a FALLBACK, never merged into the tier above: an
-            # exact hit is stronger evidence than a stripped one, so a
-            # compilation that holds the real title must beat a studio album
-            # that only holds a decorated spelling, even though the
-            # tie-break below would prefer the studio album.
-            candidates = _lookup_spellings(
-                loose_index, spellings, key=_song_key,
-            )
-            loose = bool(candidates)
+        candidates, loose = _song_candidates(spellings, index, loose_index)
         if not candidates:
             stats["tracks_unmatched"] += 1
             stats["unmatched"].append(spellings[0])
@@ -6035,7 +6055,8 @@ def _import_artist_list(
             # MBID, so it is not derived-blocked and the popular pass asked
             # Last.fm about it by name -- and then the tally's catch-all
             # reported the refusal as "Already present".
-            return {"status": "blocked", "artist_id": result["artist_id"]}
+            return {"status": "blocked", "artist_id": result["artist_id"],
+                    "namesakes": namesakes}
         is_new = result["status"] == "ok"
         # add_and_sync_artist deliberately skips the sync for an artist that
         # already exists. When asked to, refresh its discography so releases
@@ -6200,8 +6221,9 @@ def _import_artist_list(
             if result.get("want_error"):
                 # The artist is in its bucket above; the wanting is what
                 # failed, and the operator needs to know it did not happen.
+                verb = "added" if result["status"] == "ok" else "present"
                 summary["errors"].append(
-                    f"{artist['name']}: added, but marking albums wanted "
+                    f"{artist['name']}: {verb}, but marking albums wanted "
                     f"failed — {result['want_error']}"
                 )
             # Orthogonal to the buckets above: this artist imported fine, and
