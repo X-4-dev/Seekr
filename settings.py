@@ -110,6 +110,14 @@ SECTIONS = (
                 "private key's rate budget instead of sharing the bundled one.",
                 sensitive=True,
             ),
+            Setting(
+                "LISTENBRAINZ_TOKEN", KIND_SECRET, "anonymous requests",
+                "ListenBrainz user token (free: listenbrainz.org/settings/). "
+                "Needed for ListenBrainz popularity data in 'popular "
+                "releases only' — without it that source is skipped. The "
+                "other ListenBrainz features work without one.",
+                sensitive=True,
+            ),
         ),
     },
     {

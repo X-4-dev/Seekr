@@ -14,9 +14,15 @@ name-resolution guesswork):
   - "what has just been released?" (explore/fresh-releases).
   - "what genre tags does this release-group carry?" (metadata API).
 
-LB spans two hosts, both keyless and both reachable through the same client:
+LB spans two hosts, both reachable through the same client:
   - api.listenbrainz.org   — statistics, popularity, metadata.
   - labs.api.listenbrainz.org — the similar-artists dataset hoster.
+
+Most endpoints are keyless. The popularity API is not: since 2026-08-27 it
+answers 401 ("you need to provide an Auth token for this endpoint") for all
+but a few cached artists. A user token (free, listenbrainz.org/settings/)
+opens it; pass it as `token` (LISTENBRAINZ_TOKEN) and every request carries
+it.
 
 Every method is null-tolerant and never raises: discovery/popularity data is
 not sync-integrity data, so a transport failure, an error payload, or LB's
@@ -82,8 +88,20 @@ TAGS_BATCH = 50
 # modest floor keeps us well-behaved even if a caller loops artists; the lane
 # system carries it for consistency with the other clients. Discovery makes
 # few requests, so this is rarely the binding constraint.
+#
+# Measured 2026-10-02 from the headers: X-RateLimit-Limit 30 with
+# X-RateLimit-Reset-In under 10 — 30 requests per ~10 s window. The window
+# here is what the limiter sleeps when the budget hits zero; at the
+# RateLimiter default of 60 it parked a lane six times longer than LB asks.
 _LB_FLOOR = 0.25
-_RATE_PROFILE = dict(min_sleep=_LB_FLOOR, max_sleep=2.0, headroom=5)
+_LB_WINDOW_SECONDS = 10
+_RATE_PROFILE = dict(
+    min_sleep=_LB_FLOOR, max_sleep=2.0, headroom=5,
+    window_seconds=_LB_WINDOW_SECONDS,
+)
+# The header that tells the limiter how much of the window is left. Before
+# 2026-10-02 no LB call passed it, so the headroom logic above never engaged.
+_RATE_LIMIT_HEADER = "X-RateLimit-Remaining"
 
 
 def _rank(value) -> float:
@@ -124,20 +142,49 @@ class ListenBrainzClient(BaseClient):
         proxy_ip_count: int = 1,
         connect_timeout: Optional[float] = None,
         read_timeout: Optional[float] = None,
+        token: str = "",
     ):
+        token = (token or "").strip()
         proxied = bool(proxy_url) and rate_limit_profile == "proxy"
-        lane_count = max(1, proxy_ip_count) if proxied else 1
+        # ONE lane when a token is set. Keyless, LB limits each client IP, so
+        # one lane per proxy IP paces each IP — the model every client here
+        # uses. A token is one identity however many IPs it arrives from;
+        # its budget is very likely counted per token, so N lanes each
+        # pacing themselves to LB's 30/window would spend it N times over
+        # and buy 429 sleeps. Not confirmed which way LB counts — this is
+        # the choice that is right either way. The cost is nothing that
+        # matters: one lane is 3 req/s, and the popularity hop is asked once
+        # per artist at most.
+        lane_count = max(1, proxy_ip_count) if proxied and not token else 1
         kwargs = {
             "user_agent": user_agent,
             "rate_limiter_factory": lambda: RateLimiter(**_RATE_PROFILE),
             "lane_count": lane_count,
             "proxy_url": proxy_url,
+            "default_headers": (
+                {"Authorization": f"Token {token}"} if token else None
+            ),
         }
         if connect_timeout is not None:
             kwargs["connect_timeout"] = connect_timeout
         if read_timeout is not None:
             kwargs["read_timeout"] = read_timeout
         super().__init__(**kwargs)
+
+    def get_json(
+        self,
+        url: str,
+        params: Optional[dict] = None,
+        headers: Optional[dict] = None,
+        rate_limit_header: Optional[str] = _RATE_LIMIT_HEADER,
+    ) -> Optional[dict]:
+        """BaseClient.get_json with LB's remaining-calls header fed to the
+        lane's limiter by default, so it slows as the window runs out instead
+        of finding out by 429."""
+        return super().get_json(
+            url, params=params, headers=headers,
+            rate_limit_header=rate_limit_header,
+        )
 
     def top_tracks(
         self,

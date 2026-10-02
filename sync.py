@@ -180,6 +180,7 @@ class SourceRegistry:
         mb_user_agent: str,
         priority_str: str,
         lastfm_api_key: str = "",
+        listenbrainz_token: str = "",
         proxy_url: Optional[str] = None,
         rate_limit_profile: str = "default",
         proxy_ip_count: int = 1,
@@ -229,10 +230,14 @@ class SourceRegistry:
         # It never supplies albums/tracks and is intentionally absent from the
         # priority chain below.
         self.lastfm = LastfmClient(lastfm_api_key, user_agent, **client_kwargs)
-        # Discovery + popularity, like Last.fm: MBID-keyed, keyless, and absent
-        # from the priority chain. Supplies a complementary popularity signal
-        # (top recordings) and the sitewide/similar/fresh-release importers.
-        self.listenbrainz = ListenBrainzClient(user_agent, **client_kwargs)
+        # Discovery + popularity, like Last.fm: MBID-keyed and absent from the
+        # priority chain. Supplies a complementary popularity signal (top
+        # recordings) and the sitewide/similar/fresh-release importers. The
+        # popularity API needs `listenbrainz_token` (401 without it since
+        # 2026-08-27); the other endpoints work keyless.
+        self.listenbrainz = ListenBrainzClient(
+            user_agent, token=listenbrainz_token, **client_kwargs,
+        )
         # Discovery-only, like Last.fm: reads public playlists for the
         # importer. Deliberately not proxied/rate-limited (see the module
         # docstring) and absent from the priority chain and 429 accounting.
@@ -3851,10 +3856,10 @@ def _iter_top_track_titles(
     if titles:
         yield titles, "lastfm"
 
-    # ListenBrainz popularity is MBID-only (no name lookup). Keyless, it is
-    # mostly unusable: measured 2026-10-02, 401 on all but one of a dozen
-    # calls, the one 200 a repeat of an artist asked minutes earlier. It
-    # costs a request only when an earlier answer was refused or absent.
+    # ListenBrainz popularity is MBID-only (no name lookup). It needs
+    # LISTENBRAINZ_TOKEN: keyless, it answered 401 on all but one of a dozen
+    # calls (2026-10-02; the one 200 was a cached famous artist). It costs a
+    # request only when an earlier answer was refused or absent.
     # `listenbrainz` is guaranteed on the real registry; getattr keeps
     # partial source stand-ins tolerant of its absence.
     lb = getattr(sources, "listenbrainz", None)
@@ -6451,6 +6456,10 @@ def build_sources_from_env(
         # your own key's rate budget.
         lastfm_api_key=os.environ.get("LASTFM_API_KEY", "").strip()
         or DEFAULT_LASTFM_API_KEY,
+        # ListenBrainz user token. Optional: without it the popularity hop of
+        # the popular-wanted scope gets 401 and falls through to Deezer; the
+        # charts, similar-artists and genre endpoints work keyless.
+        listenbrainz_token=os.environ.get("LISTENBRAINZ_TOKEN", "").strip(),
         # Optional outbound HTTP proxy. Applied to every source client except
         # the two that opt out for a reason of their own: MusicBrainz when it
         # points at the tailnet forwarder, and Deezer under DEEZER_DIRECT.
