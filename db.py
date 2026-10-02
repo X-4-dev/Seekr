@@ -258,6 +258,75 @@ def _similar_staleness(ttl_days: int) -> tuple[int, str]:
 # sources about (albums.durations_checked_at, m043) before asking again.
 DURATION_RECHECK_DAYS = 30
 
+# How long a track fetch leaves an album that no source had a tracklist for
+# (albums.tracks_checked_at, m048) before asking again. Short, unlike the
+# duration window: an album announced before release often gets its
+# tracklist within days, and until it has one it cannot be downloaded.
+TRACKS_RECHECK_DAYS = 7
+
+
+# What upsert_albums' conflict arm writes into each column, ONE expression
+# per column, used twice: as the SET, and in the WHERE that skips the update
+# when no column would change. Both come from this table, so the skip test is
+# the SET itself and cannot drift from it.
+#
+# Without the skip, every re-sync rewrote every album row once per source
+# (and bumped updated_at, the stale-wanted diagnostic's clock): the SET
+# always names title, and SQLite fires `UPDATE OF title` triggers on any
+# update naming it (m049 guards those).
+#
+# release_type: MusicBrainz has the richest type vocabulary
+# (Compilation/Live/Soundtrack/Remix/Mixtape/Demo/Other in addition to
+# Album/EP/Single), so its label wins regardless of source_priority. "The row
+# has MB's label" is read off the row having an MB release group, NOT
+# albums.source: source is the PRIORITY winner, so with Deezer or Discogs
+# outranking MB, a non-MB source upserted after MB (sync_artist's order is
+# Discogs, MB, Deezer) used to overwrite MB's label on every sync -- and under
+# the default order Discogs did, until MB restored it, or for good when MB
+# failed that sync. If neither side is MB, source_priority decides.
+_ALBUM_UPSERT_COLUMNS: dict[str, str] = {
+    "title": """CASE
+                        WHEN excluded.source_priority <= albums.source_priority
+                        THEN excluded.title ELSE albums.title END""",
+    "year": """CASE
+                        WHEN albums.year IS NULL THEN excluded.year
+                        WHEN excluded.source_priority <= albums.source_priority
+                        THEN excluded.year ELSE albums.year END""",
+    "release_type": """CASE
+                        WHEN excluded.source = 'musicbrainz' THEN excluded.release_type
+                        WHEN albums.source = 'musicbrainz'
+                          OR albums.mb_release_group_id IS NOT NULL
+                        THEN albums.release_type
+                        WHEN excluded.source_priority <= albums.source_priority
+                        THEN excluded.release_type ELSE albums.release_type END""",
+    "thumb": """CASE
+                        WHEN albums.thumb IS NULL OR albums.thumb = ''
+                        THEN excluded.thumb
+                        WHEN excluded.source_priority <= albums.source_priority
+                        THEN excluded.thumb ELSE albums.thumb END""",
+    "source": """CASE
+                        WHEN excluded.source_priority <= albums.source_priority
+                        THEN excluded.source ELSE albums.source END""",
+    "source_priority":
+        "MIN(albums.source_priority, excluded.source_priority)",
+    "discogs_master_id":
+        "COALESCE(excluded.discogs_master_id, albums.discogs_master_id)",
+    "discogs_release_id":
+        "COALESCE(excluded.discogs_release_id, albums.discogs_release_id)",
+    "mb_release_group_id":
+        "COALESCE(excluded.mb_release_group_id, albums.mb_release_group_id)",
+    "deezer_album_id":
+        "COALESCE(excluded.deezer_album_id, albums.deezer_album_id)",
+}
+_ALBUM_UPSERT_SET = (
+    ",\n".join(f"                    {col} = {expr}"
+               for col, expr in _ALBUM_UPSERT_COLUMNS.items())
+    + ",\n                    updated_at = excluded.updated_at\n"
+    + "                WHERE "
+    + "\n                   OR ".join(f"({expr}) IS NOT albums.{col}"
+                                     for col, expr in _ALBUM_UPSERT_COLUMNS.items())
+)
+
 
 def _epoch_now() -> int:
     """Whole seconds since the epoch, UTC. The claim-expiry clock.
@@ -2217,29 +2286,10 @@ class Database:
         if not records:
             return
 
-        rows = []
-        aliased: list[tuple] = []
-        aliased_album_ids: list[int] = []
         now = _now()
-
-        with self._ro() as conn:
-            mode_row = conn.execute(
-                "SELECT monitor_mode FROM artists WHERE id = ?",
-                (artist_id,),
-            ).fetchone()
-            # Title variants already merged away for this artist redirect onto
-            # their canonical album instead of re-inserting a duplicate row.
-            alias_map = {
-                r["normalized_title"]: r["album_id"]
-                for r in conn.execute(
-                    "SELECT normalized_title, album_id FROM album_aliases "
-                    "WHERE artist_id = ?",
-                    (artist_id,),
-                ).fetchall()
-            }
-        monitor_mode = mode_row["monitor_mode"] if mode_row else "all"
-        default_monitored = 1 if monitor_mode == "all" else 0
-
+        # Validation and keying need no database, so they run before the
+        # write lock is taken.
+        prepared: list[tuple[dict, str, Optional[int]]] = []
         for rec in records:
             if rec["release_type"] not in VALID_RELEASE_TYPES:
                 log.warning(
@@ -2255,46 +2305,75 @@ class Database:
                     year = None
                 else:
                     year = y if 1900 <= y <= 2100 else None
+            prepared.append((rec, album_key(rec["title"]), year))
 
-            norm = album_key(rec["title"])
-            canonical_id = alias_map.get(norm)
-            if canonical_id is not None:
-                # Known duplicate title: don't create a second row. Just fold
-                # this source's cross-ref id into the canonical album so its
-                # track sync can use it; the canonical title/metadata stand.
-                aliased_album_ids.append(canonical_id)
-                aliased.append((
+        if not prepared:
+            return
+
+        rows = []
+        aliased: list[tuple] = []
+        aliased_album_ids: list[int] = []
+
+        with self._tx() as conn:
+            # Read INSIDE the write transaction, not before it. A twin's
+            # dedupe (sync._dedupe_artist_safe, across same-named artists)
+            # can delete one of this artist's rows and record its alias
+            # while this artist is being synced; an alias map read before
+            # the lock would miss that alias, and the insert below would
+            # re-create the row the dedupe had just merged away.
+            mode_row = conn.execute(
+                "SELECT monitor_mode FROM artists WHERE id = ?",
+                (artist_id,),
+            ).fetchone()
+            # Title variants already merged away for this artist redirect onto
+            # their canonical album instead of re-inserting a duplicate row.
+            alias_map = {
+                r["normalized_title"]: r["album_id"]
+                for r in conn.execute(
+                    "SELECT normalized_title, album_id FROM album_aliases "
+                    "WHERE artist_id = ?",
+                    (artist_id,),
+                ).fetchall()
+            }
+            monitor_mode = mode_row["monitor_mode"] if mode_row else "all"
+            default_monitored = 1 if monitor_mode == "all" else 0
+
+            for rec, norm, year in prepared:
+                canonical_id = alias_map.get(norm)
+                if canonical_id is not None:
+                    # Known duplicate title: don't create a second row. Just
+                    # fold this source's cross-ref id into the canonical album
+                    # so its track sync can use it; the canonical
+                    # title/metadata stand.
+                    aliased_album_ids.append(canonical_id)
+                    aliased.append((
+                        rec.get("discogs_master_id"),
+                        rec.get("discogs_release_id"),
+                        rec.get("mb_release_group_id"),
+                        rec.get("deezer_album_id"),
+                        now,
+                        canonical_id,
+                    ))
+                    continue
+
+                rows.append((
+                    artist_id,
+                    rec["title"],
+                    norm,
+                    year,
+                    rec.get("thumb"),
+                    rec["release_type"],
+                    rec["source"],
+                    rec["source_priority"],
+                    default_monitored,
+                    now,
+                    now,
                     rec.get("discogs_master_id"),
                     rec.get("discogs_release_id"),
                     rec.get("mb_release_group_id"),
                     rec.get("deezer_album_id"),
-                    now,
-                    canonical_id,
                 ))
-                continue
 
-            rows.append((
-                artist_id,
-                rec["title"],
-                norm,
-                year,
-                rec.get("thumb"),
-                rec["release_type"],
-                rec["source"],
-                rec["source_priority"],
-                default_monitored,
-                now,
-                now,
-                rec.get("discogs_master_id"),
-                rec.get("discogs_release_id"),
-                rec.get("mb_release_group_id"),
-                rec.get("deezer_album_id"),
-            ))
-
-        if not rows and not aliased:
-            return
-
-        with self._tx() as conn:
             if aliased:
                 conn.executemany(
                     """
@@ -2314,7 +2393,7 @@ class Database:
                 )
             if rows:
                 conn.executemany(
-                    """
+                    f"""
                 INSERT INTO albums (
                     artist_id,
                     title, normalized_title,
@@ -2330,42 +2409,7 @@ class Database:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, NULL, ?, ?, ?, ?)
 
                 ON CONFLICT(artist_id, normalized_title) DO UPDATE SET
-                    title = CASE
-                        WHEN excluded.source_priority <= albums.source_priority
-                        THEN excluded.title ELSE albums.title END,
-                    year = CASE
-                        WHEN albums.year IS NULL THEN excluded.year
-                        WHEN excluded.source_priority <= albums.source_priority
-                        THEN excluded.year ELSE albums.year END,
-                    release_type = CASE
-                        -- MusicBrainz has the richest type vocabulary
-                        -- (Compilation/Live/Soundtrack/Remix/Mixtape/Demo/Other
-                        -- in addition to Album/EP/Single), so its label wins
-                        -- regardless of source_priority. If neither side is
-                        -- MB, fall back to source_priority like other columns.
-                        WHEN excluded.source = 'musicbrainz' THEN excluded.release_type
-                        WHEN albums.source   = 'musicbrainz' THEN albums.release_type
-                        WHEN excluded.source_priority <= albums.source_priority
-                        THEN excluded.release_type ELSE albums.release_type END,
-                    thumb = CASE
-                        WHEN albums.thumb IS NULL OR albums.thumb = ''
-                        THEN excluded.thumb
-                        WHEN excluded.source_priority <= albums.source_priority
-                        THEN excluded.thumb ELSE albums.thumb END,
-                    source = CASE
-                        WHEN excluded.source_priority <= albums.source_priority
-                        THEN excluded.source ELSE albums.source END,
-                    source_priority =
-                        MIN(albums.source_priority, excluded.source_priority),
-                    discogs_master_id =
-                        COALESCE(excluded.discogs_master_id, albums.discogs_master_id),
-                    discogs_release_id =
-                        COALESCE(excluded.discogs_release_id, albums.discogs_release_id),
-                    mb_release_group_id =
-                        COALESCE(excluded.mb_release_group_id, albums.mb_release_group_id),
-                    deezer_album_id =
-                        COALESCE(excluded.deezer_album_id, albums.deezer_album_id),
-                    updated_at = excluded.updated_at
+{_ALBUM_UPSERT_SET}
                     """,
                     rows,
                 )
@@ -3567,10 +3611,9 @@ class Database:
     ) -> list[dict]:
         """Albums eligible for track fetching under `scope`.
 
-        See _TRACK_SCOPE_PREDICATES for the scope semantics. Callers still
-        filter out albums that already have tracks (tracks_synced_at set);
-        this returns the full candidate set so that filter stays in one
-        place (sync._fetch_tracks_for_artist).
+        See _TRACK_SCOPE_PREDICATES for the scope semantics. This is the
+        full candidate set, tracks or not; the sync's work list is
+        get_albums_needing_tracks, which narrows it in SQL.
         """
         predicate = self._track_scope_predicate(scope)
         with self._ro() as conn:
@@ -3585,6 +3628,54 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    # An album still owed a track fetch: no tracklist yet, and not found
+    # tracklist-less by every source within TRACKS_RECHECK_DAYS (m048). ONE
+    # predicate, shared by the fetch's work list and the synced_at
+    # completeness check, so an album the fetch would skip can never be the
+    # one that keeps an artist unstamped. Takes the recheck cutoff as its
+    # one parameter.
+    _NEEDS_TRACKS = (
+        "tracks_synced_at IS NULL "
+        "AND (tracks_checked_at IS NULL OR tracks_checked_at < ?)"
+    )
+
+    @staticmethod
+    def _tracks_recheck_cutoff() -> int:
+        return _epoch_now() - TRACKS_RECHECK_DAYS * 86400
+
+    def get_albums_needing_tracks(
+        self, artist_id: int, scope: str = "missing",
+    ) -> list[dict]:
+        """The albums in `scope` (see _TRACK_SCOPE_PREDICATES) that a track
+        fetch should ask about -- get_track_candidates narrowed to
+        _NEEDS_TRACKS in SQL. The sync's work list: a re-sync typically finds
+        a handful of these among thousands of candidates that already have
+        tracks, so filtering them in Python built every candidate row for
+        nothing (1.79M per full sync on the 2026-09-26 snapshot, to act on
+        ~4k)."""
+        predicate = self._track_scope_predicate(scope)
+        with self._ro() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM albums
+                WHERE artist_id = ?
+                  AND {predicate}
+                  AND {self._NEEDS_TRACKS}
+                ORDER BY year ASC, title ASC
+                """,
+                (artist_id, self._tracks_recheck_cutoff()),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_tracks_checked(self, album_id: int) -> None:
+        """Record that every source answered and none had a tracklist for
+        this album (m048). Only sync._confirm_no_tracklist calls this."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE albums SET tracks_checked_at = ? WHERE id = ?",
+                (_epoch_now(), album_id),
+            )
+
     def discogs_known_types(self, artist_id: int) -> dict[str, str]:
         """{normalized_title: release_type} for this artist's typed Discogs rows.
 
@@ -3598,33 +3689,54 @@ class Database:
         A lookup that failed transiently leaves 'Album' stored and, having
         set the release id, will not be retried. That is the accepted cost of
         not re-fetching the whole catalogue every sync; a re-sync of a
-        recreated row still resolves it. Read-only.
+        recreated row still resolves it.
+
+        Also every ALIAS title (album_aliases) of the artist, mapped to its
+        canonical album's type. A Discogs master listed under a title that
+        dedupe merged away is upserted through upsert_albums' alias arm,
+        which never writes release_type -- so its type lookup bought nothing,
+        and was paid on every sync because the alias is not a stored
+        normalized_title. Any value stops the request; the canonical's is
+        just the least surprising one to replay. Read-only.
         """
         with self._ro() as conn:
             rows = conn.execute(
                 """
                 SELECT normalized_title, release_type FROM albums
                 WHERE artist_id = ? AND discogs_release_id IS NOT NULL
+                UNION ALL
+                SELECT aa.normalized_title, al.release_type
+                FROM album_aliases aa JOIN albums al ON al.id = aa.album_id
+                WHERE aa.artist_id = ?
                 """,
-                (artist_id,),
+                (artist_id, artist_id),
             ).fetchall()
-            return {r["normalized_title"]: r["release_type"] for r in rows}
+            known: dict[str, str] = {}
+            for r in rows:
+                # A stored row wins over an alias of the same key (the
+                # albums arm comes first in the UNION).
+                known.setdefault(r["normalized_title"], r["release_type"])
+            return known
 
     def get_missing_albums_raw(self, artist_id: int) -> list[dict]:
         return self.get_track_candidates(artist_id, "missing")
 
     def artist_needs_track_sync(self, artist_id: int) -> bool:
+        """Whether a monitored, unowned album is still owed a track fetch
+        (_NEEDS_TRACKS). An album every source answered without a tracklist
+        within TRACKS_RECHECK_DAYS is not: counting it kept the artist's
+        synced_at unstamped forever (m048)."""
         with self._ro() as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT 1 FROM albums
                 WHERE artist_id = ?
                   AND monitored = 1
                   AND owned = 0
-                  AND tracks_synced_at IS NULL
+                  AND {self._NEEDS_TRACKS}
                 LIMIT 1
                 """,
-                (artist_id,),
+                (artist_id, self._tracks_recheck_cutoff()),
             ).fetchone()
             return row is not None
 
@@ -6258,8 +6370,9 @@ class Database:
             for mn in sorted(media)
         ]
 
-    def save_tracks(self, album_id: int, tracks: list[dict]) -> None:
+    def save_tracks(self, album_id: int, tracks: list[dict]) -> bool:
         """Replace all tracks for an album and stamp tracks_synced_at.
+        Returns False, writing nothing, when the album no longer exists.
 
         Positions are renumbered per medium when the source produced
         duplicate or non-positive positions. This is a safety net for
@@ -6296,6 +6409,14 @@ class Database:
                                    t.get("duration_s")))
 
         with self._tx() as conn:
+            # The album can be gone by the time its tracks arrive: a twin
+            # artist's sync dedupes across same-named artists and may merge
+            # this row away while its tracklist was being fetched. Inserting
+            # anyway fails the foreign key, which surfaced as a "track fetch
+            # failed" traceback blaming the source.
+            if conn.execute("SELECT 1 FROM albums WHERE id = ?",
+                            (album_id,)).fetchone() is None:
+                return False
             conn.execute("DELETE FROM tracks WHERE album_id = ?", (album_id,))
             if normalized:
                 conn.executemany(
@@ -6312,6 +6433,7 @@ class Database:
                 "WHERE id = ?",
                 (now, now, album_id),
             )
+        return True
 
     def update_album_source_id(
         self,

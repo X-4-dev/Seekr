@@ -13,16 +13,20 @@ list wins.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import itertools
+import json
 import logging
 import os
 import re
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Optional, NamedTuple
 
 import art_cache
@@ -32,7 +36,7 @@ import referenceset
 import settings
 import sourcelookup
 import trackbridge
-from db import LOCAL_SOURCE, Database
+from db import LOCAL_SOURCE, TRACKS_RECHECK_DAYS, Database
 from matching import album_key, normalize_title, strip_disambiguation
 from settings import MAX_PARALLEL_ARTISTS
 from sources import (
@@ -309,6 +313,15 @@ class SourceRegistry:
             for c in self._throttled_clients()
         }
 
+    def pacing_stats(self) -> dict[str, tuple[int, float]]:
+        """Per-source ``(requests paced, seconds spent waiting to send
+        them)``, cumulative for the process. Diff two snapshots to get a
+        run's share (see _pacing_summary)."""
+        return {
+            c.source_name: (c.paced_requests, c.pacing_wait_s)
+            for c in self._throttled_clients()
+        }
+
     def close(self) -> None:
         # Surface an aggregate of how many 429s each source absorbed this run.
         # Per-call lines are already logged in BaseClient; this one line gives
@@ -346,6 +359,54 @@ class SyncReport:
     # are retried on the next pass rather than parked for 30 days.
     durations_unreachable: int = 0
     errors: list[str] = dataclasses.field(default_factory=list)
+    # Where this artist's sync spent its wall time, phase -> seconds (see
+    # _phase). Read by the full sync's telemetry file, never by the UI.
+    timings: dict[str, float] = dataclasses.field(default_factory=dict)
+    # Album tasks this artist sent through the shared album pool: how many,
+    # the seconds they sat QUEUED before a pool thread took them, and the
+    # seconds they then ran. Queue time large against run time means the
+    # artist thread was parked behind other artists' albums.
+    pool_tasks: int = 0
+    pool_queued_s: float = 0.0
+    pool_run_s: float = 0.0
+    art_fetched: int = 0
+
+
+@contextlib.contextmanager
+def _phase(report: SyncReport, name: str) -> Iterator[None]:
+    """Add the wall time of the enclosed block to report.timings[name]."""
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        report.timings[name] = (report.timings.get(name, 0.0)
+                                + time.monotonic() - started)
+
+
+# Pool threads add to one artist's report concurrently.
+_POOL_TIMING_LOCK = threading.Lock()
+
+
+def _submit_timed(ex: ThreadPoolExecutor, report: Optional[SyncReport],
+                  fn: Callable, *args):
+    """ex.submit(fn, *args), recording into `report` how long the task
+    queued before a pool thread took it and how long it then ran."""
+    if report is None:
+        return ex.submit(fn, *args)
+    submitted = time.monotonic()
+
+    def _run():
+        started = time.monotonic()
+        try:
+            return fn(*args)
+        finally:
+            ran = time.monotonic() - started
+            with _POOL_TIMING_LOCK:
+                report.pool_tasks += 1
+                report.pool_queued_s += started - submitted
+                report.pool_run_s += ran
+
+    return ex.submit(_run)
 
 
 def summarize_sync_reports(reports: list[SyncReport], duration_s: float) -> dict:
@@ -618,6 +679,7 @@ def _fill_artist_durations(
     track_scope: str,
     *,
     executor: Optional[ThreadPoolExecutor] = None,
+    report: Optional[SyncReport] = None,
 ) -> tuple[int, int]:
     """The full sync's fill_durations step for one artist. Returns (tracks
     filled, albums left unstamped because a source did not answer).
@@ -645,7 +707,8 @@ def _fill_artist_durations(
     if executor is None:
         results = [_one(album) for album in albums]
     else:
-        results = [f.result() for f in as_completed([executor.submit(_one, a) for a in albums])]
+        results = [f.result() for f in as_completed(
+            [_submit_timed(executor, report, _one, a) for a in albums])]
     return (sum(n for n, _ in results),
             sum(1 for _, answered in results if not answered))
 
@@ -727,6 +790,56 @@ def _fetch_tracks_from_source(
     return tracks or None
 
 
+def _confirm_no_tracklist(
+    sources: SourceRegistry,
+    db: Database,
+    album: dict,
+    artist: Mapping,
+    deezer_catalog: Optional[dict[str, int]],
+) -> Optional[list[RemoteTrack]]:
+    """Second, strict pass for an album the track fetch came back empty for.
+
+    The fetch itself is non-strict: a source that did not answer reads as "no
+    tracklist" and the next source is tried, which is right for finding one
+    but cannot tell an outage from a verdict. This asks every source again,
+    strictly. A tracklist found now (the first miss was transient) is
+    returned for the caller to save. Otherwise, if EVERY source answered,
+    the album is stamped tracks_checked_at (m048) and drops out of the work
+    list and the synced_at completeness check for TRACKS_RECHECK_DAYS. An
+    outage stamps nothing, so the album is asked again next sync.
+
+    A source with no id for the album has nothing to be asked and counts as
+    answered -- except Deezer when the catalog that resolves its id by title
+    could not be built: then Deezer was never consulted, which is an outage.
+
+    Cost: one extra round per tracklist-less album per recheck window, where
+    before it was one round per sync forever. Albums with no source id at
+    all cost no request.
+    """
+    if (deezer_catalog is None and artist.get("deezer_id")
+            and not album.get("deezer_album_id")):
+        return None
+    order = list(sources.ordered_sources())
+    for index, source_name in enumerate(order):
+        try:
+            tracks = _fetch_tracks_from_source(
+                sources, db, album, source_name, deezer_catalog, strict=True)
+        except Exception:
+            log.info("track check: %s did not answer for album %s; "
+                     "not recording a verdict", source_name, album.get("id"))
+            return None
+        if tracks:
+            if any(t.duration_s is None for t in tracks):
+                tracks = _borrow_durations(
+                    sources, db, album, tracks, order[index + 1:], deezer_catalog)
+            return tracks
+    log.info("track check: no source has a tracklist for %r (album %s); "
+             "not asking again for %d days", album.get("title"),
+             album.get("id"), TRACKS_RECHECK_DAYS)
+    db.mark_tracks_checked(album["id"])
+    return None
+
+
 def _fetch_one_album_tracks(
     sources: SourceRegistry,
     db: Database,
@@ -746,11 +859,16 @@ def _fetch_one_album_tracks(
             sources, db, album, artist, deezer_catalog,
         )
         if not tracks:
+            tracks = _confirm_no_tracklist(
+                sources, db, album, artist, deezer_catalog)
+        if not tracks:
             return False
-        db.save_tracks(
-            album["id"],
-            [x.as_row() for x in tracks],
-        )
+        if not db.save_tracks(album["id"], [x.as_row() for x in tracks]):
+            # Merged away mid-fetch by a twin's cross-artist dedupe; the
+            # survivor carries the release. Not a source failure.
+            log.info("album %s (%r) was merged away before its tracks "
+                     "landed; dropping them", album["id"], album["title"])
+            return False
         return True
     except Exception:
         log.exception(
@@ -768,8 +886,10 @@ def _fetch_tracks_for_artist(
     deezer_catalog: Optional[dict[str, int]],
     *,
     executor: Optional[ThreadPoolExecutor] = None,
+    report: Optional[SyncReport] = None,
 ) -> int:
     """Fetch tracks for all missing albums of an artist. Returns count fetched.
+    `report`, when given, accumulates the shared pool's queue/run times.
 
     Albums are fetched concurrently rather than one at a time. Track
     fetching is the proxy-bound bottleneck (one or two rate-limited HTTP
@@ -802,8 +922,8 @@ def _fetch_tracks_for_artist(
 
     def _submit(ex: ThreadPoolExecutor) -> int:
         futures = [
-            ex.submit(
-                _fetch_one_album_tracks,
+            _submit_timed(
+                ex, report, _fetch_one_album_tracks,
                 sources, db, artist, album, deezer_catalog,
             )
             for album in todo
@@ -857,10 +977,7 @@ def fetch_tracks_only_for_artist(
         log.info("skipping track fetch for blocked artist %s", artist_id)
         return 0
 
-    missing = [
-        a for a in db.get_track_candidates(artist_id, track_scope)
-        if not a.get("tracks_synced_at")
-    ]
+    missing = db.get_albums_needing_tracks(artist_id, track_scope)
     if not missing:
         return 0
 
@@ -1050,7 +1167,7 @@ def _dedupe_artist_safe(db: Database, artist_id: int) -> int:
     return removed
 
 
-def _warm_art_for_artist(db: Database, artist_id: int) -> None:
+def _warm_art_for_artist(db: Database, artist_id: int) -> int:
     """Download the artist's images and every album cover into the
     persistent art cache, so one sync leaves the whole library's artwork
     stored locally — the UI never depends on a source URL staying alive.
@@ -1063,10 +1180,10 @@ def _warm_art_for_artist(db: Database, artist_id: int) -> None:
     sync. Gated by SEEKR_ART_CACHE; never raises past the caller's guard.
     """
     if not settings.resolve_typed(db, "SEEKR_ART_CACHE"):
-        return
+        return 0
     artist = db.get_artist(artist_id)
     if not artist:
-        return
+        return 0
     covers: list[Optional[str]] = []
     for album in db.get_albums_for_artist(artist_id):
         url = album.get("thumb")
@@ -1084,6 +1201,7 @@ def _warm_art_for_artist(db: Database, artist_id: int) -> None:
     if fetched:
         log.info("art cache: stored %d new image(s) for %s",
                  fetched, artist["name"])
+    return fetched
 
 
 def fetch_similar_for_artist(
@@ -1139,6 +1257,61 @@ def _refresh_similar_safe(
         return 0
 
 
+def _collect_discographies(
+    sources: SourceRegistry, db: Database, artist: Mapping,
+) -> list[tuple[str, str, object, float]]:
+    """Every configured source's album listing for `artist`, fetched
+    concurrently.
+
+    Returns ``(source, source_artist_id, outcome, seconds)`` in upsert order --
+    Discogs, MusicBrainz, Deezer -- where outcome is ``(records, catalog)``
+    (catalog is the Deezer title->id map, else None) or the exception the
+    collector raised, for the caller to record against that source alone;
+    seconds is how long that listing took.
+
+    Concurrent because the three sources have independent rate limiters:
+    fetched one after another, an artist's MB and Deezer pages waited behind
+    every Discogs page (60/min/IP, the slowest floor), so a single-artist
+    sync -- an add, the artist page's button -- took the SUM of the three
+    listings instead of the longest. Only the network work runs here; the
+    collectors never touch the database (known_types is read up front), and
+    the caller's upserts stay serial and in order. The first job runs on the
+    calling thread, so a one-source artist spawns nothing.
+    """
+    jobs: list[tuple[str, str, Callable[[], tuple]]] = []
+    if artist.get("discogs_id"):
+        # Types already resolved for this artist, so a master's type lookup
+        # is paid once per album instead of on every sync.
+        known = db.discogs_known_types(artist["id"])
+        jobs.append(("discogs", str(artist["discogs_id"]), lambda: (
+            _collect_discogs(sources, artist["discogs_id"], known_types=known),
+            None)))
+    if artist.get("mb_id"):
+        jobs.append(("musicbrainz", str(artist["mb_id"]), lambda: (
+            _collect_musicbrainz(sources, artist["mb_id"]), None)))
+    if artist.get("deezer_id"):
+        jobs.append(("deezer", str(artist["deezer_id"]),
+                     lambda: _collect_deezer(sources, artist["deezer_id"])))
+
+    def _run(job: Callable[[], tuple]) -> tuple[object, float]:
+        started = time.monotonic()
+        try:
+            out = job()
+        except Exception as exc:  # recorded per source by the caller
+            out = exc
+        return out, time.monotonic() - started
+
+    if len(jobs) <= 1:
+        outcomes = [_run(fn) for _, _, fn in jobs]
+    else:
+        with ThreadPoolExecutor(max_workers=len(jobs) - 1,
+                                thread_name_prefix="disc") as ex:
+            futures = [ex.submit(_run, fn) for _, _, fn in jobs[1:]]
+            outcomes = [_run(jobs[0][2])] + [f.result() for f in futures]
+    return [(name, said, out, secs)
+            for (name, said, _), (out, secs) in zip(jobs, outcomes)]
+
+
 def sync_artist(
     sources: SourceRegistry,
     db: Database,
@@ -1185,68 +1358,46 @@ def sync_artist(
     # Staleness-gated and best-effort: its failures log inside and never
     # reach report.errors, so metadata trouble can't block the synced_at
     # stamp or fail an add's initial sync.
-    _fetch_artist_meta(sources, db, artist)
+    with _phase(report, "meta"):
+        _fetch_artist_meta(sources, db, artist)
 
-    # ----- Discogs -----
-    # Guard: artists anchored on MB or Deezer may not have a Discogs
-    # cross-reference yet. Skip cleanly in that case — sync.py used to
-    # run this branch unconditionally because discogs_id was the PK and
-    # therefore always present.
-    if artist.get("discogs_id"):
+    # ----- Discographies -----
+    # Each source is consulted only if the artist carries its id: an artist
+    # anchored on MB or Deezer may have no Discogs cross-reference yet, and
+    # that is a skip, not an error. The listings are fetched concurrently
+    # (see _collect_discographies); the upserts below stay serial and in
+    # this fixed order.
+    deezer_catalog: Optional[dict[str, int]] = None
+    with _phase(report, "listings"):
+        collected = _collect_discographies(sources, db, artist)
+    for source_name, source_artist_id, outcome, secs in collected:
+        report.timings[f"list_{source_name}"] = secs
         try:
-            # Types already resolved for this artist, so a master's type
-            # lookup is paid once per album instead of on every sync.
-            discogs_records = _collect_discogs(
-                sources, artist["discogs_id"],
-                known_types=db.discogs_known_types(artist_id),
-            )
-            db.upsert_albums(
-                artist_id, discogs_records,
-                source_artist_id=str(artist["discogs_id"]),
-            )
-            report.albums_synced += len(discogs_records)
-        except Exception as exc:
-            log.exception("discogs sync failed for %s", artist["name"])
-            report.errors.append(f"discogs: {exc}")
-
-    # ----- MusicBrainz -----
-    if artist.get("mb_id"):
-        try:
-            mb_records = _collect_musicbrainz(sources, artist["mb_id"])
-            db.upsert_albums(
-                artist_id, mb_records,
-                source_artist_id=str(artist["mb_id"]),
-            )
-            report.albums_synced += len(mb_records)
-            # A real artist with a valid mb_id virtually always has at least
-            # one release group. Zero here is a strong signal of a config or
-            # API-shape bug (e.g. a server-side type filter MB doesn't accept),
-            # so surface it loudly rather than letting it look like success.
-            if not mb_records:
-                log.warning(
-                    "MB returned 0 release groups for %s (mb_id=%s) — "
-                    "verify list_albums query shape",
-                    artist["name"], artist["mb_id"],
+            if isinstance(outcome, BaseException):
+                raise outcome
+            records, catalog = outcome
+            with _phase(report, "upsert"):
+                db.upsert_albums(
+                    artist_id, records, source_artist_id=source_artist_id,
                 )
         except Exception as exc:
-            log.exception("musicbrainz sync failed for %s", artist["name"])
-            report.errors.append(f"musicbrainz: {exc}")
-
-    # ----- Deezer -----
-    deezer_catalog: Optional[dict[str, int]] = None
-    if artist.get("deezer_id"):
-        try:
-            dz_records, deezer_catalog = _collect_deezer(
-                sources, artist["deezer_id"],
+            log.exception("%s sync failed for %s", source_name, artist["name"])
+            report.errors.append(f"{source_name}: {exc}")
+            continue
+        report.albums_synced += len(records)
+        if source_name == "deezer":
+            deezer_catalog = catalog
+        elif source_name == "musicbrainz" and not records:
+            # A real artist with a valid mb_id virtually always has at least
+            # one release group. Zero here is a strong signal of a config or
+            # API-shape bug (e.g. a server-side type filter MB doesn't
+            # accept), so surface it loudly rather than letting it look like
+            # success.
+            log.warning(
+                "MB returned 0 release groups for %s (mb_id=%s) — "
+                "verify list_albums query shape",
+                artist["name"], artist["mb_id"],
             )
-            db.upsert_albums(
-                artist_id, dz_records,
-                source_artist_id=str(artist["deezer_id"]),
-            )
-            report.albums_synced += len(dz_records)
-        except Exception as exc:
-            log.exception("deezer sync failed for %s", artist["name"])
-            report.errors.append(f"deezer: {exc}")
 
     # Re-load artist after possible updates, and fetch tracks. The
     # synced_at stamp is deliberately placed AFTER track fetching so it
@@ -1254,12 +1405,13 @@ def sync_artist(
     # --skip-synced-within filter depends on this invariant.
     fully_complete = True
     if fetch_tracks:
-        refreshed = db.get_artist(artist_id) or artist
-        missing = db.get_track_candidates(artist_id, track_scope)
-        report.tracks_fetched = _fetch_tracks_for_artist(
-            sources, db, refreshed, missing, deezer_catalog,
-            executor=album_executor,
-        )
+        with _phase(report, "tracks"):
+            refreshed = db.get_artist(artist_id) or artist
+            missing = db.get_albums_needing_tracks(artist_id, track_scope)
+            report.tracks_fetched = _fetch_tracks_for_artist(
+                sources, db, refreshed, missing, deezer_catalog,
+                executor=album_executor, report=report,
+            )
         # Re-check: did we leave any monitored albums without tracks?
         # If so, this sync isn't actually "complete" and we shouldn't
         # stamp synced_at — leaving it null/stale means the next pass
@@ -1269,17 +1421,22 @@ def sync_artist(
         # Now that tracks have landed, collapse any same-release duplicates
         # the new tracklists exposed (e.g. a Deezer "...EP" vs a MusicBrainz
         # plain title with an identical tracklist).
-        report.albums_deduped = _dedupe_artist_safe(db, artist_id)
+        with _phase(report, "dedupe"):
+            report.albums_deduped = _dedupe_artist_safe(db, artist_id)
         if fill_durations:
-            report.durations_filled, report.durations_unreachable = _fill_artist_durations(
-                sources, db, artist_id, track_scope, executor=album_executor)
+            with _phase(report, "durations"):
+                (report.durations_filled,
+                 report.durations_unreachable) = _fill_artist_durations(
+                    sources, db, artist_id, track_scope,
+                    executor=album_executor, report=report)
 
     # ----- Artwork cache warming -----
     # After the album upserts so new covers are included. Best-effort like
     # the meta fetch: a warming failure must never block the synced_at
     # stamp (the cache retries organically on the next sync / page view).
     try:
-        _warm_art_for_artist(db, artist_id)
+        with _phase(report, "art"):
+            report.art_fetched = _warm_art_for_artist(db, artist_id)
     except Exception:
         log.exception("art cache warming failed for %s", artist["name"])
 
@@ -1287,7 +1444,8 @@ def sync_artist(
     # Refresh this artist's persisted Last.fm+ListenBrainz similarity so the
     # Related Artists lists stay current; independent of track completeness
     # and, like art warming, best-effort (never blocks the synced_at stamp).
-    _refresh_similar_safe(sources, db, artist_id)
+    with _phase(report, "similar"):
+        _refresh_similar_safe(sources, db, artist_id)
 
     if fully_complete and not report.errors:
         db.update_artist_synced_at(artist_id)
@@ -1411,13 +1569,22 @@ def sync_all_artists(
     )
 
     reports: list[SyncReport] = []
+    pacing_start = _pacing_snapshot(sources)
+    run_params = {
+        "prefix": name_prefix,
+        "skip_synced_within": str(skip_synced_within) if skip_synced_within else None,
+        "track_scope": track_scope, "fill_durations": fill_durations,
+    }
     # The shared album pool is created OUTSIDE (and so outlives) the artist
     # pool: the inner `with` drains every artist task before the album pool
     # shuts down, guaranteeing no album future is left orphaned. No deadlock
     # is possible because album tasks never submit back into either pool.
     with ThreadPoolExecutor(
         max_workers=max_workers, thread_name_prefix="trk",
-    ) as album_ex:
+    ) as album_ex, _SyncTelemetry.open(
+        db, sources, album_ex, artists=len(artists), total=total,
+        workers=max_workers, params=run_params,
+    ) as telemetry:
         with ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="sync",
         ) as ex:
@@ -1437,16 +1604,18 @@ def sync_all_artists(
                 # rather than only revealing it in the close() summary at the end.
                 if i % _SYNC_RATE_LIMIT_PROGRESS_EVERY == 0:
                     log.info(
-                        "sync progress: %d/%d — 429s so far: %s",
+                        "sync progress: %d/%d — 429s so far: %s — %s",
                         i, len(artists),
                         ", ".join(
                             f"{name}={n}"
                             for name, n in sources.rate_limit_hits().items()
                         ),
+                        _pacing_summary(pacing_start, _pacing_snapshot(sources)),
                     )
                 try:
                     rep = fut.result()
                     reports.append(rep)
+                    telemetry.artist(i, artist["id"], rep)
                     fill = ""
                     if fill_durations:
                         fill = f", {rep.durations_filled} durations filled"
@@ -1468,8 +1637,201 @@ def sync_all_artists(
                         artist_name=artist["name"],
                         errors=["unhandled exception"],
                     ))
+                    telemetry.artist(i, artist["id"], reports[-1])
+        telemetry.finish(reports)
 
+    log.info("sync finished: %d artists — %s", len(reports),
+             _pacing_summary(pacing_start, _pacing_snapshot(sources)))
     return reports
+
+
+# Full-sync telemetry files: one JSON Lines file per run, kept beside the
+# database (the /data volume in the container) so it survives the run and
+# the container log's rotation. The newest _TELEMETRY_KEEP are kept.
+_TELEMETRY_DIR = "sync-telemetry"
+_TELEMETRY_KEEP = 20
+# Seconds between heartbeat records. Time-based, not per-N-artists, so a
+# stretch where a few huge artists hold every worker still shows up.
+_TELEMETRY_HEARTBEAT_S = 60.0
+
+
+class _SyncTelemetry:
+    """Writes what a full sync spent its time on, for offline review with
+    tools/sync_telemetry_report.py (sync review 2026-10-02, finding 7).
+
+    Records, one JSON object per line, each with ``t`` (kind) and ``at``
+    (seconds since the run started):
+
+    - ``start``: run parameters, worker count, artists selected.
+    - ``artist``: one per finished artist -- counts, errors, per-phase wall
+      seconds (SyncReport.timings), per-source listing seconds, and the
+      shared album pool's queue/run seconds for its albums.
+    - ``hb``: every _TELEMETRY_HEARTBEAT_S -- artists done, the album pool's
+      queue depth, and per source the requests sent, seconds waited and
+      429s IN THAT INTERVAL.
+    - ``end``: totals.
+
+    Best-effort throughout: a file that cannot be opened or written turns
+    telemetry off for the run with one warning; it never fails the sync.
+    """
+
+    def __init__(self, path: Optional[Path], sources, album_ex) -> None:
+        self._path = path
+        self._file = None
+        self._lock = threading.Lock()
+        self._sources = sources
+        self._album_ex = album_ex
+        self._t0 = time.monotonic()
+        self._done = 0
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._last_pacing = _pacing_snapshot(sources)
+        self._last_429 = self._hits()
+        if path is not None:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self._file = open(path, "a", encoding="utf-8")
+            except OSError:
+                log.warning("sync telemetry: cannot write %s; running without "
+                            "it", path, exc_info=True)
+
+    @classmethod
+    @contextlib.contextmanager
+    def open(cls, db: Database, sources, album_ex, **start_fields):
+        path = None
+        try:
+            root = Path(db.path).resolve().parent / _TELEMETRY_DIR
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            path = root / f"sync-{stamp}.jsonl"
+            _prune_telemetry(root)
+        except Exception:
+            log.warning("sync telemetry: no usable directory; running without "
+                        "it", exc_info=True)
+        tel = cls(path, sources, album_ex)
+        if tel._file is not None:
+            log.info("sync telemetry: writing %s", path)
+            tel._write({"t": "start",
+                        "utc": datetime.now(timezone.utc).isoformat(),
+                        **start_fields})
+            tel._thread = threading.Thread(
+                target=tel._beat, name="sync-telemetry", daemon=True)
+            tel._thread.start()
+        try:
+            yield tel
+        finally:
+            tel._close()
+
+    def _hits(self) -> dict[str, int]:
+        hits = getattr(self._sources, "rate_limit_hits", None)
+        return hits() if hits is not None else {}
+
+    def _write(self, record: dict) -> None:
+        if self._file is None:
+            return
+        record = {**record, "at": round(time.monotonic() - self._t0, 3)}
+        line = json.dumps(record, ensure_ascii=False, default=str)
+        with self._lock:
+            if self._file is None:
+                return
+            try:
+                self._file.write(line + "\n")
+                self._file.flush()
+            except (OSError, ValueError):
+                log.warning("sync telemetry: write failed; stopping it",
+                            exc_info=True)
+                self._file = None
+
+    def artist(self, i: int, artist_id: int, rep: SyncReport) -> None:
+        self._done = i
+        self._write({
+            "t": "artist", "i": i, "id": artist_id, "name": rep.artist_name,
+            "albums": rep.albums_synced, "tracks": rep.tracks_fetched,
+            "deduped": rep.albums_deduped, "art": rep.art_fetched,
+            "errors": len(rep.errors), "error_sample": rep.errors[:3],
+            "timings": {k: round(v, 3) for k, v in rep.timings.items()},
+            "pool_tasks": rep.pool_tasks,
+            "pool_queued_s": round(rep.pool_queued_s, 3),
+            "pool_run_s": round(rep.pool_run_s, 3),
+        })
+
+    def _beat(self) -> None:
+        while not self._stop.wait(_TELEMETRY_HEARTBEAT_S):
+            self.heartbeat()
+
+    def heartbeat(self) -> None:
+        pacing = _pacing_snapshot(self._sources)
+        hits = self._hits()
+        sources = {}
+        for name, (n, waited) in pacing.items():
+            n0, w0 = self._last_pacing.get(name, (0, 0.0))
+            sources[name] = {
+                "req": n - n0, "wait_s": round(waited - w0, 3),
+                "429": hits.get(name, 0) - self._last_429.get(name, 0)}
+        self._last_pacing, self._last_429 = pacing, hits
+        queue = getattr(self._album_ex, "_work_queue", None)
+        self._write({"t": "hb", "done": self._done,
+                     "album_queue": queue.qsize() if queue is not None else None,
+                     "sources": sources})
+
+    def finish(self, reports: list[SyncReport]) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+        self.heartbeat()  # the tail interval
+        self._write({
+            "t": "end", "artists": len(reports),
+            "albums": sum(r.albums_synced for r in reports),
+            "tracks": sum(r.tracks_fetched for r in reports),
+            "errors": sum(len(r.errors) for r in reports),
+        })
+
+    def _close(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        with self._lock:
+            if self._file is not None:
+                self._file.close()
+                self._file = None
+
+
+def _prune_telemetry(root: Path) -> None:
+    """Keep the newest _TELEMETRY_KEEP - 1 files, leaving room for the run
+    about to start. Names sort by their UTC stamp."""
+    if not root.is_dir():
+        return
+    files = sorted(root.glob("sync-*.jsonl"))
+    for old in files[:max(0, len(files) - (_TELEMETRY_KEEP - 1))]:
+        try:
+            old.unlink()
+        except OSError:
+            log.warning("sync telemetry: could not prune %s", old)
+
+
+def _pacing_snapshot(sources) -> dict[str, tuple[int, float]]:
+    """sources.pacing_stats(), or {} for a registry without it (the test
+    fakes stand in for SourceRegistry with only the surface they need)."""
+    stats = getattr(sources, "pacing_stats", None)
+    return stats() if stats is not None else {}
+
+
+def _pacing_summary(
+    start: Mapping[str, tuple[int, float]],
+    now: Mapping[str, tuple[int, float]],
+) -> str:
+    """One line of where a run's requests waited, from two pacing_stats
+    snapshots: per source, requests sent and the average seconds each
+    waited for a free lane and its limiter. The source with the long
+    average is the one the sync is bound by; sources the run never asked
+    are left out."""
+    parts = []
+    for name, (n, waited) in now.items():
+        n0, w0 = start.get(name, (0, 0.0))
+        sent = n - n0
+        if sent:
+            parts.append(f"{name}={sent} req, {(waited - w0) / sent:.2f}s avg wait")
+    return "pacing: " + (", ".join(parts) if parts else "no requests")
 
 
 # Heartbeat cadence for the back-fill walk: log a running progress line every

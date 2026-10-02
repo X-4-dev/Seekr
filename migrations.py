@@ -2107,6 +2107,78 @@ def _m047_forget_unindexed_scan_signatures(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m048_album_tracks_checked_at(conn: sqlite3.Connection) -> None:
+    """When a track fetch last found that no source has a tracklist for this
+    album, with every source answering.
+
+    artist_needs_track_sync counts any monitored, unowned album with
+    tracks_synced_at NULL as outstanding work, and sync_artist stamps
+    synced_at only when there is none. An album no source can give a
+    tracklist for -- no source id left at all, or every source answering
+    empty -- therefore blocked its artist's synced_at forever, and every
+    --skip-synced-within sync re-pulled that artist's whole discography.
+    MEASURED 2026-10-02 on the 2026-09-26 snapshot: 1,545 such albums with no
+    source id at all, in 302 artists holding 293k albums between them
+    (Mozart, Beethoven, Bach, ...). m025 fixed one cause of the id-less rows;
+    these are rows the sources no longer list under that title, so no sync
+    refills their ids.
+
+    Written only after a strict pass in which every source answered (see
+    sync._confirm_no_tracklist), so an outage is never recorded as a verdict.
+    An album checked within TRACKS_RECHECK_DAYS is not outstanding work.
+    Epoch seconds, like durations_checked_at (m043). NULL = never checked.
+    """
+    conn.executescript(
+        """
+        ALTER TABLE albums ADD COLUMN tracks_checked_at INTEGER;
+        """
+    )
+
+
+def _m049_title_triggers_skip_unchanged(conn: sqlite3.Connection) -> None:
+    """Fire the albums title triggers only when the title or artist CHANGES.
+
+    SQLite fires `AFTER UPDATE OF title` whenever `title` is in the SET list,
+    whether or not its value changed. db.upsert_albums' conflict arm always
+    sets title (to a CASE that usually keeps the old one), so every album a
+    sync re-upserted -- once per source, under the global write lock --
+    rewrote its album_search row and the track_search row of every
+    album_track_tags row it has. MEASURED 2026-10-02 on a scratch DB: 2,000
+    unchanged albums with 12 tag rows each re-upserted in 325 ms with the old
+    triggers, 47 ms with these.
+
+    Same bodies as m021 and m042; only the WHEN clause is new. `IS NOT`
+    because either side may be NULL.
+    """
+    conn.executescript(
+        """
+        DROP TRIGGER IF EXISTS album_search_au;
+        CREATE TRIGGER album_search_au
+        AFTER UPDATE OF title, artist_id ON albums
+        WHEN old.title IS NOT new.title OR old.artist_id IS NOT new.artist_id
+        BEGIN
+            DELETE FROM album_search WHERE rowid = old.id;
+            INSERT INTO album_search(rowid, title, artist_name)
+            VALUES (new.id, new.title,
+                    (SELECT name FROM artists WHERE id = new.artist_id));
+        END;
+
+        DROP TRIGGER IF EXISTS track_search_album_au;
+        CREATE TRIGGER track_search_album_au
+        AFTER UPDATE OF title, artist_id ON albums
+        WHEN old.title IS NOT new.title OR old.artist_id IS NOT new.artist_id
+        BEGIN
+            UPDATE track_search
+               SET album_title = COALESCE(new.title, ''),
+                   artist_name = COALESCE((SELECT name FROM artists
+                                            WHERE id = new.artist_id), '')
+             WHERE rowid IN (SELECT rowid FROM album_track_tags
+                              WHERE album_id = new.id);
+        END;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -2159,6 +2231,9 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("046_worker_overflow", _m046_worker_overflow, False),
     ("047_forget_unindexed_scan_signatures",
      _m047_forget_unindexed_scan_signatures, False),
+    ("048_album_tracks_checked_at", _m048_album_tracks_checked_at, False),
+    ("049_title_triggers_skip_unchanged", _m049_title_triggers_skip_unchanged,
+     False),
 ]
 
 

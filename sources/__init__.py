@@ -239,6 +239,14 @@ class BaseClient:
         # readable attribute for callers that want an end-of-sync summary.
         self._rate_limit_lock = threading.Lock()
         self.rate_limit_hits = 0
+        # Requests this client has paced, and the seconds callers spent
+        # waiting before each could go out -- for a free lane plus the
+        # lane's limiter sleep. Cumulative since construction, under the
+        # same lock. This is what says which source a bulk sync is waiting
+        # ON: a source whose average wait keeps climbing as workers are
+        # added is saturated, and adding more buys nothing.
+        self.paced_requests = 0
+        self.pacing_wait_s = 0.0
 
         # requests accepts a (connect, read) tuple directly.
         self.timeout = (connect_timeout, read_timeout)
@@ -295,6 +303,11 @@ class BaseClient:
         floor = self._default_rate_floor if seconds is None else seconds
         for lane in self._pool.lanes:
             lane.limiter.set_min_sleep(floor)
+
+    def _record_pacing(self, waited_s: float) -> None:
+        with self._rate_limit_lock:
+            self.paced_requests += 1
+            self.pacing_wait_s += waited_s
 
     def _record_rate_limit(self) -> int:
         """Bump the 429 counter under the lock and return the new total."""
@@ -386,9 +399,11 @@ class BaseClient:
         concurrent caller.
         """
         stack = contextlib.ExitStack()
+        waited_from = time.monotonic()
         try:
             lane = stack.enter_context(self._pool.borrow(timeout=self._lane_wait))
         except TimeoutError:
+            self._record_pacing(time.monotonic() - waited_from)
             # Only the wait raises this; entering the stack separately keeps
             # the body out of the except, so a genuine timeout inside the
             # request cannot be misreported as a wedged pool.
@@ -401,6 +416,7 @@ class BaseClient:
 
         with stack:
             lane.limiter.acquire()
+            self._record_pacing(time.monotonic() - waited_from)
 
             try:
                 resp = lane.session.get(

@@ -89,7 +89,9 @@ def _album_record(title: str, year: int = 2000) -> dict:
 # Fake source clients + registry for orchestration tests
 # ---------------------------------------------------------------------------
 
-from sources import RemoteAlbum, RemoteArtistMeta, RemoteTrack  # noqa: E402
+from sources import (  # noqa: E402
+    RemoteAlbum, RemoteArtistMeta, RemoteTrack, SourceUnavailable,
+)
 
 
 class _FakeDiscogs:
@@ -433,18 +435,126 @@ class SyncArtistTest(_SyncDBFixture):
         self.assertTrue(report.errors)
         self.assertIsNone(self.db.get_artist(aid)["synced_at"])
 
-    def test_incomplete_tracks_prevents_stamp(self):
-        # Album lists fine but no source returns tracks -> not "fully synced".
+    def _alpha_registry(self, discogs):
+        return _FakeRegistry(order=("discogs",), discogs=discogs)
+
+    def _alpha(self):
+        return [(RemoteAlbum("Alpha", 2000, "Album", source_album_id="100"), 100)]
+
+    def test_a_source_outage_on_the_check_prevents_stamp(self):
+        # No tracks, and the strict check could not hear from Discogs: that
+        # is an outage, not a verdict -- nothing is stamped, so the album and
+        # the artist are both retried next sync.
+        class _Down(_FakeDiscogs):
+            def fetch_tracks(self, master_id, strict=False):
+                if strict:
+                    raise SourceUnavailable("discogs down")
+                return None
+
         aid = self._add_discogs_artist()
-        reg = _FakeRegistry(
-            order=("discogs",),
-            discogs=_FakeDiscogs(
-                albums=[(RemoteAlbum("Alpha", 2000, "Album", source_album_id="100"), 100)],
-                tracks={},  # fetch_tracks returns None
-            ),
-        )
-        sync.sync_artist(reg, self.db, aid)
+        sync.sync_artist(self._alpha_registry(_Down(albums=self._alpha())),
+                         self.db, aid)
         self.assertIsNone(self.db.get_artist(aid)["synced_at"])
+        album = self.db.get_albums_for_artist(aid)[0]
+        self.assertIsNone(album["tracks_checked_at"])
+        self.assertTrue(self.db.artist_needs_track_sync(aid))
+
+    def test_every_source_answering_empty_stamps_and_parks_the_album(self):
+        # Every source answered and none has a tracklist: the album is
+        # recorded as checked, so it no longer blocks synced_at -- before
+        # m048 such an album kept its artist unstamped forever.
+        aid = self._add_discogs_artist()
+        sync.sync_artist(
+            self._alpha_registry(_FakeDiscogs(albums=self._alpha(), tracks={})),
+            self.db, aid)
+        self.assertIsNotNone(self.db.get_artist(aid)["synced_at"])
+        album = self.db.get_albums_for_artist(aid)[0]
+        self.assertIsNotNone(album["tracks_checked_at"])
+        self.assertIsNone(album["tracks_synced_at"])
+        self.assertFalse(self.db.artist_needs_track_sync(aid))
+
+    def test_a_parked_album_is_not_asked_again_inside_the_window(self):
+        calls: list[bool] = []
+
+        class _Counting(_FakeDiscogs):
+            def fetch_tracks(self, master_id, strict=False):
+                calls.append(strict)
+                return None
+
+        aid = self._add_discogs_artist()
+        reg = self._alpha_registry(_Counting(albums=self._alpha()))
+        sync.sync_artist(reg, self.db, aid)
+        self.assertEqual(calls, [False, True])  # the fetch, then the check
+        sync.sync_artist(reg, self.db, aid)
+        self.assertEqual(calls, [False, True])
+
+    def test_a_parked_album_is_asked_again_after_the_window(self):
+        from db import TRACKS_RECHECK_DAYS
+        aid = self._add_discogs_artist()
+        sync.sync_artist(
+            self._alpha_registry(_FakeDiscogs(albums=self._alpha(), tracks={})),
+            self.db, aid)
+        album = self.db.get_albums_for_artist(aid)[0]
+        stale = album["tracks_checked_at"] - TRACKS_RECHECK_DAYS * 86400 - 1
+        with self.db._tx() as conn:
+            conn.execute("UPDATE albums SET tracks_checked_at = ? WHERE id = ?",
+                         (stale, album["id"]))
+        self.assertTrue(self.db.artist_needs_track_sync(aid))
+        self.assertEqual(
+            [a["id"] for a in self.db.get_albums_needing_tracks(aid)],
+            [album["id"]])
+
+    def test_the_strict_check_saves_a_tracklist_the_fetch_missed(self):
+        # The non-strict fetch read a transient failure as "none"; the check
+        # asks again and saves what it gets rather than parking the album.
+        class _Flaky(_FakeDiscogs):
+            def fetch_tracks(self, master_id, strict=False):
+                return [RemoteTrack(1, 1, "Song A", 200)] if strict else None
+
+        aid = self._add_discogs_artist()
+        report = sync.sync_artist(
+            self._alpha_registry(_Flaky(albums=self._alpha())), self.db, aid)
+        self.assertEqual(report.tracks_fetched, 1)
+        album = self.db.get_albums_for_artist(aid)[0]
+        self.assertIsNotNone(album["tracks_synced_at"])
+        self.assertIsNone(album["tracks_checked_at"])
+
+    def test_an_album_with_no_source_id_does_not_block_the_stamp(self):
+        # The measured case (m048): a row no source lists any more, with
+        # every id NULL. Nothing can be asked, so it is checked at no cost.
+        aid = self._add_discogs_artist()
+        self.db.upsert_albums(aid, [{
+            "title": "Orphan", "year": 1990, "thumb": None,
+            "release_type": "Album", "source": "discogs", "source_priority": 0,
+            "discogs_master_id": None, "discogs_release_id": None,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        reg = self._alpha_registry(_FakeDiscogs(
+            albums=self._alpha(),
+            tracks={100: [RemoteTrack(1, 1, "Song A", 200)]}))
+        sync.sync_artist(reg, self.db, aid)
+        self.assertIsNotNone(self.db.get_artist(aid)["synced_at"])
+
+    def test_deezer_unconsulted_for_an_idless_album_is_an_outage(self):
+        # The artist has a Deezer id, but the catalog that would resolve the
+        # album's Deezer id by title was never built (listing failed): Deezer
+        # was not asked, so no verdict may be recorded.
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="10", name="Test",
+            discogs_id=10, deezer_id=77, monitor_mode="all")
+
+        class _DeezerDown(_FakeDeezer):
+            def list_albums_with_catalog(self, deezer_id):
+                raise SourceUnavailable("deezer down")
+
+        reg = _FakeRegistry(
+            order=("discogs", "deezer"),
+            discogs=_FakeDiscogs(albums=self._alpha(), tracks={}),
+            deezer=_DeezerDown())
+        sync.sync_artist(reg, self.db, aid)
+        album = self.db.get_albums_for_artist(aid)[0]
+        self.assertIsNone(album["deezer_album_id"])
+        self.assertIsNone(album["tracks_checked_at"])
 
     def test_fetch_tracks_false_skips_track_phase(self):
         aid = self._add_discogs_artist()
@@ -2766,3 +2876,208 @@ class ImportChosenArtistRealPathTest(_SyncDBFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConcurrentDiscographyTest(_SyncDBFixture):
+    """sync review 2026-10-02, finding 7: an artist's three listings are
+    fetched concurrently; the upserts stay serial and in order."""
+
+    def _artist(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="10", name="Test",
+            discogs_id=10, mb_id="mb-1", deezer_id=77, monitor_mode="all")
+        return aid
+
+    def test_the_listings_are_fetched_concurrently(self):
+        # Each listing waits for the other two. Fetched one after another,
+        # the first would time out at the barrier and raise.
+        import threading
+        barrier = threading.Barrier(3, timeout=5)
+
+        class _D(_FakeDiscogs):
+            def list_albums(self, discogs_id, **kw):
+                barrier.wait()
+                return super().list_albums(discogs_id, **kw)
+
+        class _M(_FakeMB):
+            def list_albums(self, mb_id):
+                barrier.wait()
+                return super().list_albums(mb_id)
+
+        class _Z(_FakeDeezer):
+            def list_albums_with_catalog(self, deezer_id):
+                barrier.wait()
+                return super().list_albums_with_catalog(deezer_id)
+
+        reg = _FakeRegistry(
+            discogs=_D(albums=[(RemoteAlbum("A", 2000, "Album", source_album_id="1"), 1)]),
+            musicbrainz=_M(albums=[RemoteAlbum("B", 2001, "Album", source_album_id="rg-b")]),
+            deezer=_Z(albums=[(RemoteAlbum("C", 2002, "Album"), 3)]))
+        report = sync.sync_artist(reg, self.db, self._artist(), fetch_tracks=False)
+        self.assertEqual(report.errors, [])
+        self.assertEqual(report.albums_synced, 3)
+
+    def test_one_failed_listing_costs_only_that_source(self):
+        class _Down(_FakeMB):
+            def list_albums(self, mb_id):
+                raise RuntimeError("mb boom")
+
+        reg = _FakeRegistry(
+            discogs=_FakeDiscogs(albums=[(RemoteAlbum("A", 2000, "Album", source_album_id="1"), 1)]),
+            musicbrainz=_Down(),
+            deezer=_FakeDeezer(albums=[(RemoteAlbum("C", 2002, "Album"), 3)]))
+        aid = self._artist()
+        report = sync.sync_artist(reg, self.db, aid, fetch_tracks=False)
+        self.assertEqual(report.errors, ["musicbrainz: mb boom"])
+        self.assertEqual(sorted(a["title"] for a in self.db.get_albums_for_artist(aid)),
+                         ["A", "C"])
+        self.assertIsNone(self.db.get_artist(aid)["synced_at"])
+
+    def test_upserts_stay_in_source_order(self):
+        seen: list[str] = []
+        real = self.db.upsert_albums
+
+        def _spy(artist_id, records, **kw):
+            seen.append(records[0]["source"])
+            return real(artist_id, records, **kw)
+
+        reg = _FakeRegistry(
+            discogs=_FakeDiscogs(albums=[(RemoteAlbum("A", 2000, "Album", source_album_id="1"), 1)]),
+            musicbrainz=_FakeMB(albums=[RemoteAlbum("A", 2000, "Live", source_album_id="rg-a")]),
+            deezer=_FakeDeezer(albums=[(RemoteAlbum("A", 2000, "Album"), 3)]))
+        with patch.object(self.db, "upsert_albums", side_effect=_spy):
+            sync.sync_artist(reg, self.db, self._artist(), fetch_tracks=False)
+        self.assertEqual(seen, ["discogs", "musicbrainz", "deezer"])
+
+    def test_a_single_source_artist_spawns_no_thread(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="10", name="Solo",
+            discogs_id=10, monitor_mode="all")
+        reg = _FakeRegistry(discogs=_FakeDiscogs(
+            albums=[(RemoteAlbum("A", 2000, "Album", source_album_id="1"), 1)]))
+        with patch.object(sync, "ThreadPoolExecutor") as pool:
+            sync.sync_artist(reg, self.db, aid, fetch_tracks=False)
+        pool.assert_not_called()
+
+    def test_an_aliased_discogs_title_reaches_the_collector_as_known(self):
+        # finding 5: the alias's type lookup bought nothing; known_types now
+        # carries it so the Discogs client skips the request.
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="10", name="Solo",
+            discogs_id=10, monitor_mode="all")
+        self.db.upsert_albums(aid, [{
+            "title": "Atom", "year": 2010, "thumb": None, "release_type": "EP",
+            "source": "musicbrainz", "source_priority": 1,
+            "discogs_master_id": None, "discogs_release_id": None,
+            "mb_release_group_id": "rg", "deezer_album_id": None}])
+        album_id = self.db.get_albums_for_artist(aid)[0]["id"]
+        with self.db._tx() as conn:
+            conn.execute(
+                "INSERT INTO album_aliases (artist_id, normalized_title, "
+                "album_id, created_at) VALUES (?, 'atom ep', ?, '2026-01-01')",
+                (aid, album_id))
+        dg = _FakeDiscogs(albums=[])
+        sync.sync_artist(_FakeRegistry(discogs=dg), self.db, aid, fetch_tracks=False)
+        self.assertEqual(dg.known_types_calls[-1].get("atom ep"), "EP")
+
+
+class MergedMidFetchTest(_SyncDBFixture):
+    def test_an_album_merged_away_mid_fetch_is_not_logged_as_a_failure(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="10", name="Test",
+            discogs_id=10, monitor_mode="all")
+        self.db.upsert_albums(aid, [{
+            "title": "Alpha", "year": 2000, "thumb": None, "release_type": "Album",
+            "source": "discogs", "source_priority": 0, "discogs_master_id": 100,
+            "discogs_release_id": None, "mb_release_group_id": None,
+            "deezer_album_id": None}])
+        album = self.db.get_albums_for_artist(aid)[0]
+        db = self.db
+
+        class _MergesWhileFetching(_FakeDiscogs):
+            def fetch_tracks(self, master_id, strict=False):
+                with db._tx() as conn:  # the twin's dedupe lands here
+                    conn.execute("DELETE FROM albums WHERE id = ?", (album["id"],))
+                return [RemoteTrack(1, 1, "Song", 200)]
+
+        reg = _FakeRegistry(order=("discogs",), discogs=_MergesWhileFetching())
+        with self.assertLogs("sync", level="INFO") as logs:
+            saved = sync._fetch_one_album_tracks(
+                reg, self.db, {"name": "Test"}, album, None)
+        self.assertFalse(saved)
+        self.assertFalse(any("track fetch failed" in m for m in logs.output))
+        self.assertTrue(any("merged away" in m for m in logs.output))
+
+
+class PacingSummaryTest(unittest.TestCase):
+    def test_reports_the_runs_share_per_source(self):
+        start = {"discogs": (100, 50.0), "musicbrainz": (10, 1.0), "deezer": (0, 0.0)}
+        now = {"discogs": (300, 450.0), "musicbrainz": (10, 1.0), "deezer": (4, 2.0)}
+        self.assertEqual(
+            sync._pacing_summary(start, now),
+            "pacing: discogs=200 req, 2.00s avg wait, deezer=4 req, 0.50s avg wait")
+
+    def test_a_registry_without_stats_reports_nothing(self):
+        self.assertEqual(sync._pacing_summary({}, sync._pacing_snapshot(object())),
+                         "pacing: no requests")
+
+
+class SyncTelemetryTest(_SyncDBFixture):
+    """The full sync's JSONL telemetry file (sync review 2026-10-02 §7):
+    what tools/sync_telemetry_report.py reads after a production run."""
+
+    def _run(self, **kw):
+        for sid, name in (("1", "Apple"), ("2", "Banana")):
+            self.db.add_artist(source="discogs", source_artist_id=sid,
+                               name=name, discogs_id=int(sid), monitor_mode="all")
+        reg = _FakeRegistry(order=("discogs",), discogs=_FakeDiscogs(
+            albums=[(RemoteAlbum("Alpha", 2000, "Album", source_album_id="100"), 100),
+                    (RemoteAlbum("Beta", 2001, "Album", source_album_id="101"), 101)],
+            tracks={100: [RemoteTrack(1, 1, "A", 200)],
+                    101: [RemoteTrack(1, 1, "B", 200)]}))
+        return sync.sync_all_artists(reg, self.db, max_workers=2, **kw)
+
+    def _records(self):
+        root = Path(self.db.path).resolve().parent / "sync-telemetry"
+        files = sorted(root.glob("sync-*.jsonl"))
+        self.assertEqual(len(files), 1)
+        import json
+        return [json.loads(line) for line in files[0].read_text("utf-8").splitlines()]
+
+    def test_a_run_writes_start_artists_heartbeat_and_end(self):
+        self._run(track_scope="missing")
+        recs = self._records()
+        kinds = [r["t"] for r in recs]
+        self.assertEqual(kinds[0], "start")
+        self.assertEqual(kinds[-1], "end")
+        self.assertIn("hb", kinds)
+        self.assertEqual(recs[0]["artists"], 2)
+        self.assertEqual(recs[0]["params"]["track_scope"], "missing")
+        artists = [r for r in recs if r["t"] == "artist"]
+        self.assertEqual(sorted(a["name"] for a in artists), ["Apple", "Banana"])
+        for a in artists:
+            for phase in ("meta", "listings", "list_discogs", "upsert",
+                          "tracks", "dedupe", "art", "similar"):
+                self.assertIn(phase, a["timings"])
+            # Two albums went through the shared pool, each timed.
+            self.assertEqual(a["pool_tasks"], 2)
+            self.assertGreaterEqual(a["pool_queued_s"], 0)
+        self.assertTrue(all("at" in r for r in recs))
+        self.assertEqual(recs[-1]["artists"], 2)
+
+    def test_old_files_are_pruned(self):
+        root = Path(self.db.path).resolve().parent / "sync-telemetry"
+        root.mkdir()
+        for n in range(25):
+            (root / f"sync-20200101T0000{n:02d}Z.jsonl").write_text("")
+        self._run()
+        files = sorted(root.glob("sync-*.jsonl"))
+        self.assertEqual(len(files), sync._TELEMETRY_KEEP)
+        self.assertNotIn("sync-20200101T000000Z.jsonl", [f.name for f in files])
+
+    def test_an_unwritable_directory_never_fails_the_sync(self):
+        with patch.object(Path, "mkdir", side_effect=PermissionError("ro")), \
+                self.assertLogs("sync", level="WARNING") as logs:
+            reports = self._run()
+        self.assertEqual(len(reports), 2)
+        self.assertTrue(any("sync telemetry" in m for m in logs.output))
