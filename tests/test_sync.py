@@ -3220,6 +3220,29 @@ class TrackSourceOrderTest(_SyncDBFixture):
         self.assertEqual(sync._source_order(reg, self.db, "TRACK_SOURCE_PRIORITY"),
                          ["discogs", "musicbrainz"])
 
+    def test_an_enabled_source_the_order_leaves_out_is_asked_last(self):
+        self._set("TRACK_SOURCE_PRIORITY", "musicbrainz,discogs")
+        reg = _FakeRegistry()
+        self.assertEqual(sync._source_order(reg, self.db, "TRACK_SOURCE_PRIORITY"),
+                         ["musicbrainz", "discogs", "deezer"])
+
+    def test_no_tracklist_verdict_asks_sources_the_order_leaves_out(self):
+        # Review 2026-10-02: a partial TRACK_SOURCE_PRIORITY made the strict
+        # pass stamp tracks_checked_at ("no source has a tracklist") without
+        # asking Deezer, keeping the album off the work list for
+        # TRACKS_RECHECK_DAYS though Deezer had one.
+        self._set("TRACK_SOURCE_PRIORITY", "musicbrainz,discogs")
+        album, artist = self._album()
+        calls, D, M, Z = self._calls()
+        reg = _FakeRegistry(
+            discogs=D(), musicbrainz=M(),
+            deezer=Z(tracks={55: [RemoteTrack(1, 1, "Airbag", 284)]}))
+        tracks = sync._confirm_no_tracklist(reg, self.db, album, artist, {})
+        self.assertEqual([t.duration_s for t in tracks], [284])
+        self.assertEqual(calls, ["musicbrainz", "discogs", "deezer"])
+        self.assertIsNone(
+            self.db.get_albums_for_artist(artist["id"])[0]["tracks_checked_at"])
+
     def test_an_edit_applies_to_the_next_album(self):
         reg = _FakeRegistry()
         self.assertEqual(sync._source_order(reg, self.db, "TRACK_SOURCE_PRIORITY"),

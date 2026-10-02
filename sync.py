@@ -570,9 +570,12 @@ def _source_order(sources: SourceRegistry, db: Database,
     """The source order a track lookup follows: `setting`
     (TRACK_SOURCE_PRIORITY or DURATION_SOURCE_PRIORITY), resolved LIVE so a
     settings-page edit applies to the next album, narrowed to the sources
-    SOURCE_PRIORITY enables. Empty after that narrowing (or unset) falls back
-    to SOURCE_PRIORITY's own order, the behaviour before these settings
-    existed.
+    SOURCE_PRIORITY enables. Enabled sources `setting` leaves out are asked
+    after the listed ones, in SOURCE_PRIORITY's order (all of them, when it
+    is unset or names none): these settings ORDER sources, SOURCE_PRIORITY
+    alone decides which are used. Dropping one here must not drop it from
+    _confirm_no_tracklist, whose "no source has a tracklist" verdict keeps an
+    album off the work list for TRACKS_RECHECK_DAYS.
 
     Separate from SOURCE_PRIORITY because the two jobs want different
     sources. Album metadata is best from Discogs; a tracklist is best from
@@ -587,7 +590,7 @@ def _source_order(sources: SourceRegistry, db: Database,
     enabled = list(sources.ordered_sources())
     configured = settings.resolve_typed(db, setting) or []
     order = [name for name in configured if name in enabled]
-    return order or enabled
+    return order + [name for name in enabled if name not in order]
 
 
 def _duration_donors(sources: SourceRegistry, db: Database,

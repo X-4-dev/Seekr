@@ -141,8 +141,10 @@ SECTIONS = (
                 "nearly always carries durations, and a local mirror answers "
                 "it without touching Discogs' 60/min-per-IP budget. Deezer "
                 "last: it often lists one particular edition. Only sources "
-                "also in SOURCE_PRIORITY are asked. Applies immediately on "
-                "save; tracklists already stored are not refetched.",
+                "also in SOURCE_PRIORITY are asked; enabled sources left off "
+                "this list are asked after the listed ones. Applies "
+                "immediately on save; tracklists already stored are not "
+                "refetched.",
                 editable=True,
                 value_type="csv", choices=_SOURCES,
                 default="musicbrainz,discogs,deezer",
@@ -156,7 +158,9 @@ SECTIONS = (
                 "edition does not matter here; what does is how cheaply it "
                 "answers and how often it has durations. Discogs last: its "
                 "master tracklists often have none. Only sources also in "
-                "SOURCE_PRIORITY are asked. Applies immediately on save.",
+                "SOURCE_PRIORITY are asked; enabled sources left off this "
+                "list are asked after the listed ones. Applies immediately "
+                "on save.",
                 editable=True,
                 value_type="csv", choices=_SOURCES,
                 default="musicbrainz,deezer,discogs",
