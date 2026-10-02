@@ -20,7 +20,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Iterator, Mapping, Optional
+from typing import Callable, Iterable, Iterator, Mapping, Optional
 
 import artistmerge
 import artistresolve
@@ -623,6 +623,11 @@ class Database:
         # below, with getaddrinfo failing elsewhere in the same instant.
         self._conns: list[tuple[threading.Thread, sqlite3.Connection]] = []
         self._conns_lock = threading.Lock()
+        # Callbacks told the ids of albums that have just BECOME wanted (see
+        # add_wanted_listener). The duration backfill registers one so a
+        # queued album has its durations filled before the downloader reaches
+        # it, rather than when the backlog gets round to it.
+        self._wanted_listeners: list[Callable[[list[int]], None]] = []
         # Cached get_all_genres() result. The genre aggregation only changes
         # when album_genres does — set_album_genres and remove_artist (whose
         # cascade deletes link rows) invalidate it; nothing else writes that
@@ -3458,28 +3463,92 @@ class Database:
         Same eligibility as /wanted (wanted, monitored, not owned, artist not
         blocked -- no source may be asked about a blocked artist), plus: at
         least one stored track with NULL duration_s, and not checked within
-        `recheck_days` (m043). Id-ordered, so successive batches move through
-        the list rather than re-reading its head. Full album rows: the caller
-        fetches from the sources by the ids on them.
+        `recheck_days` (m043). Full album rows: the caller fetches from the
+        sources by the ids on them.
+
+        In QUEUE order (_WANTED_ORDER_BY, the order the downloader claims
+        in), so the albums about to be downloaded are filled first. It was id
+        order, which put a newly queued album -- a high id -- behind every
+        older one still missing durations. A filled album is stamped and
+        drops out, so successive batches still move down the list.
+
+        The queue's per-artist FIFO key (`artist_added`) is computed over the
+        whole wanted set and only then narrowed to the albums with gaps: a
+        window over the narrowed set would rank artists by their oldest
+        GAPPED album instead. (The claim query also leaves out albums already
+        leased to a worker before computing it; with nothing leased the two
+        orders are identical, and a lease only shifts which artist's albums
+        come first by moments.)
         """
         cutoff = _epoch_now() - recheck_days * 86400
         with self._ro() as conn:
             rows = conn.execute(
                 f"""
-                SELECT al.* FROM albums al {_WANTED_INDEX}
+                WITH queue AS (
+                    SELECT al.id AS album_id,
+                           MIN(al.added_at) OVER (PARTITION BY al.artist_id)
+                               AS artist_added
+                    FROM albums al {_WANTED_INDEX}
+                    JOIN artists ar ON ar.id = al.artist_id
+                    WHERE al.wanted = 1 AND al.monitored = 1 AND al.owned = 0
+                      AND NOT {_blocked_predicate('ar')}
+                )
+                SELECT al.* FROM queue
+                JOIN albums al ON al.id = queue.album_id
                 JOIN artists ar ON ar.id = al.artist_id
-                WHERE al.wanted = 1 AND al.monitored = 1 AND al.owned = 0
-                  AND NOT {_blocked_predicate('ar')}
-                  AND EXISTS (SELECT 1 FROM tracks t
+                WHERE EXISTS (SELECT 1 FROM tracks t
                               WHERE t.album_id = al.id AND t.duration_s IS NULL)
                   AND (al.durations_checked_at IS NULL
                        OR al.durations_checked_at < ?)
-                ORDER BY al.id
+                {_WANTED_ORDER_BY}
                 LIMIT ?
                 """,
                 (cutoff, limit),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def wanted_albums_to_fill(
+        self, album_ids: list[int], *,
+        recheck_days: int = DURATION_RECHECK_DAYS,
+    ) -> list[dict]:
+        """Of `album_ids`, the albums a just-wanted fill should work on, in
+        the order given.
+
+        Still wanted and downloadable (the /wanted eligibility, as in
+        albums_needing_durations), and EITHER owed a tracklist (none stored,
+        and not found tracklist-less by every source within
+        TRACKS_RECHECK_DAYS -- the same test as the sync's work list) OR
+        holding a track without a duration that was not checked within
+        `recheck_days`. Anything else needs no source call, so a burst of
+        re-wanted albums that are already complete costs one query.
+        """
+        if not album_ids:
+            return []
+        dur_cutoff = _epoch_now() - recheck_days * 86400
+        found: dict[int, dict] = {}
+        ids = list(dict.fromkeys(album_ids))
+        with self._ro() as conn:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                for r in conn.execute(
+                    f"""
+                    SELECT al.* FROM albums al
+                    JOIN artists ar ON ar.id = al.artist_id
+                    WHERE al.id IN ({','.join('?' * len(chunk))})
+                      AND al.wanted = 1 AND al.monitored = 1 AND al.owned = 0
+                      AND NOT {_blocked_predicate('ar')}
+                      AND (({self._NEEDS_TRACKS})
+                           OR (al.tracks_synced_at IS NOT NULL
+                               AND EXISTS (SELECT 1 FROM tracks t
+                                           WHERE t.album_id = al.id
+                                             AND t.duration_s IS NULL)
+                               AND (al.durations_checked_at IS NULL
+                                    OR al.durations_checked_at < ?)))
+                    """,
+                    (*chunk, self._tracks_recheck_cutoff(), dur_cutoff),
+                ):
+                    found[r["id"]] = dict(r)
+        return [found[i] for i in ids if i in found]
 
     def albums_needing_durations_for_artist(
         self, artist_id: int, scope: str = "missing", *,
@@ -4152,13 +4221,49 @@ class Database:
         "                    AND " + _blocked_predicate("ar") + ")"
     )
 
+    def add_wanted_listener(self, fn: Callable[[list[int]], None]) -> None:
+        """Call `fn(album_ids)` after every write that turns albums WANTED,
+        with only the albums whose flag actually flipped (re-wanting an
+        already-wanted album reports nothing). Called after the transaction
+        commits, on the writer's thread, so it must be cheap and must not
+        write to the database itself: the duration backfill's listener only
+        records the ids and wakes its own thread. An exception from a
+        listener is logged and never fails the write."""
+        self._wanted_listeners.append(fn)
+
+    def _notify_wanted(self, album_ids: list[int]) -> None:
+        if not album_ids:
+            return
+        for fn in list(self._wanted_listeners):
+            try:
+                fn(list(album_ids))
+            except Exception:
+                log.exception("wanted listener failed")
+
+    def _newly_wanted(self, conn, where: str, params: tuple) -> list[int]:
+        """Ids of albums matching `where` that are not yet wanted and that a
+        wanting UPDATE with _NOT_BLOCKED_ALBUM_GUARD would flip. Read inside
+        the writer's transaction, so it describes exactly that UPDATE."""
+        if not self._wanted_listeners:
+            return []
+        return [r[0] for r in conn.execute(
+            f"SELECT id FROM albums WHERE ({where}) AND wanted = 0"
+            + self._NOT_BLOCKED_ALBUM_GUARD,
+            params,
+        )]
+
     def set_wanted_for_artist(self, artist_id: int, wanted: bool) -> None:
         """Flag/unflag every monitored, unowned album of this artist.
 
         Setting wanted TRUE is a silent no-op for a blocked artist; clearing
         always works. See :attr:`_NOT_BLOCKED_ALBUM_GUARD`."""
         guard = self._NOT_BLOCKED_ALBUM_GUARD if wanted else ""
+        flipped: list[int] = []
         with self._tx() as conn:
+            if wanted:
+                flipped = self._newly_wanted(
+                    conn, "artist_id = ? AND monitored = 1 AND owned = 0",
+                    (artist_id,))
             conn.execute(
                 """
                 UPDATE albums SET wanted = ?, updated_at = ?
@@ -4167,15 +4272,20 @@ class Database:
                 """ + guard,
                 (1 if wanted else 0, _now(), artist_id),
             )
+        self._notify_wanted(flipped)
 
     def set_album_wanted(self, album_id: int, wanted: bool) -> None:
         guard = self._NOT_BLOCKED_ALBUM_GUARD if wanted else ""
+        flipped: list[int] = []
         with self._tx() as conn:
+            if wanted:
+                flipped = self._newly_wanted(conn, "id = ?", (album_id,))
             conn.execute(
                 "UPDATE albums SET wanted = ?, updated_at = ? WHERE id = ?"
                 + guard,
                 (1 if wanted else 0, _now(), album_id),
             )
+        self._notify_wanted(flipped)
 
     def set_albums_wanted_bulk(self, album_ids: list[int], wanted: bool) -> None:
         """set_album_wanted for many albums in one write transaction.
@@ -4190,12 +4300,21 @@ class Database:
         now = _now()
         flag = 1 if wanted else 0
         guard = self._NOT_BLOCKED_ALBUM_GUARD if wanted else ""
+        flipped: list[int] = []
         with self._tx() as conn:
+            if wanted:
+                ids = list(album_ids)
+                for start in range(0, len(ids), 500):
+                    chunk = ids[start:start + 500]
+                    flipped += self._newly_wanted(
+                        conn, f"id IN ({','.join('?' * len(chunk))})",
+                        tuple(chunk))
             conn.executemany(
                 "UPDATE albums SET wanted = ?, updated_at = ? WHERE id = ?"
                 + guard,
                 [(flag, now, aid) for aid in album_ids],
             )
+        self._notify_wanted(flipped)
 
     def reorder_wanted_artists(self, ordered_artist_ids: list[int]) -> None:
         """Set the manual Wanted-queue order from a full, top-to-bottom list of
