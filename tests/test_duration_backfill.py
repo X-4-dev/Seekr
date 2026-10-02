@@ -420,6 +420,17 @@ class HintLoopTest(_Fixture):
         self.assertEqual(self._main._take_hints(2), [3, 1])
         self.assertEqual(self._main._take_hints(10), [2])
 
+    def test_a_flood_keeps_only_the_newest_hints(self):
+        # An importer's want-all must not pin the fill for hours; whatever is
+        # dropped is still reached by the queue-ordered backlog.
+        with patch.object(self._main, "DURATION_HINT_PENDING_MAX", 3), \
+                self.assertLogs("main", level="INFO") as logs:
+            self._main._hint_just_wanted([1, 2, 3, 4, 5])
+            self._main._hint_just_wanted([9])  # wanted by hand, mid-flood
+        self.assertEqual(self._main._take_hints(10), [4, 5, 9])
+        self.assertTrue(any("left to the queue-ordered backlog" in m
+                            for m in logs.output))
+
     def test_a_hint_is_filled_without_waiting_for_the_interval(self):
         import threading
         filled = threading.Event()
@@ -470,6 +481,37 @@ class HintLoopTest(_Fixture):
             self._main._duration_backfill_wake.set()
             worker.join(5)
         self.assertEqual(seen, [[1, 2], [3, 4], [5]])
+
+    def test_end_to_end_wanting_through_the_api_fills_durations(self):
+        # The whole chain in the running app: POST /albums/{id}/wanted ->
+        # db listener -> hint -> backfill thread -> sources -> tracks. The
+        # backlog interval is an hour, so only the hint can have filled it.
+        import time as _time
+        from starlette.testclient import TestClient
+        aid = self._album("Queued", wanted=False, tracks=self._rows(("Airbag", None)))
+        reg = _FakeRegistry(musicbrainz=_FakeMB(
+            tracks={"rg-1": [RemoteTrack(1, 1, "Airbag", 284)]}))
+        reg.close = lambda: None  # the app closes its registry on shutdown
+        saved = (self._main.db, getattr(self._main.app.state, "db", None),
+                 self._main.SEEKR_API_KEY)
+        self._main.db = self.db
+        self._main.app.state.db = self.db
+        self._main.SEEKR_API_KEY = "test-key"
+        try:
+            with patch.object(self._main, "build_sources_from_env", return_value=reg), \
+                    patch.object(self._main, "DURATION_BACKFILL_INTERVAL_SECONDS", 3600):
+                with TestClient(self._main.app) as client:
+                    r = client.post(f"/albums/{aid}/wanted",
+                                    headers={"X-API-Key": "test-key"})
+                    self.assertEqual(r.status_code, 200)
+                    deadline = _time.monotonic() + 10
+                    while (self._durations(aid) != [284]
+                           and _time.monotonic() < deadline):
+                        _time.sleep(0.05)
+        finally:
+            (self._main.db, self._main.app.state.db,
+             self._main.SEEKR_API_KEY) = saved
+        self.assertEqual(self._durations(aid), [284])
 
     def test_the_lifespan_registers_the_listener(self):
         from unittest.mock import MagicMock

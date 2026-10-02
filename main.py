@@ -2372,6 +2372,14 @@ def _fleet_alert_loop() -> None:
 DURATION_BACKFILL_INTERVAL_SECONDS = 300
 DURATION_BACKFILL_BATCH = 20
 DURATION_HINT_GAP_SECONDS = 15
+# Most just-wanted albums held at once. An importer's "want all" can flip tens
+# of thousands of albums in one go; hinting every one would run the fill at
+# ~240 source calls a minute for hours, for albums that land at the BACK of
+# the queue and will not be downloaded for days. Past the cap the OLDEST hints
+# are dropped -- an album wanted by hand during a big import is still served
+# next -- and every dropped album is still reached by the queue-ordered
+# backlog in its turn. 500 is ~6 minutes of hinted passes.
+DURATION_HINT_PENDING_MAX = 500
 _duration_backfill_stop = threading.Event()
 # Set by a hint or by stop: the loop's sleep. Separate from the stop event so
 # a hint cannot be mistaken for shutdown.
@@ -2383,10 +2391,20 @@ _duration_hints_lock = threading.Lock()
 
 def _hint_just_wanted(album_ids: list[int]) -> None:
     """db wanted-listener: queue the ids and wake the backfill. Runs on the
-    wanting request's thread, so it only records and signals."""
+    wanting request's thread, so it only records and signals. Holds at most
+    DURATION_HINT_PENDING_MAX, keeping the newest."""
+    dropped = 0
     with _duration_hints_lock:
         for album_id in album_ids:
+            # Re-inserting moves a repeated id to the newest end.
+            _duration_hints.pop(album_id, None)
             _duration_hints[album_id] = None
+        while len(_duration_hints) > DURATION_HINT_PENDING_MAX:
+            del _duration_hints[next(iter(_duration_hints))]
+            dropped += 1
+    if dropped:
+        log.info("duration fill: %d older just-wanted album(s) left to the "
+                 "queue-ordered backlog", dropped)
     _duration_backfill_wake.set()
 
 
