@@ -373,3 +373,32 @@ class GetJsonStrictConcurrencyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PacingAccountingTest(unittest.TestCase):
+    """paced_requests / pacing_wait_s: how long callers waited to send.
+    The bulk sync's heartbeat diffs these to name the source it is bound by
+    (sync review 2026-10-02, finding 7)."""
+
+    def test_each_request_is_counted_with_its_wait(self):
+        c = BaseClient(
+            user_agent="ua",
+            rate_limiter_factory=lambda: RateLimiter(min_sleep=0.05, max_sleep=0.05),
+            lane_count=1,
+        )
+        c._pool._lanes[0].session = _FakeSession(
+            [_FakeResp(200, {}), _FakeResp(200, {})])
+        c.get_json("http://x")
+        c.get_json("http://x")
+        self.assertEqual(c.paced_requests, 2)
+        # The limiter spaces calls 0.05s apart, so the two waits sum to at
+        # least that; generous upper bound for a loaded CI box.
+        self.assertGreaterEqual(c.pacing_wait_s, 0.04)
+        self.assertLess(c.pacing_wait_s, 5)
+
+    def test_a_request_that_never_got_a_lane_still_counts_its_wait(self):
+        c = _client([], lane_wait=0.05)
+        with c._pool.borrow():  # every lane busy
+            self.assertIsNone(c.get_json("http://x"))
+        self.assertEqual(c.paced_requests, 1)
+        self.assertGreaterEqual(c.pacing_wait_s, 0.04)

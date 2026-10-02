@@ -529,6 +529,112 @@ class UpsertAlbumsTest(_DBFixture):
         ])
         self.assertEqual(self.db.discogs_known_types(self.aid), {})
 
+    def _alias(self, title, album_id):
+        # No public writer: dedupe writes aliases inline.
+        with self.db._tx() as conn:
+            conn.execute(
+                "INSERT INTO album_aliases (artist_id, normalized_title, "
+                "album_id, created_at) VALUES (?, ?, ?, '2026-01-01')",
+                (self.aid, normalize_title(title), album_id))
+
+    def test_discogs_known_types_covers_aliased_titles(self):
+        # A master listed under a merged-away title goes through the alias
+        # arm, which never writes release_type -- so its type lookup bought
+        # nothing and was paid every sync. Any known value suppresses it.
+        self.db.upsert_albums(self.aid, [
+            _album_record("Splitting The Atom", 2010, release_type="EP")])
+        album_id = self.db.get_albums_for_artist(self.aid)[0]["id"]
+        self._alias("Splitting The Atom EP", album_id)
+        known = self.db.discogs_known_types(self.aid)
+        self.assertEqual(known, {normalize_title("Splitting The Atom EP"): "EP"})
+
+    def test_a_stored_row_wins_over_an_alias_of_the_same_key(self):
+        self.db.upsert_albums(self.aid, [
+            _album_record("Typed", 1984, discogs_release_id=1,
+                          release_type="Single"),
+            _album_record("Other", 1985, release_type="Live")])
+        other = next(a for a in self.db.get_albums_for_artist(self.aid)
+                     if a["title"] == "Other")
+        # Inconsistent state (a key both stored and aliased) must still
+        # answer with the stored row's own type.
+        self._alias("Typed", other["id"])
+        self.assertEqual(self.db.discogs_known_types(self.aid)[
+            normalize_title("Typed")], "Single")
+
+    def test_mb_release_type_survives_a_later_higher_priority_source(self):
+        # sync_artist upserts Discogs, MB, Deezer in that order. With Deezer
+        # first in SOURCE_PRIORITY, Deezer's later upsert used to overwrite
+        # MB's richer label (measured 2026-10-02: 'Live' -> 'Album').
+        self.db.upsert_albums(self.aid, [_album_record(
+            "Same Record", source="discogs", source_priority=1,
+            discogs_master_id=5)])
+        self.db.upsert_albums(self.aid, [_album_record(
+            "Same Record", source="musicbrainz", source_priority=2,
+            release_type="Live", mb_release_group_id="rg")])
+        self.db.upsert_albums(self.aid, [_album_record(
+            "Same Record", source="deezer", source_priority=0,
+            deezer_album_id=9)])
+        album = self.db.get_albums_for_artist(self.aid)[0]
+        self.assertEqual(album["release_type"], "Live")
+        self.assertEqual(album["source"], "deezer")  # still wins the rest
+
+    def test_mb_release_type_survives_a_sync_where_mb_failed(self):
+        # Default order: Discogs outranks MB. A later sync whose MB listing
+        # failed used to leave Discogs' 'Album' over MB's label until the
+        # next good sync.
+        for rec in (
+            _album_record("Same Record", discogs_master_id=5),
+            _album_record("Same Record", source="musicbrainz", source_priority=1,
+                          release_type="Compilation", mb_release_group_id="rg"),
+            _album_record("Same Record", discogs_master_id=5),  # MB missing
+        ):
+            self.db.upsert_albums(self.aid, [rec])
+        self.assertEqual(
+            self.db.get_albums_for_artist(self.aid)[0]["release_type"],
+            "Compilation")
+
+    def test_without_mb_the_priority_winner_still_sets_the_type(self):
+        self.db.upsert_albums(self.aid, [_album_record(
+            "Same Record", source="deezer", source_priority=2, deezer_album_id=9)])
+        self.db.upsert_albums(self.aid, [_album_record(
+            "Same Record", release_type="EP", discogs_master_id=5)])
+        self.assertEqual(
+            self.db.get_albums_for_artist(self.aid)[0]["release_type"], "EP")
+
+    def test_an_alias_written_while_the_upsert_waits_is_honoured(self):
+        # Twin dedupe (another artist's sync) can merge one of this artist's
+        # albums away while this artist's upsert is running. The alias map
+        # used to be read BEFORE the write lock, so an alias that landed in
+        # between was missed and the insert re-created the merged-away row.
+        import threading
+        self.db.upsert_albums(self.aid, [_album_record("Canonical", 2000)])
+        canonical = self.db.get_albums_for_artist(self.aid)[0]["id"]
+        done = threading.Event()
+
+        def _upsert():
+            try:
+                self.db.upsert_albums(self.aid, [
+                    _album_record("Canonical Deluxe", 2000, deezer_album_id=7)])
+            finally:
+                done.set()
+
+        with db_module._write_lock:
+            worker = threading.Thread(target=_upsert)
+            worker.start()
+            # Long enough for the old code to have read its alias map; the
+            # new code is blocked on the lock and has read nothing.
+            self.assertFalse(done.wait(0.3))
+            conn = self.db._connect()
+            conn.execute(
+                "INSERT INTO album_aliases (artist_id, normalized_title, "
+                "album_id, created_at) VALUES (?, ?, ?, '2026-01-01')",
+                (self.aid, normalize_title("Canonical Deluxe"), canonical))
+            conn.commit()
+        worker.join(5)
+        albums = self.db.get_albums_for_artist(self.aid)
+        self.assertEqual([a["title"] for a in albums], ["Canonical"])
+        self.assertEqual(albums[0]["deezer_album_id"], 7)
+
     def test_year_validation_drops_non_numeric(self):
         # The hardening from PR1 #7: a non-numeric `year` must drop
         # cleanly rather than abort the whole batch.
@@ -857,6 +963,22 @@ class SaveTracksTest(_DBFixture):
     def _titles_in_order(self):
         media = self.db.get_album_tracks(self.album_id)
         return [t["title"] for m in media for t in m["tracks"]]
+
+    def test_an_album_gone_mid_fetch_is_a_quiet_no_op(self):
+        # A twin's cross-artist dedupe can delete the row while its tracks
+        # are in flight; inserting them failed the foreign key.
+        with self.db._tx() as conn:
+            conn.execute("DELETE FROM albums WHERE id = ?", (self.album_id,))
+        self.assertFalse(self.db.save_tracks(self.album_id, [
+            {"medium_number": 1, "position": 1, "title": "One"}]))
+        with self.db._ro() as conn:
+            self.assertEqual(conn.execute(
+                "SELECT count(*) FROM tracks WHERE album_id = ?",
+                (self.album_id,)).fetchone()[0], 0)
+
+    def test_a_save_reports_success(self):
+        self.assertTrue(self.db.save_tracks(self.album_id, [
+            {"medium_number": 1, "position": 1, "title": "One"}]))
 
     def test_clean_positions_preserved(self):
         self.db.save_tracks(self.album_id, [

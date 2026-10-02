@@ -2876,3 +2876,147 @@ class ImportChosenArtistRealPathTest(_SyncDBFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConcurrentDiscographyTest(_SyncDBFixture):
+    """sync review 2026-10-02, finding 7: an artist's three listings are
+    fetched concurrently; the upserts stay serial and in order."""
+
+    def _artist(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="10", name="Test",
+            discogs_id=10, mb_id="mb-1", deezer_id=77, monitor_mode="all")
+        return aid
+
+    def test_the_listings_are_fetched_concurrently(self):
+        # Each listing waits for the other two. Fetched one after another,
+        # the first would time out at the barrier and raise.
+        import threading
+        barrier = threading.Barrier(3, timeout=5)
+
+        class _D(_FakeDiscogs):
+            def list_albums(self, discogs_id, **kw):
+                barrier.wait()
+                return super().list_albums(discogs_id, **kw)
+
+        class _M(_FakeMB):
+            def list_albums(self, mb_id):
+                barrier.wait()
+                return super().list_albums(mb_id)
+
+        class _Z(_FakeDeezer):
+            def list_albums_with_catalog(self, deezer_id):
+                barrier.wait()
+                return super().list_albums_with_catalog(deezer_id)
+
+        reg = _FakeRegistry(
+            discogs=_D(albums=[(RemoteAlbum("A", 2000, "Album", source_album_id="1"), 1)]),
+            musicbrainz=_M(albums=[RemoteAlbum("B", 2001, "Album", source_album_id="rg-b")]),
+            deezer=_Z(albums=[(RemoteAlbum("C", 2002, "Album"), 3)]))
+        report = sync.sync_artist(reg, self.db, self._artist(), fetch_tracks=False)
+        self.assertEqual(report.errors, [])
+        self.assertEqual(report.albums_synced, 3)
+
+    def test_one_failed_listing_costs_only_that_source(self):
+        class _Down(_FakeMB):
+            def list_albums(self, mb_id):
+                raise RuntimeError("mb boom")
+
+        reg = _FakeRegistry(
+            discogs=_FakeDiscogs(albums=[(RemoteAlbum("A", 2000, "Album", source_album_id="1"), 1)]),
+            musicbrainz=_Down(),
+            deezer=_FakeDeezer(albums=[(RemoteAlbum("C", 2002, "Album"), 3)]))
+        aid = self._artist()
+        report = sync.sync_artist(reg, self.db, aid, fetch_tracks=False)
+        self.assertEqual(report.errors, ["musicbrainz: mb boom"])
+        self.assertEqual(sorted(a["title"] for a in self.db.get_albums_for_artist(aid)),
+                         ["A", "C"])
+        self.assertIsNone(self.db.get_artist(aid)["synced_at"])
+
+    def test_upserts_stay_in_source_order(self):
+        seen: list[str] = []
+        real = self.db.upsert_albums
+
+        def _spy(artist_id, records, **kw):
+            seen.append(records[0]["source"])
+            return real(artist_id, records, **kw)
+
+        reg = _FakeRegistry(
+            discogs=_FakeDiscogs(albums=[(RemoteAlbum("A", 2000, "Album", source_album_id="1"), 1)]),
+            musicbrainz=_FakeMB(albums=[RemoteAlbum("A", 2000, "Live", source_album_id="rg-a")]),
+            deezer=_FakeDeezer(albums=[(RemoteAlbum("A", 2000, "Album"), 3)]))
+        with patch.object(self.db, "upsert_albums", side_effect=_spy):
+            sync.sync_artist(reg, self.db, self._artist(), fetch_tracks=False)
+        self.assertEqual(seen, ["discogs", "musicbrainz", "deezer"])
+
+    def test_a_single_source_artist_spawns_no_thread(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="10", name="Solo",
+            discogs_id=10, monitor_mode="all")
+        reg = _FakeRegistry(discogs=_FakeDiscogs(
+            albums=[(RemoteAlbum("A", 2000, "Album", source_album_id="1"), 1)]))
+        with patch.object(sync, "ThreadPoolExecutor") as pool:
+            sync.sync_artist(reg, self.db, aid, fetch_tracks=False)
+        pool.assert_not_called()
+
+    def test_an_aliased_discogs_title_reaches_the_collector_as_known(self):
+        # finding 5: the alias's type lookup bought nothing; known_types now
+        # carries it so the Discogs client skips the request.
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="10", name="Solo",
+            discogs_id=10, monitor_mode="all")
+        self.db.upsert_albums(aid, [{
+            "title": "Atom", "year": 2010, "thumb": None, "release_type": "EP",
+            "source": "musicbrainz", "source_priority": 1,
+            "discogs_master_id": None, "discogs_release_id": None,
+            "mb_release_group_id": "rg", "deezer_album_id": None}])
+        album_id = self.db.get_albums_for_artist(aid)[0]["id"]
+        with self.db._tx() as conn:
+            conn.execute(
+                "INSERT INTO album_aliases (artist_id, normalized_title, "
+                "album_id, created_at) VALUES (?, 'atom ep', ?, '2026-01-01')",
+                (aid, album_id))
+        dg = _FakeDiscogs(albums=[])
+        sync.sync_artist(_FakeRegistry(discogs=dg), self.db, aid, fetch_tracks=False)
+        self.assertEqual(dg.known_types_calls[-1].get("atom ep"), "EP")
+
+
+class MergedMidFetchTest(_SyncDBFixture):
+    def test_an_album_merged_away_mid_fetch_is_not_logged_as_a_failure(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="10", name="Test",
+            discogs_id=10, monitor_mode="all")
+        self.db.upsert_albums(aid, [{
+            "title": "Alpha", "year": 2000, "thumb": None, "release_type": "Album",
+            "source": "discogs", "source_priority": 0, "discogs_master_id": 100,
+            "discogs_release_id": None, "mb_release_group_id": None,
+            "deezer_album_id": None}])
+        album = self.db.get_albums_for_artist(aid)[0]
+        db = self.db
+
+        class _MergesWhileFetching(_FakeDiscogs):
+            def fetch_tracks(self, master_id, strict=False):
+                with db._tx() as conn:  # the twin's dedupe lands here
+                    conn.execute("DELETE FROM albums WHERE id = ?", (album["id"],))
+                return [RemoteTrack(1, 1, "Song", 200)]
+
+        reg = _FakeRegistry(order=("discogs",), discogs=_MergesWhileFetching())
+        with self.assertLogs("sync", level="INFO") as logs:
+            saved = sync._fetch_one_album_tracks(
+                reg, self.db, {"name": "Test"}, album, None)
+        self.assertFalse(saved)
+        self.assertFalse(any("track fetch failed" in m for m in logs.output))
+        self.assertTrue(any("merged away" in m for m in logs.output))
+
+
+class PacingSummaryTest(unittest.TestCase):
+    def test_reports_the_runs_share_per_source(self):
+        start = {"discogs": (100, 50.0), "musicbrainz": (10, 1.0), "deezer": (0, 0.0)}
+        now = {"discogs": (300, 450.0), "musicbrainz": (10, 1.0), "deezer": (4, 2.0)}
+        self.assertEqual(
+            sync._pacing_summary(start, now),
+            "pacing: discogs=200 req, 2.00s avg wait, deezer=4 req, 0.50s avg wait")
+
+    def test_a_registry_without_stats_reports_nothing(self):
+        self.assertEqual(sync._pacing_summary({}, sync._pacing_snapshot(object())),
+                         "pacing: no requests")
