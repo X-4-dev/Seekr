@@ -176,3 +176,71 @@ class TrackSearchTriggerTest(unittest.TestCase):
         _tag(conn, title=None, track_artist=None)
         # Still findable by its album, which is the point of denormalising.
         self.assertEqual(len(self._hits(conn, '"Kid A"')), 1)
+
+
+class TitleTriggersSkipUnchangedTest(unittest.TestCase):
+    """m049: the albums title triggers fire only on a real change.
+
+    SQLite fires `AFTER UPDATE OF title` whenever title is in the SET list,
+    and db.upsert_albums' conflict arm always sets it -- so before m049 every
+    re-synced album rewrote its album_search row and every track_search row
+    of its tags.
+
+    Observed through the statement trace, which reports the FTS5 shadow-table
+    statements a write runs. `total_changes` cannot show it: FTS5 buffers
+    inserts and flushes them during whatever statement comes NEXT, so the
+    count moves on a no-op update too.
+    """
+
+    @staticmethod
+    def _content_writes(conn, sql):
+        seen: list[str] = []
+        conn.set_trace_callback(seen.append)
+        try:
+            conn.execute(sql)
+        finally:
+            conn.set_trace_callback(None)
+        return [s for s in seen if "_search_content" in s]
+
+    def test_an_unchanged_title_rewrites_no_index_row(self):
+        conn = _conn()
+        _tag(conn)
+        self.assertEqual(self._content_writes(
+            conn, "UPDATE albums SET title = 'Kid A' WHERE id = 10"), [])
+
+    def test_the_probe_does_see_a_rename(self):
+        # Guards the test above against passing because the trace shows
+        # nothing at all.
+        conn = _conn()
+        _tag(conn)
+        writes = self._content_writes(
+            conn, "UPDATE albums SET title = 'Amnesiac' WHERE id = 10")
+        self.assertTrue(any("album_search_content" in w for w in writes))
+        self.assertTrue(any("track_search_content" in w for w in writes))
+
+    def test_a_real_rename_still_reindexes_both_tables(self):
+        conn = _conn()
+        _tag(conn)
+        conn.execute("UPDATE albums SET title = 'Amnesiac' WHERE id = 10")
+        self.assertEqual(
+            conn.execute("SELECT count(*) FROM album_search "
+                         "WHERE album_search MATCH '\"Amnesiac\"'").fetchone()[0],
+            1)
+        self.assertEqual(
+            conn.execute("SELECT count(*) FROM track_search "
+                         "WHERE track_search MATCH 'album_title:\"Amnesiac\"'"
+                         ).fetchone()[0],
+            1)
+
+    def test_moving_the_album_to_another_artist_still_reindexes(self):
+        conn = _conn()
+        _tag(conn)
+        conn.execute(
+            "INSERT INTO artists (id, name, normalized_name, source, "
+            "source_artist_id, monitor_mode, added_at) VALUES (2, 'Atoms', "
+            "'atoms', 'discogs', '2', 'all', '2020-01-01')")
+        conn.execute("UPDATE albums SET artist_id = 2 WHERE id = 10")
+        self.assertEqual(
+            conn.execute("SELECT artist_name FROM album_search WHERE rowid = 10"
+                         ).fetchone()[0],
+            "Atoms")

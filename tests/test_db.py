@@ -421,6 +421,55 @@ class UpsertAlbumsTest(_DBFixture):
             "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
         )
 
+    def _updated_at(self):
+        return self.db.get_albums_for_artist(self.aid)[0]["updated_at"]
+
+    def _backdate(self):
+        with self.db._tx() as conn:
+            conn.execute("UPDATE albums SET updated_at = '2000-01-01T00:00:00+00:00'")
+
+    def test_an_identical_re_upsert_writes_nothing(self):
+        # A source re-listing its own row is the commonest sync write; it
+        # must not rewrite the row (nor bump updated_at, the stale-wanted
+        # diagnostic's clock).
+        rec = _album_record("Dummy", 1994, discogs_master_id=5,
+                            discogs_release_id=6, thumb="t")
+        self.db.upsert_albums(self.aid, [rec])
+        self._backdate()
+        self.db.upsert_albums(self.aid, [rec])
+        self.assertEqual(self._updated_at(), "2000-01-01T00:00:00+00:00")
+
+    def test_a_record_with_fewer_ids_is_still_a_no_op(self):
+        # A NULL id is COALESCEd away, so its absence changes nothing.
+        self.db.upsert_albums(self.aid, [
+            _album_record("Dummy", 1994, discogs_master_id=5)])
+        self._backdate()
+        self.db.upsert_albums(self.aid, [_album_record("Dummy", 1994)])
+        album = self.db.get_albums_for_artist(self.aid)[0]
+        self.assertEqual(album["updated_at"], "2000-01-01T00:00:00+00:00")
+        self.assertEqual(album["discogs_master_id"], 5)
+
+    def test_any_changed_field_still_updates(self):
+        base = dict(title="Dummy", year=1994, discogs_master_id=5)
+        for change in ({"year": 1995}, {"thumb": "new"},
+                       {"release_type": "EP"}, {"title": "DUMMY"},
+                       {"discogs_release_id": 9}):
+            with self.subTest(change=change):
+                self.db.upsert_albums(self.aid, [_album_record(**base)])
+                self._backdate()
+                self.db.upsert_albums(self.aid, [_album_record(**{**base, **change})])
+                self.assertNotEqual(self._updated_at(), "2000-01-01T00:00:00+00:00")
+                self.db.upsert_albums(self.aid, [_album_record(**base)])
+
+    def test_a_lower_priority_source_still_folds_in_its_id(self):
+        self.db.upsert_albums(self.aid, [_album_record("Dummy", 1994)])
+        self.db.upsert_albums(self.aid, [_album_record(
+            "Dummy", 1994, source="deezer", source_priority=2,
+            deezer_album_id=42)])
+        album = self.db.get_albums_for_artist(self.aid)[0]
+        self.assertEqual(album["deezer_album_id"], 42)
+        self.assertEqual(album["source"], "discogs")
+
     def test_symbol_only_titles_stay_separate_albums(self):
         # Every symbol-only title used to fold to normalized_title "" and
         # upsert into ONE row: Ed Sheeran's five became a single "-".

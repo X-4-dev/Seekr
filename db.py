@@ -258,6 +258,12 @@ def _similar_staleness(ttl_days: int) -> tuple[int, str]:
 # sources about (albums.durations_checked_at, m043) before asking again.
 DURATION_RECHECK_DAYS = 30
 
+# How long a track fetch leaves an album that no source had a tracklist for
+# (albums.tracks_checked_at, m048) before asking again. Short, unlike the
+# duration window: an album announced before release often gets its
+# tracklist within days, and until it has one it cannot be downloaded.
+TRACKS_RECHECK_DAYS = 7
+
 
 def _epoch_now() -> int:
     """Whole seconds since the epoch, UTC. The claim-expiry clock.
@@ -2366,6 +2372,28 @@ class Database:
                     deezer_album_id =
                         COALESCE(excluded.deezer_album_id, albums.deezer_album_id),
                     updated_at = excluded.updated_at
+                -- Skip the write when the record is field-for-field what the
+                -- row already holds: every CASE above then yields the stored
+                -- value, so the update would change nothing but updated_at.
+                -- Deliberately NOT a mirror of the CASEs (a copy that drifted
+                -- would drop real updates); it only catches the exact no-op,
+                -- which is the common one: a source re-listing its own row.
+                -- That keeps a re-sync from rewriting every album and its
+                -- updated_at (the stale-wanted diagnostic's clock).
+                WHERE excluded.title IS NOT albums.title
+                   OR excluded.year IS NOT albums.year
+                   OR excluded.thumb IS NOT albums.thumb
+                   OR excluded.release_type IS NOT albums.release_type
+                   OR excluded.source IS NOT albums.source
+                   OR excluded.source_priority IS NOT albums.source_priority
+                   OR (excluded.discogs_master_id IS NOT NULL AND
+                       excluded.discogs_master_id IS NOT albums.discogs_master_id)
+                   OR (excluded.discogs_release_id IS NOT NULL AND
+                       excluded.discogs_release_id IS NOT albums.discogs_release_id)
+                   OR (excluded.mb_release_group_id IS NOT NULL AND
+                       excluded.mb_release_group_id IS NOT albums.mb_release_group_id)
+                   OR (excluded.deezer_album_id IS NOT NULL AND
+                       excluded.deezer_album_id IS NOT albums.deezer_album_id)
                     """,
                     rows,
                 )
@@ -3567,10 +3595,9 @@ class Database:
     ) -> list[dict]:
         """Albums eligible for track fetching under `scope`.
 
-        See _TRACK_SCOPE_PREDICATES for the scope semantics. Callers still
-        filter out albums that already have tracks (tracks_synced_at set);
-        this returns the full candidate set so that filter stays in one
-        place (sync._fetch_tracks_for_artist).
+        See _TRACK_SCOPE_PREDICATES for the scope semantics. This is the
+        full candidate set, tracks or not; the sync's work list is
+        get_albums_needing_tracks, which narrows it in SQL.
         """
         predicate = self._track_scope_predicate(scope)
         with self._ro() as conn:
@@ -3584,6 +3611,54 @@ class Database:
                 (artist_id,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    # An album still owed a track fetch: no tracklist yet, and not found
+    # tracklist-less by every source within TRACKS_RECHECK_DAYS (m048). ONE
+    # predicate, shared by the fetch's work list and the synced_at
+    # completeness check, so an album the fetch would skip can never be the
+    # one that keeps an artist unstamped. Takes the recheck cutoff as its
+    # one parameter.
+    _NEEDS_TRACKS = (
+        "tracks_synced_at IS NULL "
+        "AND (tracks_checked_at IS NULL OR tracks_checked_at < ?)"
+    )
+
+    @staticmethod
+    def _tracks_recheck_cutoff() -> int:
+        return _epoch_now() - TRACKS_RECHECK_DAYS * 86400
+
+    def get_albums_needing_tracks(
+        self, artist_id: int, scope: str = "missing",
+    ) -> list[dict]:
+        """The albums in `scope` (see _TRACK_SCOPE_PREDICATES) that a track
+        fetch should ask about -- get_track_candidates narrowed to
+        _NEEDS_TRACKS in SQL. The sync's work list: a re-sync typically finds
+        a handful of these among thousands of candidates that already have
+        tracks, so filtering them in Python built every candidate row for
+        nothing (1.79M per full sync on the 2026-09-26 snapshot, to act on
+        ~4k)."""
+        predicate = self._track_scope_predicate(scope)
+        with self._ro() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM albums
+                WHERE artist_id = ?
+                  AND {predicate}
+                  AND {self._NEEDS_TRACKS}
+                ORDER BY year ASC, title ASC
+                """,
+                (artist_id, self._tracks_recheck_cutoff()),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_tracks_checked(self, album_id: int) -> None:
+        """Record that every source answered and none had a tracklist for
+        this album (m048). Only sync._confirm_no_tracklist calls this."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE albums SET tracks_checked_at = ? WHERE id = ?",
+                (_epoch_now(), album_id),
+            )
 
     def discogs_known_types(self, artist_id: int) -> dict[str, str]:
         """{normalized_title: release_type} for this artist's typed Discogs rows.
@@ -3614,17 +3689,21 @@ class Database:
         return self.get_track_candidates(artist_id, "missing")
 
     def artist_needs_track_sync(self, artist_id: int) -> bool:
+        """Whether a monitored, unowned album is still owed a track fetch
+        (_NEEDS_TRACKS). An album every source answered without a tracklist
+        within TRACKS_RECHECK_DAYS is not: counting it kept the artist's
+        synced_at unstamped forever (m048)."""
         with self._ro() as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT 1 FROM albums
                 WHERE artist_id = ?
                   AND monitored = 1
                   AND owned = 0
-                  AND tracks_synced_at IS NULL
+                  AND {self._NEEDS_TRACKS}
                 LIMIT 1
                 """,
-                (artist_id,),
+                (artist_id, self._tracks_recheck_cutoff()),
             ).fetchone()
             return row is not None
 

@@ -32,7 +32,7 @@ import referenceset
 import settings
 import sourcelookup
 import trackbridge
-from db import LOCAL_SOURCE, Database
+from db import LOCAL_SOURCE, TRACKS_RECHECK_DAYS, Database
 from matching import album_key, normalize_title, strip_disambiguation
 from settings import MAX_PARALLEL_ARTISTS
 from sources import (
@@ -727,6 +727,56 @@ def _fetch_tracks_from_source(
     return tracks or None
 
 
+def _confirm_no_tracklist(
+    sources: SourceRegistry,
+    db: Database,
+    album: dict,
+    artist: Mapping,
+    deezer_catalog: Optional[dict[str, int]],
+) -> Optional[list[RemoteTrack]]:
+    """Second, strict pass for an album the track fetch came back empty for.
+
+    The fetch itself is non-strict: a source that did not answer reads as "no
+    tracklist" and the next source is tried, which is right for finding one
+    but cannot tell an outage from a verdict. This asks every source again,
+    strictly. A tracklist found now (the first miss was transient) is
+    returned for the caller to save. Otherwise, if EVERY source answered,
+    the album is stamped tracks_checked_at (m048) and drops out of the work
+    list and the synced_at completeness check for TRACKS_RECHECK_DAYS. An
+    outage stamps nothing, so the album is asked again next sync.
+
+    A source with no id for the album has nothing to be asked and counts as
+    answered -- except Deezer when the catalog that resolves its id by title
+    could not be built: then Deezer was never consulted, which is an outage.
+
+    Cost: one extra round per tracklist-less album per recheck window, where
+    before it was one round per sync forever. Albums with no source id at
+    all cost no request.
+    """
+    if (deezer_catalog is None and artist.get("deezer_id")
+            and not album.get("deezer_album_id")):
+        return None
+    order = list(sources.ordered_sources())
+    for index, source_name in enumerate(order):
+        try:
+            tracks = _fetch_tracks_from_source(
+                sources, db, album, source_name, deezer_catalog, strict=True)
+        except Exception:
+            log.info("track check: %s did not answer for album %s; "
+                     "not recording a verdict", source_name, album.get("id"))
+            return None
+        if tracks:
+            if any(t.duration_s is None for t in tracks):
+                tracks = _borrow_durations(
+                    sources, db, album, tracks, order[index + 1:], deezer_catalog)
+            return tracks
+    log.info("track check: no source has a tracklist for %r (album %s); "
+             "not asking again for %d days", album.get("title"),
+             album.get("id"), TRACKS_RECHECK_DAYS)
+    db.mark_tracks_checked(album["id"])
+    return None
+
+
 def _fetch_one_album_tracks(
     sources: SourceRegistry,
     db: Database,
@@ -745,6 +795,9 @@ def _fetch_one_album_tracks(
         tracks = _fetch_tracks_for_album(
             sources, db, album, artist, deezer_catalog,
         )
+        if not tracks:
+            tracks = _confirm_no_tracklist(
+                sources, db, album, artist, deezer_catalog)
         if not tracks:
             return False
         db.save_tracks(
@@ -857,10 +910,7 @@ def fetch_tracks_only_for_artist(
         log.info("skipping track fetch for blocked artist %s", artist_id)
         return 0
 
-    missing = [
-        a for a in db.get_track_candidates(artist_id, track_scope)
-        if not a.get("tracks_synced_at")
-    ]
+    missing = db.get_albums_needing_tracks(artist_id, track_scope)
     if not missing:
         return 0
 
@@ -1255,7 +1305,7 @@ def sync_artist(
     fully_complete = True
     if fetch_tracks:
         refreshed = db.get_artist(artist_id) or artist
-        missing = db.get_track_candidates(artist_id, track_scope)
+        missing = db.get_albums_needing_tracks(artist_id, track_scope)
         report.tracks_fetched = _fetch_tracks_for_artist(
             sources, db, refreshed, missing, deezer_catalog,
             executor=album_executor,
