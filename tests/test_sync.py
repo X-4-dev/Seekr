@@ -3020,3 +3020,64 @@ class PacingSummaryTest(unittest.TestCase):
     def test_a_registry_without_stats_reports_nothing(self):
         self.assertEqual(sync._pacing_summary({}, sync._pacing_snapshot(object())),
                          "pacing: no requests")
+
+
+class SyncTelemetryTest(_SyncDBFixture):
+    """The full sync's JSONL telemetry file (sync review 2026-10-02 §7):
+    what tools/sync_telemetry_report.py reads after a production run."""
+
+    def _run(self, **kw):
+        for sid, name in (("1", "Apple"), ("2", "Banana")):
+            self.db.add_artist(source="discogs", source_artist_id=sid,
+                               name=name, discogs_id=int(sid), monitor_mode="all")
+        reg = _FakeRegistry(order=("discogs",), discogs=_FakeDiscogs(
+            albums=[(RemoteAlbum("Alpha", 2000, "Album", source_album_id="100"), 100),
+                    (RemoteAlbum("Beta", 2001, "Album", source_album_id="101"), 101)],
+            tracks={100: [RemoteTrack(1, 1, "A", 200)],
+                    101: [RemoteTrack(1, 1, "B", 200)]}))
+        return sync.sync_all_artists(reg, self.db, max_workers=2, **kw)
+
+    def _records(self):
+        root = Path(self.db.path).resolve().parent / "sync-telemetry"
+        files = sorted(root.glob("sync-*.jsonl"))
+        self.assertEqual(len(files), 1)
+        import json
+        return [json.loads(line) for line in files[0].read_text("utf-8").splitlines()]
+
+    def test_a_run_writes_start_artists_heartbeat_and_end(self):
+        self._run(track_scope="missing")
+        recs = self._records()
+        kinds = [r["t"] for r in recs]
+        self.assertEqual(kinds[0], "start")
+        self.assertEqual(kinds[-1], "end")
+        self.assertIn("hb", kinds)
+        self.assertEqual(recs[0]["artists"], 2)
+        self.assertEqual(recs[0]["params"]["track_scope"], "missing")
+        artists = [r for r in recs if r["t"] == "artist"]
+        self.assertEqual(sorted(a["name"] for a in artists), ["Apple", "Banana"])
+        for a in artists:
+            for phase in ("meta", "listings", "list_discogs", "upsert",
+                          "tracks", "dedupe", "art", "similar"):
+                self.assertIn(phase, a["timings"])
+            # Two albums went through the shared pool, each timed.
+            self.assertEqual(a["pool_tasks"], 2)
+            self.assertGreaterEqual(a["pool_queued_s"], 0)
+        self.assertTrue(all("at" in r for r in recs))
+        self.assertEqual(recs[-1]["artists"], 2)
+
+    def test_old_files_are_pruned(self):
+        root = Path(self.db.path).resolve().parent / "sync-telemetry"
+        root.mkdir()
+        for n in range(25):
+            (root / f"sync-20200101T0000{n:02d}Z.jsonl").write_text("")
+        self._run()
+        files = sorted(root.glob("sync-*.jsonl"))
+        self.assertEqual(len(files), sync._TELEMETRY_KEEP)
+        self.assertNotIn("sync-20200101T000000Z.jsonl", [f.name for f in files])
+
+    def test_an_unwritable_directory_never_fails_the_sync(self):
+        with patch.object(Path, "mkdir", side_effect=PermissionError("ro")), \
+                self.assertLogs("sync", level="WARNING") as logs:
+            reports = self._run()
+        self.assertEqual(len(reports), 2)
+        self.assertTrue(any("sync telemetry" in m for m in logs.output))
