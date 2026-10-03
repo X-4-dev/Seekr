@@ -163,6 +163,13 @@ def report(records: list[dict], top: int) -> None:
         print(f"queue depth  min {min(depths)}, median {_quantile(depths, .5)}, "
               f"p95 {_quantile(depths, .95)}, max {max(depths)} "
               f"(sampled every heartbeat)")
+    # A durations-only run: albums waiting per source stage. The stage whose
+    # queue stays up is the source the run is bound by.
+    stage_names = sorted({n for b in beats for n in b.get("stage_queues", {})})
+    for n in stage_names:
+        per = [b["stage_queues"].get(n, 0) for b in beats if "stage_queues" in b]
+        print(f"  {n:<12} stage queue median {_quantile(per, .5)}, "
+              f"p95 {_quantile(per, .95)}, max {max(per)}")
 
     # ---- Pacing over time ---------------------------------------------
     _section("Source pacing over the run (deciles of heartbeats)")

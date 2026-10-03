@@ -293,6 +293,11 @@ class BaseClient:
     def close(self) -> None:
         self._pool.close()
 
+    @property
+    def lane_count(self) -> int:
+        """How many requests this client can have in flight at once."""
+        return len(self._pool.lanes)
+
     def set_rate_floor(self, seconds: Optional[float]) -> None:
         """Re-floor every lane's rate limiter, in seconds between calls.
         None restores the floor this client was constructed with.
