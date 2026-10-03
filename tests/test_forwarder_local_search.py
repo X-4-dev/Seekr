@@ -95,6 +95,43 @@ class LocalSearchTest(unittest.TestCase):
         self.assertIn("route=upstream_after_local_empty ", logs.output[-1])
         self.assertIn('mbf_local_search{outcome="empty"} 1', self.metrics.render())
 
+    def test_empty_upstream_fallback_is_on_unless_configured_off(self):
+        self.assertTrue(self.cfg.local_search_empty_upstream)
+        for raw, want in (("0", False), ("false", False), ("no", False), ("1", True), ("", True)):
+            with self.subTest(raw=raw):
+                cfg = Config.from_env({"MBF_LOCAL_SEARCH_EMPTY_UPSTREAM": raw})
+                self.assertIs(cfg.local_search_empty_upstream, want)
+
+    def test_zero_local_results_are_served_when_empty_fallback_is_off(self):
+        # Measured 2026-10-03: of ~9,220 local-empty searches sent upstream since
+        # 09-29, 7 found anything. Off, an empty answer is final: no proxy wait,
+        # no share of the global upstream rate.
+        self.cfg = Config.from_env({
+            "MBF_CACHE_PATH": self.cfg.cache_path,
+            "MBF_LOCAL_SEARCH": "release",
+            "MBF_LOCAL_SEARCH_EMPTY_UPSTREAM": "0",
+        })
+        self.mirror.body = LOCAL_EMPTY
+        app = self._app(self.mirror)
+        with self.assertLogs("forwarder", "INFO") as logs:
+            status, body = _call(app, "/ws/2/release", "query=nothing+here")
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(body, LOCAL_EMPTY)
+        self.assertEqual(self.upstream.calls, [])
+        self.assertIn("route=local_empty ", logs.output[-1])
+        self.assertIn('mbf_local_search{outcome="empty"} 1', self.metrics.render())
+
+    def test_errors_still_fall_back_when_empty_fallback_is_off(self):
+        self.cfg = Config.from_env({
+            "MBF_CACHE_PATH": self.cfg.cache_path,
+            "MBF_LOCAL_SEARCH": "release",
+            "MBF_LOCAL_SEARCH_EMPTY_UPSTREAM": "0",
+        })
+        self.mirror.status = 503
+        status, body = _call(self._app(self.mirror), "/ws/2/release", "query=abc")
+        self.assertEqual(body, UPSTREAM_HITS)
+        self.assertEqual(len(self.upstream.calls), 1)
+
     def test_a_local_error_status_falls_back_upstream(self):
         # musicbrainz-server answers 5xx when Solr is down or mid-restore.
         for status in (500, 503, 404):

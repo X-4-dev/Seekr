@@ -208,6 +208,8 @@ class Forwarder:
             self._metrics.incr("local_search", outcome=outcome)
             if outcome == "hit":
                 return 200, body, "local"
+            if outcome == "empty" and not self._cfg.local_search_empty_upstream:
+                return 200, body, "local_empty"
             # The route says WHY this search left the mirror. A deployment that
             # quietly sends most of its searches upstream must be visible.
             fallback = f"_after_local_{outcome}"

@@ -27,6 +27,11 @@ def _float(env: Mapping[str, str], key: str, default: float) -> float:
     return float(raw) if raw else default
 
 
+def _bool(env: Mapping[str, str], key: str, default: bool) -> bool:
+    raw = (env.get(key) or "").strip().lower()
+    return raw not in ("0", "false", "no", "off") if raw else default
+
+
 @dataclass(frozen=True)
 class Config:
     listen_host: str
@@ -56,6 +61,7 @@ class Config:
     lookup_cache_ttl: int
     local_search_entities: frozenset
     local_search_timeout: float
+    local_search_empty_upstream: bool
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "Config":
@@ -156,4 +162,8 @@ class Config:
             # Per socket operation, NOT retried: a slow local answer must leave
             # the upstream fallback room inside the 9s request deadline.
             local_search_timeout=_float(e, "MBF_LOCAL_SEARCH_TIMEOUT", 3.0),
+            # Whether zero local results go on to musicbrainz.org (for anything
+            # added since the index backup). Off, only an error does: on
+            # 2026-10-03, 7 of ~9,220 local-empty searches found anything there.
+            local_search_empty_upstream=_bool(e, "MBF_LOCAL_SEARCH_EMPTY_UPSTREAM", True),
         )

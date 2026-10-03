@@ -24,12 +24,17 @@ artist — loaded and refreshed by
 |---|---|---|
 | **Lookup** | `/ws/2/release/<mbid>?inc=…` | mirror |
 | **Browse** | `/ws/2/release-group?artist=<mbid>` | mirror |
-| **Search**, `MBF_LOCAL_SEARCH` entity | `/ws/2/release?query=…` | mirror → (zero results or error) cache → upstream |
+| **Search**, `MBF_LOCAL_SEARCH` entity | `/ws/2/release?query=…` | mirror → (error, or zero results unless `MBF_LOCAL_SEARCH_EMPTY_UPSTREAM=0`) cache → upstream |
 | **Search**, any other entity | `/ws/2/recording?query=…` | cache → upstream |
 | Unrecognised | anything else under `/ws/2/` | mirror, and counted |
 
-**Local search falls back on zero results, not just errors.** The loaded indexes are a
-few days old, so "nothing found" may mean "added since". The log route says why a
+**By default local search falls back on zero results, not just errors.** The loaded
+indexes are a few days old, so "nothing found" may mean "added since". In practice it
+almost never did: of ~9,220 local-empty searches sent upstream from 09-29 to 10-03, 7
+found anything, and each fallback cost 0.25–3 s and a share of the 3 req/s upstream budget.
+**The mirror box runs with `MBF_LOCAL_SEARCH_EMPTY_UPSTREAM=0`** (since 2026-10-03): an
+empty local answer is served as-is (`route=local_empty`), and only an error goes upstream.
+The log route says why a
 search left the mirror — `upstream_after_local_empty`, `cache_after_local_error`, … —
 and `mbf_local_search{outcome="hit|empty|error"}` counts them. Local answers are never
 written to the search cache: they are free, and the next index refresh replaces them.
@@ -72,6 +77,7 @@ Every value is an environment variable with a default; nothing is compiled in.
 | `MBF_LOOKUP_CACHE_MB` | `64` | in-memory cache of mirror lookups/browses (~1,200 full releases); `0` disables |
 | `MBF_LOOKUP_CACHE_TTL` | `3600` | seconds a cached lookup is served; the mirror only replicates daily |
 | `MBF_LOCAL_SEARCH` | *(none)* | comma list of search entities the mirror's Solr answers; empty = every search upstream |
+| `MBF_LOCAL_SEARCH_EMPTY_UPSTREAM` | `1` | `0` serves zero local results as final (`route=local_empty`); errors still go upstream |
 | `MBF_LOCAL_SEARCH_TIMEOUT` | `3.0` | read timeout for a local search, never retried, so the upstream fallback still fits the deadline |
 | `MBF_RETRY_TOTAL` | `2` | upstream retry budget, all types combined |
 | `MBF_RETRY_STATUS` | `1` | retries on 5xx specifically — capped below total on purpose |
