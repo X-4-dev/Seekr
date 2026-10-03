@@ -193,6 +193,9 @@ The three worth watching:
   log line claiming the mirror served it.
 - **`mbf_rate_limit_hits`** — 429s, the only signal that the upstream rate is too high,
   because beets retries 429s six times silently and "no errors in the log" proves nothing.
+  urllib3 never retries a 429 here (`CappedRetry`, since 2026-10-03): before that it
+  slept a 429's Retry-After uncapped with the lane held, and this counter never saw it.
+  Any Retry-After urllib3 does honour (413, 503) is capped at `backoff_max`, 8 s.
 
 `mbf_upstream_busy` counts musicbrainz.org's 503 "server busy". It is **their load
 shedding, not our rate**: the response carries `x-ratelimit-zone: search` or `global`

@@ -414,6 +414,52 @@ class RetryBudgetTest(unittest.TestCase):
         finally:
             up.close()
 
+    def test_a_429_with_retry_after_reaches_the_forwarder_at_once(self):
+        # Real HTTP, real urllib3. Before CappedRetry, bounded_retry() was a
+        # plain Retry: urllib3 retried a 429 carrying Retry-After itself,
+        # sleeping the header uncapped with the lane held, and the 429 never
+        # reached the rate_limit_hits handling in Upstream.search.
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _Throttle(BaseHTTPRequestHandler):
+            hits = 0
+
+            def do_GET(self):
+                type(self).hits += 1
+                self.send_response(429)
+                self.send_header("Retry-After", "30")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Throttle)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        cfg = Config.from_env({
+            "MBF_UPSTREAM_URL": f"http://127.0.0.1:{srv.server_address[1]}",
+            "MBF_LANE_COUNT": "1", "MBF_GLOBAL_RATE": "1000",
+        })
+        metrics = Metrics()
+        up = Upstream(cfg, metrics, rate_limiter_factory=_no_sleep)
+        result = {}
+        done = threading.Event()
+
+        def call():
+            result["status"], _ = up.search("/ws/2/release", "query=x")
+            done.set()
+
+        try:
+            # On a thread, so a regression fails here instead of sleeping 30 s.
+            threading.Thread(target=call, daemon=True).start()
+            self.assertTrue(done.wait(3.0), "the 429's Retry-After was slept inside urllib3")
+        finally:
+            srv.shutdown()
+            up.close()
+        self.assertEqual(result["status"], 429)
+        self.assertEqual(_Throttle.hits, 1)
+        self.assertIn("mbf_rate_limit_hits 1", metrics.render())
+
     def test_retry_budget_is_configurable(self):
         cfg = Config.from_env({"MBF_RETRY_TOTAL": "2", "MBF_RETRY_STATUS": "1"})
         self.assertEqual(cfg.retry_total, 2)

@@ -35,7 +35,9 @@ from sources import (
 )
 from sources._lanes import (
     CancellableRetry,
+    CappedRetry,
     RequestCancelled,
+    bounded_retry,
     cancel_scope,
     cancelled,
     default_retry,
@@ -741,6 +743,79 @@ class CancellationTest(unittest.TestCase):
         finally:
             srv.shutdown()
             client.close()
+
+
+def _resp(status, retry_after):
+    from urllib3.response import HTTPResponse
+    return HTTPResponse(body=b"", status=status, headers={"Retry-After": retry_after},
+                        preload_content=False)
+
+
+class SharedRetryAfterRuleTest(unittest.TestCase):
+    """Both retry policies share CappedRetry, so the 429 rule and the
+    Retry-After ceiling cannot drift apart again: f6ec83cc fixed them in
+    CancellableRetry only, and the forwarder's bounded_retry() kept sleeping a
+    429's Retry-After uncapped, lane held, unseen by its own 429 handling."""
+
+    POLICIES = {
+        "default_retry": default_retry,
+        "bounded_retry": lambda: bounded_retry(total=4, status=2),
+    }
+
+    def test_both_policies_are_capped_retries(self):
+        for name, make in self.POLICIES.items():
+            with self.subTest(policy=name):
+                self.assertIsInstance(make(), CappedRetry)
+
+    def test_neither_policy_retries_a_429_itself(self):
+        for name, make in self.POLICIES.items():
+            with self.subTest(policy=name):
+                self.assertFalse(make().is_retry("GET", 429, has_retry_after=True))
+
+    def test_both_still_honour_retry_after_on_503(self):
+        for name, make in self.POLICIES.items():
+            with self.subTest(policy=name):
+                self.assertTrue(make().is_retry("GET", 503, has_retry_after=True))
+
+    def test_bounded_retry_caps_retry_after_at_backoff_max(self):
+        # A client is waiting on the forwarder (9 s, 25 s for patient ones):
+        # a header sleep past backoff_max outlives its patience.
+        retry = bounded_retry(total=4, status=2, backoff_max=8.0)
+        resp = _resp(503, "9999")
+        retry = retry.increment("GET", "/x", response=resp)
+        with patch("sources._lanes.time.sleep") as sleep:
+            retry.sleep(resp)
+        self.assertEqual(sleep.call_args.args[0], 8.0)
+
+    def test_the_cap_survives_urllib3_rebuilding_the_policy(self):
+        # urllib3 builds a fresh Retry via new() on every increment.
+        retry = bounded_retry(total=4, status=3, backoff_max=2.0)
+        resp = _resp(503, "9999")
+        for _ in range(3):
+            retry = retry.increment("GET", "/x", response=resp)
+        self.assertIsInstance(retry, CappedRetry)
+        with patch("sources._lanes.time.sleep") as sleep:
+            retry.sleep(resp)
+        self.assertEqual(sleep.call_args.args[0], 2.0)
+
+    def test_a_short_retry_after_is_slept_as_given(self):
+        retry = bounded_retry(total=4, status=2, backoff_max=8.0)
+        resp = _resp(503, "3")
+        retry = retry.increment("GET", "/x", response=resp)
+        with patch("sources._lanes.time.sleep") as sleep:
+            retry.sleep(resp)
+        self.assertEqual(sleep.call_args.args[0], 3.0)
+
+    def test_retry_after_zero_falls_back_to_backoff(self):
+        # musicbrainz.org's load-shedding 503s carry `retry-after: 0`.
+        retry = bounded_retry(total=4, status=2, backoff_factor=0.5, backoff_max=8.0)
+        resp = _resp(503, "0")
+        retry = retry.increment("GET", "/x", response=resp).increment("GET", "/x", response=resp)
+        with patch("sources._lanes.time.sleep") as sleep:
+            retry.sleep(resp)
+        self.assertEqual(sleep.call_args.args[0], retry.get_backoff_time())
+        self.assertGreater(sleep.call_args.args[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
