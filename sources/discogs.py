@@ -704,7 +704,7 @@ class DiscogsClient(BaseClient):
         single-lane client therefore fetches lazily on the caller's thread,
         exactly as before concurrency existed."""
         keys = list(dict.fromkeys(keys))
-        workers = min(len(keys), len(self._pool.lanes), limit)
+        workers = min(len(keys), self.lane_count, limit)
         if workers > 1:
             return _Prefetch(fetch, keys, workers, name)
         return _OneByOne(fetch, keys)

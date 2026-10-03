@@ -482,7 +482,9 @@ class BaseClient:
 
             if resp.status_code in self._throttle_statuses and cancelled():
                 # Do not sit out a Retry-After (up to MAX_RETRY_AFTER, with
-                # the lane held) for an answer nobody will read.
+                # the lane held) for an answer nobody will read. Still a
+                # throttle the server sent, so it is still counted.
+                self._record_rate_limit()
                 return None, resp.status_code
             if resp.status_code in self._throttle_statuses:
                 hits = self._record_rate_limit()
@@ -500,6 +502,9 @@ class BaseClient:
                     self.source_name, url, wait, resp.status_code, hits,
                 )
                 time.sleep(wait)
+                if cancelled():
+                    # Abandoned during the wait: do not spend the retry.
+                    return None, resp.status_code
                 try:
                     resp = lane.session.get(
                         url,

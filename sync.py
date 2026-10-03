@@ -569,9 +569,17 @@ def _fetch_tracks_for_album(
         try:
             tracks = _fetch_tracks_from_source(
                 sources, db, album, source_name, deezer_catalog, strict=True)
-        except Exception:
+        except SourceUnavailable:
             log.info("track fetch: %s did not answer for album %s; trying "
                      "the next source", source_name, album.get("id"))
+            outages.append(source_name)
+            tracks = None
+        except Exception:
+            # Not an outage report but a failure in our own handling (a bad
+            # id, a DB error): still move on, but keep the traceback.
+            log.warning("track fetch: %s failed for album %s; trying the "
+                        "next source", source_name, album.get("id"),
+                        exc_info=True)
             outages.append(source_name)
             tracks = None
         if tracks:
@@ -616,8 +624,12 @@ def _borrow_and_stamp(
     outages = list(outages)
     filled = _borrow_durations(sources, db, album, tracks, donors,
                                deezer_catalog, outages=outages)
+    # Any enabled Deezer, not just a Deezer still among the donors: one
+    # placed ahead of the winner in TRACK_SOURCE_PRIORITY was "asked" for
+    # the tracklist with no id and no catalog -- no request -- and so is
+    # excluded from the donors without ever having been consulted.
     deezer_unconsulted = (
-        "deezer" in donors and deezer_catalog is None
+        "deezer" in sources.ordered_sources() and deezer_catalog is None
         and artist.get("deezer_id") and not album.get("deezer_album_id"))
     if not outages and not deezer_unconsulted and album.get("id") is not None:
         db.mark_durations_checked(album["id"])

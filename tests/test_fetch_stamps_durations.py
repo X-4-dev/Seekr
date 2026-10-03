@@ -102,6 +102,18 @@ class FetchStampTest(_Fixture):
         self._fetch(reg, artist, album)
         self.assertIsNone(self._stamp(album["id"]))
 
+    def test_deezer_ahead_of_the_winner_never_consulted_does_not_stamp(self):
+        # Deezer first in TRACK_SOURCE_PRIORITY: with no id and no catalog it
+        # is "asked" for the tracklist without a request, which drops it from
+        # the donors. It still was never consulted.
+        artist, album = self._album(artist_deezer_id=77)
+        self.db.set_setting("config.TRACK_SOURCE_PRIORITY",
+                            "deezer,musicbrainz,discogs")
+        reg = _FakeRegistry(musicbrainz=_NoTracksMB(),
+                            discogs=_FakeDiscogs(tracks={100: _NO_DURATIONS}))
+        self.assertIsNotNone(self._fetch(reg, artist, album))
+        self.assertIsNone(self._stamp(album["id"]))
+
     def test_durations_borrowed_still_come_back(self):
         artist, album = self._album()
         reg = _FakeRegistry(
