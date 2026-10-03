@@ -372,6 +372,13 @@ class SyncReport:
     pool_tasks: int = 0
     pool_queued_s: float = 0.0
     pool_run_s: float = 0.0
+    # The same for albums whose durations went through the _DurationPipeline:
+    # one task per album, its queue time summed over the source stages it
+    # waited in. Kept apart from pool_*, which in a full sync count the
+    # track fetches.
+    dur_tasks: int = 0
+    dur_queued_s: float = 0.0
+    dur_run_s: float = 0.0
     art_fetched: int = 0
 
 
@@ -827,8 +834,9 @@ class _DurationJob:
 
 
 class _DurationPipeline:
-    """The duration fill with one worker pool PER SOURCE, for a durations-only
-    run (sync_all_artists).
+    """The duration fill with one worker pool PER SOURCE, for every
+    sync_all_artists run that fills durations (durations-only, or a full sync
+    with fill_durations).
 
     Through the shared album pool, each album took one thread for its whole
     fill and asked its donors one after another (_backfill_album). When one
@@ -842,6 +850,9 @@ class _DurationPipeline:
     in the queue of the donor it needs next, holding no thread, so a
     saturated source accumulates queued jobs while the others keep working.
     Each pool has _PIPELINE_THREADS_PER_LANE threads per lane of its client.
+    In a full sync the album pool's track fetches use the same clients: the
+    lanes still cap the requests in flight and each lane's limiter its rate,
+    so the extra threads only wait for a lane, they add no load.
 
     Same rules as _backfill_album, which this splits into stages: the same
     donor order (DURATION_SOURCE_PRIORITY, read when the album starts), one
@@ -928,14 +939,13 @@ class _DurationPipeline:
             job.done.set_result((0, False))
 
     def _record(self, job: _DurationJob) -> None:
-        """The album as one task in the report's pool stats, its queue time
-        summed over every stage it waited in."""
+        """The album as one task in the report's dur_* stats."""
         if job.report is None:
             return
         with _POOL_TIMING_LOCK:
-            job.report.pool_tasks += 1
-            job.report.pool_queued_s += job.queued_s
-            job.report.pool_run_s += job.run_s
+            job.report.dur_tasks += 1
+            job.report.dur_queued_s += job.queued_s
+            job.report.dur_run_s += job.run_s
 
     def shutdown(self) -> None:
         with self._lock:
@@ -964,7 +974,8 @@ def _fill_artist_durations(
     `track_scope` that have gaps and were not checked within
     DURATION_RECHECK_DAYS. Albums go through the shared album pool when there
     is one, so the per-source rate limiters bound it like any track fetch --
-    or through `pipeline`'s per-source pools, for a durations-only run. One
+    or through `pipeline`'s per-source pools when given (sync_all_artists
+    passes one). One
     album's failure is logged and skipped; it never fails the artist.
     """
     albums = db.albums_needing_durations_for_artist(artist_id, track_scope)
@@ -1678,10 +1689,15 @@ def sync_artist(
     track_scope: str = "missing",
     album_executor: Optional[ThreadPoolExecutor] = None,
     fill_durations: bool = False,
+    duration_pipeline: Optional[_DurationPipeline] = None,
 ) -> SyncReport:
     """
     Sync one artist's full discography across all configured sources, then
     optionally fetch tracks for its albums missing them.
+
+    `fill_durations` then fills the durations of the artist's stored
+    tracklists (_fill_artist_durations): through `duration_pipeline` when
+    the caller has one (sync_all_artists does), else `album_executor`.
 
     `track_scope` selects which albums get tracks: "missing" (monitored/
     unowned, the default), "owned", or "all". It only widens what we attempt
@@ -1785,7 +1801,8 @@ def sync_artist(
                 (report.durations_filled,
                  report.durations_unreachable) = _fill_artist_durations(
                     sources, db, artist_id, track_scope,
-                    executor=album_executor, report=report)
+                    executor=album_executor, report=report,
+                    pipeline=duration_pipeline)
 
     # ----- Artwork cache warming -----
     # After the album upserts so new covers are included. Best-effort like
@@ -1866,6 +1883,10 @@ def sync_all_artists(
         through one pool keeps `max_workers` requests in flight regardless of
         how albums cluster — a single prolific artist saturates the proxy
         instead of fetching its albums serially while other IPs idle.
+      - With fill_durations (or durations_only), the duration fill goes
+        through a _DurationPipeline instead: one pool per source, sized to
+        its lanes, so a source at its budget queues albums rather than
+        holding threads the other sources need.
 
     Each request is still serialized by the per-source RateLimiter, so the
     aggregate rate never exceeds the configured per-IP floor × PROXY_IP_COUNT
@@ -1955,7 +1976,7 @@ def sync_all_artists(
     # is possible because album tasks never submit back into either pool.
     # The durations pipeline outlives it the same way; its stages submit only
     # into each other, never into the artist pool, and wait on nothing.
-    pipeline = _DurationPipeline(sources, db) if durations_only else None
+    pipeline = _DurationPipeline(sources, db) if fill_durations else None
     with contextlib.ExitStack() as stack, ThreadPoolExecutor(
         max_workers=max_workers, thread_name_prefix="trk",
     ) as album_ex, _SyncTelemetry.open(
@@ -1981,6 +2002,7 @@ def sync_all_artists(
                         sync_artist, sources, db, a["id"],
                         track_scope=track_scope, album_executor=album_ex,
                         fill_durations=fill_durations,
+                        duration_pipeline=pipeline,
                     ): a
                     for a in artists
                 }
@@ -2149,6 +2171,9 @@ class _SyncTelemetry:
             "pool_tasks": rep.pool_tasks,
             "pool_queued_s": round(rep.pool_queued_s, 3),
             "pool_run_s": round(rep.pool_run_s, 3),
+            "dur_tasks": rep.dur_tasks,
+            "dur_queued_s": round(rep.dur_queued_s, 3),
+            "dur_run_s": round(rep.dur_run_s, 3),
         })
 
     def _beat(self) -> None:
@@ -2165,16 +2190,13 @@ class _SyncTelemetry:
                 "req": n - n0, "wait_s": round(waited - w0, 3),
                 "429": hits.get(name, 0) - self._last_429.get(name, 0)}
         self._last_pacing, self._last_429 = pacing, hits
-        record = {"t": "hb", "done": self._done}
+        queue = getattr(self._album_ex, "_work_queue", None)
+        record = {"t": "hb", "done": self._done,
+                  "album_queue": queue.qsize() if queue is not None else None}
         if self._pipeline is not None:
-            # Albums waiting for a source's stage: the queue that grows is
-            # the source the run is bound by.
-            stages = self._pipeline.queued()
-            record["album_queue"] = sum(stages.values())
-            record["stage_queues"] = stages
-        else:
-            queue = getattr(self._album_ex, "_work_queue", None)
-            record["album_queue"] = queue.qsize() if queue is not None else None
+            # Albums waiting for a source's duration stage: the queue that
+            # stays up is the source the fill is bound by.
+            record["stage_queues"] = self._pipeline.queued()
         self._write({**record, "sources": sources})
 
     def finish(self, reports: list[SyncReport]) -> None:

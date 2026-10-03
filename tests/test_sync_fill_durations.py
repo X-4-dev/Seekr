@@ -124,6 +124,23 @@ class SyncAllArtistsTest(_Artist):
         sync.sync_all_artists(self._registry(), self.db, max_workers=2)
         self.assertEqual(self._durations(album_id), [None, None])
 
+    def test_the_fill_goes_through_the_per_source_pipeline(self):
+        aid, album_id = self._seed()
+        with patch.object(sync, "_DurationPipeline",
+                          wraps=sync._DurationPipeline) as made, \
+                patch.object(sync, "_backfill_album") as pooled:
+            sync.sync_all_artists(self._registry(), self.db, max_workers=2,
+                                  fill_durations=True)
+        self.assertEqual(made.call_count, 1)
+        pooled.assert_not_called()  # not the album pool's one-thread fill
+        self.assertEqual(self._durations(album_id), [284, 259])
+
+    def test_no_pipeline_without_the_option(self):
+        self._seed()
+        with patch.object(sync, "_DurationPipeline") as made:
+            sync.sync_all_artists(self._registry(), self.db, max_workers=2)
+        made.assert_not_called()
+
 
 class DurationsOnlyTest(_Artist):
     """durations_only: the fill and nothing else, over what a previous sync
@@ -354,6 +371,29 @@ class DurationPipelineTest(unittest.TestCase):
         with self.assertLogs("sync", level="ERROR"):
             self.assertEqual(pipe.submit(_album(1, rg="rg")).result(timeout=5), (0, False))
 
+    def test_the_skip_rule_matches_what_the_fetch_asks(self):
+        # _sends_a_request restates which ids _fetch_tracks_from_source asks
+        # each source by. If the two drift apart, the pipeline silently never
+        # asks a source the fetch would have. Every combination of ids, every
+        # source: "would send" must be exactly "the fetch called the client".
+        import itertools
+        from unittest.mock import MagicMock
+        fields = ("mb_release_group_id", "deezer_album_id",
+                  "discogs_master_id", "discogs_release_id")
+        for present in itertools.product((False, True), repeat=len(fields)):
+            album = {"id": 1, "title": "T",
+                     **{f: (7 if p else None) for f, p in zip(fields, present)}}
+            for source in _ORDER:
+                reg = MagicMock()
+                for client in (reg.musicbrainz, reg.deezer, reg.discogs):
+                    client.fetch_tracks.return_value = None
+                    client.fetch_tracks_for_release.return_value = None
+                sync._fetch_tracks_from_source(reg, MagicMock(), album, source,
+                                               None, strict=True)
+                asked = bool(getattr(reg, source).method_calls)
+                with self.subTest(source=source, album=album):
+                    self.assertEqual(sync._sends_a_request(album, source), asked)
+
     def test_each_source_gets_two_threads_per_lane(self):
         reg, pipe = self._pipeline(_StubDB({}), deezer=_Donor(lane_count=8))
         self.assertEqual(pipe._pool("deezer")._max_workers, 16)
@@ -367,16 +407,19 @@ class DurationPipelineTest(unittest.TestCase):
                                       RemoteTrack(1, 2, "B", 2)]}))
         report = sync.SyncReport(artist_name="x")
         pipe.submit(_album(1, rg="rg", deezer=7), report).result(timeout=5)
-        self.assertEqual(report.pool_tasks, 1)
+        self.assertEqual((report.dur_tasks, report.pool_tasks), (1, 0))
 
     def test_the_heartbeat_reports_each_stages_queue(self):
         reg, pipe = self._pipeline(_StubDB({}))
         pipe._pool("deezer")
-        tel = sync._SyncTelemetry(None, reg, None, pipe)
+        album_pool = sync.ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(album_pool.shutdown)
+        tel = sync._SyncTelemetry(None, reg, album_pool, pipe)
         written = []
         tel._write = written.append
         tel.heartbeat()
         self.assertEqual(written[0]["stage_queues"], {"deezer": 0})
+        # The album pool's own queue is still reported beside the stages.
         self.assertEqual(written[0]["album_queue"], 0)
 
 

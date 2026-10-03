@@ -76,6 +76,15 @@ def _quantile(values: list[float], q: float) -> float:
     return values[min(len(values) - 1, int(q * len(values)))]
 
 
+def _queued(beat: dict):
+    """Albums waiting at a heartbeat: the album pool's queue plus every
+    duration stage's (None when the file recorded neither)."""
+    stages = beat.get("stage_queues")
+    if beat.get("album_queue") is None and stages is None:
+        return None
+    return (beat.get("album_queue") or 0) + sum((stages or {}).values())
+
+
 def _section(title: str) -> None:
     print()
     print(title)
@@ -104,7 +113,10 @@ def report(records: list[dict], top: int) -> None:
           f"{sum(a.get('deduped', 0) for a in artists)} deduped, "
           f"{sum(a.get('art', 0) for a in artists)} images cached")
     if start.get("params", {}).get("fill_durations"):
-        tasks = sum(a.get("pool_tasks", 0) for a in artists)
+        # Since the per-source duration pipeline, its albums are counted in
+        # dur_tasks; older files counted them among the album pool's tasks.
+        piped = any("dur_tasks" in a for a in artists)
+        tasks = sum(a.get("dur_tasks" if piped else "pool_tasks", 0) for a in artists)
         rate = tasks / duration if duration else 0.0
         print(f"durations    {sum(a.get('durations', 0) for a in artists)} track "
               f"durations filled; {sum(a.get('durations_unreachable', 0) for a in artists)} "
@@ -143,7 +155,8 @@ def report(records: list[dict], top: int) -> None:
                   f"  total {_hms(sum(per))}")
 
     # ---- Shared album pool ----------------------------------------------
-    _section("Shared album pool (track fetch + duration fill)")
+    _section("Shared album pool (track fetch; and duration fill in files "
+             "without a duration pipeline)")
     tasks = sum(a.get("pool_tasks", 0) for a in artists)
     queued = sum(a.get("pool_queued_s", 0.0) for a in artists)
     ran = sum(a.get("pool_run_s", 0.0) for a in artists)
@@ -163,13 +176,23 @@ def report(records: list[dict], top: int) -> None:
         print(f"queue depth  min {min(depths)}, median {_quantile(depths, .5)}, "
               f"p95 {_quantile(depths, .95)}, max {max(depths)} "
               f"(sampled every heartbeat)")
-    # A durations-only run: albums waiting per source stage. The stage whose
-    # queue stays up is the source the run is bound by.
+
+    # ---- Duration pipeline ----------------------------------------------
     stage_names = sorted({n for b in beats for n in b.get("stage_queues", {})})
-    for n in stage_names:
-        per = [b["stage_queues"].get(n, 0) for b in beats if "stage_queues" in b]
-        print(f"  {n:<12} stage queue median {_quantile(per, .5)}, "
-              f"p95 {_quantile(per, .95)}, max {max(per)}")
+    dur_tasks = sum(a.get("dur_tasks", 0) for a in artists)
+    if dur_tasks or stage_names:
+        _section("Duration pipeline (one pool per source)")
+        if dur_tasks:
+            queued = sum(a.get("dur_queued_s", 0.0) for a in artists)
+            ran = sum(a.get("dur_run_s", 0.0) for a in artists)
+            print(f"albums       {dur_tasks}: queued {_hms(queued)} in total "
+                  f"(mean {queued / dur_tasks:.2f}s per album), ran {_hms(ran)} "
+                  f"(mean {ran / dur_tasks:.2f}s per album)")
+        # The stage whose queue stays up is the source the fill is bound by.
+        for n in stage_names:
+            per = [b["stage_queues"].get(n, 0) for b in beats if "stage_queues" in b]
+            print(f"{n:<12} stage queue median {_quantile(per, .5)}, "
+                  f"p95 {_quantile(per, .95)}, max {max(per)}")
 
     # ---- Pacing over time ---------------------------------------------
     _section("Source pacing over the run (deciles of heartbeats)")
@@ -193,7 +216,7 @@ def report(records: list[dict], top: int) -> None:
                 hits = sum(b["sources"].get(n, {}).get("429", 0) for b in chunk)
                 cells.append(f"{60 * req / span:7.0f} {wait / req if req else 0:8.2f}s"
                              f" {hits:5d}")
-            q = [b.get("album_queue") for b in chunk if b.get("album_queue") is not None]
+            q = [_queued(b) for b in chunk if _queued(b) is not None]
             print(f"{_hms(chunk[-1]['at']):>9} {chunk[-1].get('done', 0):>7} "
                   f"{max(q) if q else '-':>6}  " + "  ".join(f"{c:>24}" for c in cells))
             prev_at = chunk[-1]["at"]
