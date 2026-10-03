@@ -431,3 +431,161 @@ class PacingAccountingTest(unittest.TestCase):
             self.assertIsNone(c.get_json("http://x"))
         self.assertEqual(c.paced_requests, 1)
         self.assertGreaterEqual(c.pacing_wait_s, 0.04)
+
+
+class _Clock:
+    """A fake monotonic clock whose sleep advances it."""
+
+    def __init__(self):
+        self.t = 1000.0
+        self.slept = []
+
+    def now(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.t += seconds
+
+
+class _TimedSession(_FakeSession):
+    """_FakeSession that records the clock at every send."""
+
+    def __init__(self, outcomes, clock):
+        super().__init__(outcomes)
+        self.sent_at = []
+        self._clock = clock
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.sent_at.append(self._clock.t)
+        return super().get(url, params, headers, timeout)
+
+
+def _parking_client(lane_outcomes, *, park=True):
+    """A two-lane client on a fake clock. lane_outcomes: one list per lane."""
+    clock = _Clock()
+    c = BaseClient(
+        user_agent="ua",
+        rate_limiter_factory=lambda: RateLimiter(min_sleep=0, max_sleep=0),
+        lane_count=len(lane_outcomes),
+        park_on_throttle=park,
+    )
+    c._now = clock.now
+    c._sleep = clock.sleep
+    for lane, outcomes in zip(c._pool._lanes, lane_outcomes):
+        lane.session = _TimedSession(outcomes, clock)
+    return c, clock
+
+
+class ParkOnThrottleTest(unittest.TestCase):
+    """park_on_throttle: one lane's throttle parks EVERY lane of the client.
+    Discogs's second limiter keys on IP + User-Agent and answered 429 across
+    the exits at once (2026-10-03); a lane that kept sending into it only
+    kept the block alive."""
+
+    def test_a_throttle_on_one_lane_holds_the_other_lanes(self):
+        c, clock = _parking_client([
+            [_FakeResp(429, headers={"Retry-After": "60"}),
+             _FakeResp(429, headers={"Retry-After": "60"})],
+            [_FakeResp(200, {"ok": 1})],
+        ])
+        start = clock.t
+        with patch("sources.time.sleep"):
+            self.assertIsNone(c.get_json("http://x"))   # lane 0, twice 429
+        lane0 = c._pool._lanes[0].session
+        self.assertEqual(lane0.sent_at, [start, start + 60])
+        self.assertEqual(c.get_json("http://y"), {"ok": 1})  # lane 1
+        # The second 429 (at start+60) renewed the park for another 60s.
+        self.assertGreaterEqual(c._pool._lanes[1].session.sent_at[0], start + 120)
+
+    def test_the_throttled_request_retries_after_the_park(self):
+        c, clock = _parking_client([
+            [_FakeResp(429, headers={"Retry-After": "30"}),
+             _FakeResp(200, {"ok": 1})],
+        ])
+        start = clock.t
+        with patch("sources.time.sleep"):
+            self.assertEqual(c.get_json("http://x"), {"ok": 1})
+        self.assertEqual(c._pool._lanes[0].session.sent_at, [start, start + 30])
+
+    def test_the_park_is_clamped(self):
+        c, clock = _parking_client([
+            [_FakeResp(429, headers={"Retry-After": "99999"}),
+             _FakeResp(200, {"ok": 1})],
+        ])
+        start = clock.t
+        c.get_json("http://x")
+        self.assertEqual(c._pool._lanes[0].session.sent_at[1],
+                         start + MAX_RETRY_AFTER)
+
+    def test_without_the_flag_other_lanes_are_not_held(self):
+        c, clock = _parking_client([
+            [_FakeResp(429, headers={"Retry-After": "60"}),
+             _FakeResp(429, headers={"Retry-After": "60"})],
+            [_FakeResp(200, {"ok": 1})],
+        ], park=False)
+        with patch("sources.time.sleep"):
+            c.get_json("http://x")
+            sent_before = clock.t
+            c.get_json("http://y")
+        self.assertEqual(c._pool._lanes[1].session.sent_at, [sent_before])
+
+    def test_a_cancelled_caller_does_not_wait_out_the_park(self):
+        from sources._lanes import cancel_scope
+
+        class _Token:
+            cancelled = False
+
+        token = _Token()
+        c, clock = _parking_client([
+            [_FakeResp(429, headers={"Retry-After": "60"}),
+             _FakeResp(429, headers={"Retry-After": "60"})],
+            [_FakeResp(200, {"ok": 1})],
+        ])
+        with patch("sources.time.sleep"):
+            c.get_json("http://x")          # parks every lane
+        real_sleep = c._sleep
+
+        def sleep_then_cancel(seconds):
+            real_sleep(seconds)
+            token.cancelled = True
+        c._sleep = sleep_then_cancel
+        before = clock.t
+        with cancel_scope(token):
+            self.assertIsNone(c.get_json("http://y"))
+        self.assertEqual(c._pool._lanes[1].session.calls, 0)
+        # Woke within one poll step of being cancelled, not at the park's end.
+        self.assertLessEqual(clock.t - before, 0.25)
+
+    def test_a_throttle_answered_to_a_cancelled_caller_still_parks(self):
+        from sources._lanes import cancel_scope
+
+        class _Token:
+            cancelled = True
+
+        c, clock = _parking_client([
+            [_FakeResp(429, headers={"Retry-After": "60"})],
+            [_FakeResp(200, {"ok": 1})],
+        ])
+        start = clock.t
+        # Cancelled only after the lane is borrowed and the GET is sent.
+        lane0 = c._pool._lanes[0].session
+        token = _Token()
+        token.cancelled = False
+        orig_get = lane0.get
+
+        def get_then_cancel(*a, **kw):
+            resp = orig_get(*a, **kw)
+            token.cancelled = True
+            return resp
+        lane0.get = get_then_cancel
+        with cancel_scope(token):
+            self.assertIsNone(c.get_json("http://x"))
+        self.assertEqual(c.get_json("http://y"), {"ok": 1})
+        self.assertGreaterEqual(c._pool._lanes[1].session.sent_at[0], start + 60)
+
+    def test_discogs_parks_every_lane(self):
+        from sources.discogs import DiscogsClient
+        c = DiscogsClient("", "ua", proxy_url="http://p:1",
+                          rate_limit_profile="proxy", proxy_ip_count=3)
+        self.assertTrue(c._park_on_throttle)

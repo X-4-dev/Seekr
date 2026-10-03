@@ -256,6 +256,12 @@ class DiscogsClient(BaseClient):
             "default_headers": (
                 {"Authorization": f"Discogs token={token}"} if token else None
             ),
+            # Discogs's second limiter keys on IP + User-Agent, not on the
+            # exit alone: on 2026-10-03 it answered 429 with Retry-After
+            # 300+ across the exits at once (a durations run took 26
+            # throttles in its first two minutes). One lane's 429 therefore
+            # holds every lane, so none keeps sending into the block.
+            "park_on_throttle": True,
         }
         if connect_timeout is not None:
             kwargs["connect_timeout"] = connect_timeout

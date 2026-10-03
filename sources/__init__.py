@@ -209,6 +209,18 @@ class RemoteArtistMeta:
     bio: Optional[str] = None     # plain-text biography
 
 
+def _retry_after_seconds(resp) -> int:
+    """A throttle response's Retry-After, in seconds: 60 when absent or
+    unparseable, clamped to [0, MAX_RETRY_AFTER] -- a negative value would
+    make time.sleep raise, and an oversized one would park a lane for its
+    whole duration."""
+    try:
+        wait = int(resp.headers.get("Retry-After", "60"))
+    except ValueError:
+        wait = 60
+    return max(0, min(wait, MAX_RETRY_AFTER))
+
+
 class BaseClient:
     """Shared HTTP plumbing: retries, per-lane pooling, structured GET with
     rate limiting. Owns a LanePool of N lanes (N = proxy IP count when
@@ -228,6 +240,7 @@ class BaseClient:
         source_name: Optional[str] = None,
         throttle_statuses: Iterable[int] = (429,),
         lane_wait: Optional[float] = DEFAULT_LANE_WAIT,
+        park_on_throttle: bool = False,
     ):
         # Short tag prefixed to every log line so a 429/timeout/HTTP error in
         # the shared container logs names its source instead of leaving the
@@ -266,6 +279,18 @@ class BaseClient:
         # notably a plain 403, which for most APIs is a real authorization
         # error that retrying would only waste calls on.
         self._throttle_statuses = frozenset(throttle_statuses)
+
+        # A throttle on ANY lane parks EVERY lane until its Retry-After is
+        # out, instead of only the lane that drew it. For a source whose
+        # limiter is not per exit IP: Discogs's second limiter keys on IP +
+        # User-Agent and answered 429 (Retry-After 300+) across the exits at
+        # once (2026-10-03), so the other lanes only kept sending into the
+        # block. _parked_until is a _now() reading, under _rate_limit_lock;
+        # _now/_sleep are attributes so tests can drive a fake clock.
+        self._park_on_throttle = park_on_throttle
+        self._parked_until = 0.0
+        self._now = time.monotonic
+        self._sleep = time.sleep
 
         # Each lane gets its OWN session (one pinned connection) and its OWN
         # rate limiter (built fresh from the factory), so per-lane throttling
@@ -321,6 +346,26 @@ class BaseClient:
         with self._rate_limit_lock:
             self.rate_limit_hits += 1
             return self.rate_limit_hits
+
+    def _park(self, seconds: float) -> None:
+        """Hold every lane for `seconds` from now (park_on_throttle). Only
+        ever extends a park: a shorter Retry-After never cuts one short."""
+        with self._rate_limit_lock:
+            self._parked_until = max(self._parked_until, self._now() + seconds)
+
+    def _wait_out_park(self) -> bool:
+        """Sleep until no park is in force. Wakes every 0.25s to check
+        cancelled(), like CancellableRetry's backoff, and re-reads the park
+        each time, so a throttle another lane draws meanwhile extends this
+        wait. Returns False if the caller was cancelled while waiting."""
+        while True:
+            if cancelled():
+                return False
+            with self._rate_limit_lock:
+                left = self._parked_until - self._now()
+            if left <= 0:
+                return True
+            self._sleep(min(left, 0.25))
 
     def get_json(
         self,
@@ -428,6 +473,9 @@ class BaseClient:
             # will read.
             if cancelled():
                 return None, None
+            if self._park_on_throttle and not self._wait_out_park():
+                self._record_pacing(time.monotonic() - waited_from)
+                return None, None
             lane.limiter.acquire()
             self._record_pacing(time.monotonic() - waited_from)
             if cancelled():
@@ -483,26 +531,33 @@ class BaseClient:
             if resp.status_code in self._throttle_statuses and cancelled():
                 # Do not sit out a Retry-After (up to MAX_RETRY_AFTER, with
                 # the lane held) for an answer nobody will read. Still a
-                # throttle the server sent, so it is still counted.
+                # throttle the server sent, so it is still counted -- and
+                # still parks the other lanes.
                 self._record_rate_limit()
+                if self._park_on_throttle:
+                    self._park(_retry_after_seconds(resp))
                 return None, resp.status_code
             if resp.status_code in self._throttle_statuses:
                 hits = self._record_rate_limit()
-                retry_after = resp.headers.get("Retry-After", "60")
-                try:
-                    wait = int(retry_after)
-                except ValueError:
-                    wait = 60
-                # Clamp: a negative value would make time.sleep raise, and an
-                # oversized one would park this lane for its whole duration.
-                wait = max(0, min(wait, MAX_RETRY_AFTER))
-                log.warning(
-                    "[%s] rate limited on %s, sleeping %ss (HTTP %d, "
-                    "throttle #%d this run)",
-                    self.source_name, url, wait, resp.status_code, hits,
-                )
-                time.sleep(wait)
-                if cancelled():
+                wait = _retry_after_seconds(resp)
+                if self._park_on_throttle:
+                    self._park(wait)
+                    log.warning(
+                        "[%s] rate limited on %s, parking all %d lanes for "
+                        "%ss (HTTP %d, throttle #%d this run)",
+                        self.source_name, url, self.lane_count, wait,
+                        resp.status_code, hits,
+                    )
+                    waited = self._wait_out_park()
+                else:
+                    log.warning(
+                        "[%s] rate limited on %s, sleeping %ss (HTTP %d, "
+                        "throttle #%d this run)",
+                        self.source_name, url, wait, resp.status_code, hits,
+                    )
+                    time.sleep(wait)
+                    waited = not cancelled()
+                if not waited:
                     # Abandoned during the wait: do not spend the retry.
                     return None, resp.status_code
                 try:
@@ -515,6 +570,11 @@ class BaseClient:
                 except requests.RequestException as exc:
                     log.error("[%s] GET %s retry failed: %s", self.source_name, url, exc)
                     return None, None
+                if (self._park_on_throttle
+                        and resp.status_code in self._throttle_statuses):
+                    # Still blocked: renew the park so no lane sends into
+                    # the block, then fall through to the failure below.
+                    self._park(_retry_after_seconds(resp))
 
             if rate_limit_header:
                 lane.limiter.update_from_headers(resp.headers.get(rate_limit_header))
