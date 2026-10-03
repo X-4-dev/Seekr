@@ -93,7 +93,12 @@ TAGS_BATCH = 50
 # X-RateLimit-Reset-In under 10 — 30 requests per ~10 s window. The window
 # here is what the limiter sleeps when the budget hits zero; at the
 # RateLimiter default of 60 it parked a lane six times longer than LB asks.
-_LB_FLOOR = 0.25
+#
+# The floor is the gap between call STARTS (RateLimiter.acquire), so 0.25
+# meant exactly 4/s on a busy lane -- over the 3/s window, spending it before
+# the remaining-calls header could slow anything down. 0.35 is 1/3 s with the
+# 5% margin the Discogs and MusicBrainz floors carry: 2.86/s per lane.
+_LB_FLOOR = 0.35
 _LB_WINDOW_SECONDS = 10
 _RATE_PROFILE = dict(
     min_sleep=_LB_FLOOR, max_sleep=2.0, headroom=5,

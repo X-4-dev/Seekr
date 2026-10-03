@@ -12,11 +12,15 @@ override in db.upsert_albums.
 from __future__ import annotations
 
 import logging
+import queue
 import re
-from typing import Iterator, Mapping, Optional
+import threading
+from concurrent.futures import Future
+from typing import Callable, Hashable, Iterable, Iterator, Mapping, Optional
 
 from matching import album_key, normalize_title
 
+from ._lanes import cancel_scope
 from .lookupcache import cached_lookup
 
 from . import (
@@ -82,7 +86,13 @@ class DiscogsError(RuntimeError):
 #
 # Consequence worth stating because it has been proposed twice: a SECOND
 # Discogs API key buys zero throughput. Only more exit IPs do, linearly.
-_DISCOGS_PER_IP_FLOOR = 1.0
+#
+# 1.05, not 1.0: since 2026-10-03 the limiter keeps the floor as the gap
+# between call starts (it used to sleep it in front of each call, so a lane
+# never got near it). A busy lane now sends exactly one call per floor, and
+# 1.0 would sit ON the 60/min ceiling; 1.05 is ~57/min, with the
+# remaining-calls header as the backstop.
+_DISCOGS_PER_IP_FLOOR = 1.05
 
 # Rate limiter profiles. 'default' = single-IP citizen mode (one lane).
 # 'proxy' = one lane per upstream IP (lane_count = PROXY_IP_COUNT), each lane a
@@ -90,12 +100,108 @@ _DISCOGS_PER_IP_FLOOR = 1.0
 # one exit IP behind a connection-bound sticky proxy, per-lane throttling caps
 # each IP directly — no division by IP count, and the aggregate is naturally
 # (1 / per-IP-floor) * IP count.
-_RATE_PROFILE_DEFAULT = dict(min_sleep=1.0, max_sleep=5.0, headroom=10)
+_RATE_PROFILE_DEFAULT = dict(
+    min_sleep=_DISCOGS_PER_IP_FLOOR, max_sleep=5.0, headroom=10,
+)
 
 # Per-lane = per-IP: one lane owns one IP, so it runs at the raw per-IP floor.
 _RATE_PROFILE_PER_LANE = dict(
     min_sleep=_DISCOGS_PER_IP_FLOOR, max_sleep=5.0, headroom=10,
 )
+
+# Releases per /artists/{id}/releases page. Discogs documents 100 as the
+# maximum but serves 500 (measured 2026-10-03), and an uncached page costs
+# time in proportion to the artist's WHOLE catalogue, barely to the page
+# size: Duke Ellington 16 s for 100 items, 17.3 s for 500. A large artist's
+# listing is therefore pages x that cost, and 500 makes it a fifth as many.
+_LISTING_PER_PAGE = 500
+
+# Most pages of ONE artist's listing in flight at once, whatever the lane
+# count. MEASURED 2026-10-03 through the 13-IP proxy: all 13 lanes on one
+# mega-artist made Discogs answer 502 "Discogs is unavailable right now" on
+# page after page, through every urllib3 retry, and the listing failed for
+# Beethoven, Mozart and Handel alike -- the per-artist query is what Discogs
+# runs out of time on, so piling onto one artist overloads it however many
+# IPs ask. At 2, 3, 4 and 6 pages at once (Brahms, Tchaikovsky, Chopin,
+# Beatles, Elvis, Sinatra) there were no 502s at all. Different artists'
+# pages in parallel are fine: prod's 13-lane full sync saw none.
+_MAX_PAGE_WORKERS = 3
+
+# Most per-master format lookups (/releases/{main_release}) of ONE artist in
+# flight at once. These are cheap, distinct records (~0.35 s each through the
+# proxy), unlike the listing pages, so the limit is fairness: one artist's
+# first sync must not take every lane from the other workers' listings.
+_MAX_DETAIL_WORKERS = 4
+
+
+class _Prefetch:
+    """Fetches keys on worker threads, one Future per key.
+
+    Workers take keys in the order given, so the one the consumer needs next
+    is always the first to start. Every request still goes through the
+    client's lane pool, which caps what is in flight at the lane count.
+
+    Cancelling sets a plain attribute rather than an Event: it is done from
+    a generator's `finally`, which the GC may run on a thread that already
+    holds a lock (see _listing_pages). Workers run inside a cancel_scope on
+    this object, so once it is set they take no more keys, skip a request
+    they have not yet sent and stop retrying the one they are on (see
+    sources._lanes.cancel_scope). Only a response already on its way is
+    waited out.
+    """
+
+    def __init__(self, fetch: Callable[[Hashable], Optional[dict]],
+                 keys: Iterable[Hashable], workers: int, name: str):
+        self.cancelled = False
+        self._futures: dict[Hashable, Future] = {k: Future() for k in keys}
+        self._todo: "queue.SimpleQueue[Hashable]" = queue.SimpleQueue()
+        for k in self._futures:
+            self._todo.put(k)
+        for i in range(workers):
+            threading.Thread(
+                target=self._run, args=(fetch,), daemon=True,
+                name=f"discogs-{name}-{i}",
+            ).start()
+
+    def _run(self, fetch: Callable[[Hashable], Optional[dict]]) -> None:
+        with cancel_scope(self):
+            while not self.cancelled:
+                try:
+                    key = self._todo.get_nowait()
+                except queue.Empty:
+                    return
+                future = self._futures[key]
+                future.set_running_or_notify_cancel()
+                try:
+                    future.set_result(fetch(key))
+                except BaseException as exc:
+                    future.set_exception(exc)
+
+    def __contains__(self, key: Hashable) -> bool:
+        return key in self._futures
+
+    def result(self, key: Hashable) -> Optional[dict]:
+        """The key's answer, waiting for it; re-raises what its fetch raised.
+        A key outside the prefetched set is the caller's to fetch."""
+        return self._futures[key].result()
+
+
+class _OneByOne:
+    """_Prefetch's interface with no threads: each key is fetched when it is
+    asked for, on the caller's thread. Used when concurrency is off or would
+    be a single worker anyway."""
+
+    def __init__(self, fetch: Callable[[Hashable], Optional[dict]],
+                 keys: Iterable[Hashable]):
+        self.cancelled = False
+        self._fetch = fetch
+        self._keys = set(keys)
+
+    def __contains__(self, key: Hashable) -> bool:
+        return key in self._keys
+
+    def result(self, key: Hashable) -> Optional[dict]:
+        return self._fetch(key)
 
 
 def _barcode_matches(requested: str, found: Optional[str]) -> bool:
@@ -352,6 +458,7 @@ class DiscogsClient(BaseClient):
     def list_albums(
         self, artist_id: int, *, classify: bool = True,
         known_types: Optional[Mapping[str, str]] = None,
+        concurrent: bool = True,
     ) -> Iterator[tuple[RemoteAlbum, Optional[int]]]:
         """
         Yield (album, master_id) tuples for an artist's releases.
@@ -392,6 +499,12 @@ class DiscogsClient(BaseClient):
         from the map: their `format` string types them for free and is more
         current than anything stored.
 
+        `concurrent` (default on) fetches pages 2..N a few at a time once
+        the consumer reads past page 1 (see _listing_pages), and a page's
+        master lookups a few at a time when the consumer reaches that page.
+        Callers that stop early -- the bounded title probes, which islice --
+        pass False, so stopping never leaves fetches in flight.
+
         Raises DiscogsError on HTTP/transport failure (including a failure
         partway through pagination) so a dropped request can't silently
         truncate the discography and let sync_artist stamp synced_at. A
@@ -409,105 +522,192 @@ class DiscogsClient(BaseClient):
         A 404 at page > 1 still raises — page 1 answered, so the artist
         exists and the 404 is a truncated read.
         """
-        page = 1
-        while True:
+        known = known_types or {}
+        for data in self._listing_pages(artist_id, concurrent=concurrent):
+            items = [
+                item for item in data.get("releases") or []
+                if item.get("role") in (None, "Main")
+                and item.get("type") in ("master", "release")
+            ]
+            # One /releases lookup per master this page needs typed: a
+            # master carries no format data anywhere but its release page.
+            lookups = [
+                item["main_release"] for item in items
+                if item.get("type") == "master"
+                and item.get("main_release")
+                and not known.get(album_key(item.get("title", "Unknown")))
+            ] if classify else []
+            details = self._lookups(
+                lookups, lambda rid: self.get(f"/releases/{rid}"),
+                limit=_MAX_DETAIL_WORKERS if concurrent else 1,
+                name="releases",
+            )
             try:
-                data = self.get_strict(
-                    f"/artists/{artist_id}/releases",
-                    params={
-                        "sort": "year",
-                        "sort_order": "asc",
-                        "per_page": 100,
-                        "page": page,
-                    },
-                )
-            except SourceUnavailable as exc:
-                raise DiscogsError(
-                    f"Discogs /artists/{artist_id}/releases request failed "
-                    f"at page={page}: {exc}"
-                ) from exc
-            if data is None:
-                # A 404, and only a 404 — get_strict raises for everything
-                # else. On page 1 that is Discogs answering: there is no such
-                # artist, so the catalogue is empty rather than unread.
-                if page == 1:
-                    log.info(
-                        "[discogs] artist %s does not exist (404) — empty "
-                        "catalogue, not an outage", artist_id,
+                yield from self._albums_from(items, known, details)
+            finally:
+                details.cancelled = True
+
+    def _albums_from(
+        self, items: list[dict], known: Mapping[str, str], details,
+    ) -> Iterator[tuple[RemoteAlbum, Optional[int]]]:
+        """list_albums' yield for one page's kept items; `details` serves
+        each master's /releases lookup (a _Prefetch or _OneByOne)."""
+        for item in items:
+            item_type = item.get("type")
+            item_id = item.get("id")
+            year = item.get("year") or None
+            if year is not None and not (1900 <= year <= 2100):
+                year = None
+
+            is_master = item_type == "master"
+            release_id = item.get("main_release") if is_master else item_id
+            title = item.get("title", "Unknown")
+
+            stored = known.get(album_key(title))
+            if is_master and stored:
+                release_type = stored
+            else:
+                # Masters carry no format data anywhere but their release
+                # page; standalone releases already carry `format`. A
+                # master the lookups skipped (classify=False, or no
+                # main_release) is typed from the listing alone.
+                detail = None
+                if is_master and release_id and release_id in details:
+                    detail = details.result(release_id)
+                release_type = self._classify_release(item, detail)
+
+            yield (
+                RemoteAlbum(
+                    title=title,
+                    year=year,
+                    release_type=release_type,
+                    thumb=item.get("thumb"),
+                    source_album_id=str(release_id) if release_id else None,
+                ),
+                item_id if is_master else None,
+            )
+
+    def _listing_page(self, artist_id: int, page: int) -> Optional[dict]:
+        """One /artists/{id}/releases page: the body, or None for a 404.
+        Anything else that is not an answer raises DiscogsError."""
+        try:
+            return self.get_strict(
+                f"/artists/{artist_id}/releases",
+                params={
+                    "sort": "year",
+                    "sort_order": "asc",
+                    "per_page": _LISTING_PER_PAGE,
+                    "page": page,
+                },
+            )
+        except SourceUnavailable as exc:
+            raise DiscogsError(
+                f"Discogs /artists/{artist_id}/releases request failed "
+                f"at page={page}: {exc}"
+            ) from exc
+
+    @staticmethod
+    def _page_count(artist_id: int, page: int, data: dict) -> Optional[int]:
+        """The page count a listing page reports, or None for an empty page
+        that reports none.
+
+        The page count is what tells "that was everything" apart from "that
+        was page 1 of 9". Treating a missing count as 1 would end pagination
+        here: the discography would be truncated to this page, nothing would
+        raise, and sync would stamp synced_at on the truncated result. An
+        absent or non-numeric count means we cannot know, so fail loudly like
+        a dropped request. An empty page has nothing to truncate, so a
+        missing count there is not evidence of a lost discography -- it stays
+        on the "artist has no releases" path rather than blocking synced_at
+        forever on an artist that legitimately has none.
+        """
+        pagination = data.get("pagination")
+        pages = pagination.get("pages") if isinstance(pagination, dict) else None
+        if isinstance(pages, int) and not isinstance(pages, bool):
+            return pages
+        if not (data.get("releases") or []):
+            return None
+        raise DiscogsError(
+            f"Discogs /artists/{artist_id}/releases response at "
+            f"page={page} has no usable pagination.pages ({pages!r}) "
+            f"-- cannot tell a complete listing from a truncated one"
+        )
+
+    def _listing_pages(self, artist_id: int, *,
+                       concurrent: bool) -> Iterator[dict]:
+        """Every listing page of one artist, in page order.
+
+        Page 1 is fetched alone: it is the only one most artists have, and
+        it says how many there are. Once the consumer reads past it, pages
+        2..N are fetched on up to _MAX_PAGE_WORKERS threads (fewer with fewer
+        lanes; see _Prefetch) and still yielded in order. An uncached page
+        costs time in proportion to the artist's WHOLE catalogue (measured 2026-10-03: Duke Ellington
+        16 s a page, Zappa 3.5 s), so fetched one after another a mega-artist
+        held a single lane for hours -- the last 2h53m of prod's 10h39m full
+        sync was Mozart alone -- while the other lanes idled. A few pages
+        at once, not all the lanes: see _MAX_PAGE_WORKERS for what more did.
+
+        Each page's own count still decides whether there is a next one,
+        exactly as when pages were fetched one by one: a catalogue that
+        shrank mid-read ends early (prefetched pages past the end are
+        discarded) and one that grew is read on to its new end.
+        """
+        data = self._listing_page(artist_id, 1)
+        if data is None:
+            # A 404, and only a 404 -- _listing_page raises for everything
+            # else. On page 1 that is Discogs answering: there is no such
+            # artist, so the catalogue is empty rather than unread.
+            log.info(
+                "[discogs] artist %s does not exist (404) — empty "
+                "catalogue, not an outage", artist_id,
+            )
+            return
+        pages = self._page_count(artist_id, 1, data)
+        yield data
+        if pages is None or pages <= 1:
+            return
+
+        prefetch = self._lookups(
+            range(2, pages + 1), lambda p: self._listing_page(artist_id, p),
+            limit=_MAX_PAGE_WORKERS if concurrent else 1, name="pages",
+        )
+        try:
+            page = 2
+            while page <= pages:
+                data = (prefetch.result(page) if page in prefetch
+                        else self._listing_page(artist_id, page))
+                if data is None:
+                    # Page 1 answered, so the artist DOES exist. A 404 after
+                    # that cannot mean "no such artist"; it is a read that
+                    # stopped partway, and returning here would yield a
+                    # truncated discography as though it were complete.
+                    raise DiscogsError(
+                        f"Discogs /artists/{artist_id}/releases returned 404 "
+                        f"at page={page} after page 1 answered — truncated "
+                        f"read, not a missing artist"
                     )
+                reported = self._page_count(artist_id, page, data)
+                yield data
+                if reported is None or page >= reported:
                     return
-                # Page 1 answered, so the artist DOES exist. A 404 after that
-                # cannot mean "no such artist"; it is a read that stopped
-                # partway, and returning here would yield a truncated
-                # discography as though it were complete.
-                raise DiscogsError(
-                    f"Discogs /artists/{artist_id}/releases returned 404 at "
-                    f"page={page} after page 1 answered — truncated read, "
-                    f"not a missing artist"
-                )
+                pages = reported
+                page += 1
+        finally:
+            # Lock-free on purpose: this runs when the consumer stops early,
+            # and for an abandoned generator the GC runs it on whatever
+            # thread happens to allocate -- possibly one holding a lock.
+            prefetch.cancelled = True
 
-            releases = data.get("releases") or []
-            for item in releases:
-                if item.get("role") not in (None, "Main"):
-                    continue
-                item_type = item.get("type")
-                if item_type not in ("master", "release"):
-                    continue
-
-                item_id = item.get("id")
-                year = item.get("year") or None
-                if year is not None and not (1900 <= year <= 2100):
-                    year = None
-
-                is_master = item_type == "master"
-                release_id = item.get("main_release") if is_master else item_id
-                title = item.get("title", "Unknown")
-
-                stored = (known_types or {}).get(album_key(title))
-                if is_master and stored:
-                    release_type = stored
-                else:
-                    # Masters carry no format data anywhere but their release
-                    # page; standalone releases already carry `format`.
-                    detail = None
-                    if classify and is_master and release_id:
-                        detail = self.get(f"/releases/{release_id}")
-                    release_type = self._classify_release(item, detail)
-
-                yield (
-                    RemoteAlbum(
-                        title=title,
-                        year=year,
-                        release_type=release_type,
-                        thumb=item.get("thumb"),
-                        source_album_id=str(release_id) if release_id else None,
-                    ),
-                    item_id if is_master else None,
-                )
-
-            # The page count is what tells "that was everything" apart from
-            # "that was page 1 of 9". Treating a missing count as 1 would end
-            # pagination here: the discography would be truncated to this page,
-            # nothing would raise, and sync would stamp synced_at on the
-            # truncated result. An absent or non-numeric count means we cannot
-            # know, so fail loudly like a dropped request.
-            pagination = data.get("pagination")
-            pages = pagination.get("pages") if isinstance(pagination, dict) else None
-            if not isinstance(pages, int) or isinstance(pages, bool):
-                # An empty page has nothing to truncate, so a missing count
-                # there is not evidence of a lost discography — keep it on the
-                # "artist has no releases" path rather than blocking synced_at
-                # forever on an artist that legitimately has none.
-                if not releases:
-                    return
-                raise DiscogsError(
-                    f"Discogs /artists/{artist_id}/releases response at "
-                    f"page={page} has no usable pagination.pages ({pages!r}) "
-                    f"— cannot tell a complete listing from a truncated one"
-                )
-            if page >= pages:
-                return
-            page += 1
+    def _lookups(self, keys, fetch, *, limit: int, name: str):
+        """A _Prefetch over `keys` on up to `limit` workers (never more than
+        there are lanes), or a _OneByOne when that comes to one worker. A
+        single-lane client therefore fetches lazily on the caller's thread,
+        exactly as before concurrency existed."""
+        keys = list(dict.fromkeys(keys))
+        workers = min(len(keys), self.lane_count, limit)
+        if workers > 1:
+            return _Prefetch(fetch, keys, workers, name)
+        return _OneByOne(fetch, keys)
 
     # ------------------------------------------------------------------
     # Track fetching

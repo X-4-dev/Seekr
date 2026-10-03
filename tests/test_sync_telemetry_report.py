@@ -61,6 +61,42 @@ class ReportTest(unittest.TestCase):
         self.assertIn("Mozart", top)
         self.assertNotIn("Small", top)
 
+    def test_a_durations_run_reports_what_it_filled_and_its_rate(self):
+        recs = [dict(r) for r in RECORDS]
+        recs[0] = dict(recs[0], params={"track_scope": "missing",
+                                        "fill_durations": True,
+                                        "durations_only": True})
+        recs[1] = dict(recs[1], durations=7, durations_unreachable=1)
+        recs[2] = dict(recs[2], durations=3, durations_unreachable=0)
+        out = self._run([json.dumps(r) for r in recs])
+        # 4 album tasks over 120 s.
+        self.assertIn("10 track durations filled; 1 album(s) left unstamped "
+                      "for a source outage; 4 album tasks = 0.0/s", out)
+
+    def test_a_pipeline_run_counts_its_albums_apart_from_the_album_pool(self):
+        recs = [dict(r) for r in RECORDS]
+        recs[0] = dict(recs[0], params={"track_scope": "missing",
+                                        "fill_durations": True})
+        recs[1] = dict(recs[1], durations=7, durations_unreachable=0,
+                       dur_tasks=200, dur_queued_s=400.0, dur_run_s=100.0)
+        recs[2] = dict(recs[2], durations=3, durations_unreachable=0,
+                       dur_tasks=40, dur_queued_s=80.0, dur_run_s=20.0)
+        recs[3] = dict(recs[3], stage_queues={"deezer": 900, "musicbrainz": 10})
+        recs[4] = dict(recs[4], stage_queues={"deezer": 100, "musicbrainz": 0})
+        out = self._run([json.dumps(r) for r in recs])
+        # The rate is the pipeline's 240 albums over 120 s, not the pool's 4.
+        self.assertIn("240 album tasks = 2.0/s", out)
+        self.assertIn("album tasks  4", out)  # the album pool, unchanged
+        pipe = out.split("Duration pipeline")[1]
+        self.assertIn("albums       240: queued 8m00s", pipe)
+        self.assertIn("deezer       stage queue median 900, p95 900, max 900", pipe)
+        # The pacing table's queue column counts the stages too: 30 + 910.
+        self.assertIn("   940  ", out.split("Source pacing")[1])
+
+    def test_a_plain_sync_has_no_durations_line(self):
+        out = self._run([json.dumps(r) for r in RECORDS])
+        self.assertNotIn("durations filled", out)
+
     def test_a_torn_last_line_and_no_end_record_are_reported(self):
         lines = [json.dumps(r) for r in RECORDS[:-1]] + ['{"t": "artist", "na']
         out = self._run(lines, "--top", "1")

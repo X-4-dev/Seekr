@@ -78,14 +78,16 @@ _DEEZER_THROTTLE_STATUSES = (429, 403)
 
 # Per-IP floor: Deezer documents ~50 req/5sec = 10 req/sec PER IP. Probe
 # results suggest the real ceiling is higher but we stay close to docs to
-# avoid surprises. 0.1s per-IP keeps us at ~10/sec/IP.
-_DEEZER_PER_IP_FLOOR = 0.1
+# avoid surprises. 0.12s per-IP is ~8.3/sec/IP: since 2026-10-03 the limiter
+# keeps the floor as the gap between call starts, so a busy lane sends
+# exactly one call per floor, and 0.1 would sit ON the ceiling that Deezer's
+# edge enforces with an opaque 403.
+_DEEZER_PER_IP_FLOOR = 0.12
 
 # DIRECT mode's per-IP spacing: 0.125s = 8 req/sec, a fifth under the
-# published ceiling. The proxied floor sits exactly ON 10 req/sec with
-# nothing left over, which is fine when a lane owns its IP outright and
-# wrong here -- every lane leaves by the one local IP, and the same address
-# also serves the artwork cache's own fetches.
+# published ceiling. More margin than the proxied floor, because every
+# lane leaves by the one local IP, and the same address also serves the
+# artwork cache's own fetches.
 _DEEZER_DIRECT_IP_FLOOR = 0.125
 
 # Lanes in direct mode. Concurrency still buys throughput once the budget is

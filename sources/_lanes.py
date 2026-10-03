@@ -37,6 +37,7 @@ from typing import Iterator, Optional
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import MaxRetryError
 from urllib3.util.retry import Retry
 
 # Ceiling on how long a 429's Retry-After can make us sleep. The sleep holds
@@ -111,15 +112,25 @@ class RateLimiter:
                 self._remaining_at = None
 
             if self._remaining is not None and self._remaining <= 0:
-                sleep_for = self._window_seconds + 5
+                backoff = self._window_seconds + 5
             elif self._remaining is not None and self._remaining < self._headroom:
                 # Linearly scale sleep as we approach the limit
                 scale = 1 - (self._remaining / self._headroom)
-                sleep_for = max(self._min_sleep, self._max_sleep * scale)
+                backoff = max(self._min_sleep, self._max_sleep * scale)
             else:
-                sleep_for = self._min_sleep
+                backoff = None
 
-            wake_at = max(now + sleep_for, self._next_call_at)
+            # The floor is a minimum GAP between call starts, not a sleep in
+            # front of every call. A lane is held for the whole request, so
+            # sleeping the floor from NOW made a busy lane send one call per
+            # floor + response time -- with Discogs' multi-second listing
+            # pages, under half the rate the floor allows. Header pressure
+            # still sleeps from now: it says the server's window is nearly
+            # spent, however long ago the last call went.
+            if backoff is None:
+                wake_at = max(now, self._next_call_at)
+            else:
+                wake_at = max(now + backoff, self._next_call_at)
             self._next_call_at = wake_at + self._min_sleep
             wait = wake_at - now
 
@@ -201,6 +212,85 @@ class LanePool:
             lane.session.close()
 
 
+_scope = threading.local()
+
+
+def cancelled() -> bool:
+    """Whether the calling thread's work has been abandoned (cancel_scope)."""
+    token = getattr(_scope, "token", None)
+    return token is not None and bool(getattr(token, "cancelled", False))
+
+
+@contextmanager
+def cancel_scope(token) -> Iterator[None]:
+    """Run the block with `token` -- anything with a `cancelled` attribute --
+    as this thread's cancellation token.
+
+    Once the token reads cancelled, BaseClient skips any GET it has not yet
+    sent and CancellableRetry stops retrying, so a worker fetching for a
+    consumer that has gone away stops within a fraction of a second instead
+    of riding out the whole retry budget (minutes, under default_retry) on
+    a lane other work is waiting for. A request already on the wire still
+    runs to its answer: nothing here can interrupt a socket read.
+    """
+    previous = getattr(_scope, "token", None)
+    _scope.token = token
+    try:
+        yield
+    finally:
+        _scope.token = previous
+
+
+class RequestCancelled(Exception):
+    """The caller abandoned this request (see cancel_scope)."""
+
+
+class CancellableRetry(Retry):
+    """Retry that gives up as soon as the calling thread's work is cancelled.
+
+    Checked before each retry and throughout each backoff sleep -- the sleep
+    is sliced, because a backoff can be 64 s. Without a cancel_scope it is
+    exactly Retry.
+    """
+
+    _SLICE = 0.25
+
+    # 429 is NOT retried here. urllib3 retries any status in this set that
+    # carries Retry-After, sleeping it out uncapped with the lane held, up to
+    # `total` times -- and the 429 never reaches BaseClient, whose throttle
+    # path clamps the wait (MAX_RETRY_AFTER), retries once, logs it and
+    # counts it. MEASURED 2026-10-03: Discogs answered 429 + Retry-After 392
+    # on most proxy exits; all 13 lanes slept in here, the durations run
+    # stalled with 1,933 albums queued, and the telemetry read "0 429s".
+    RETRY_AFTER_STATUS_CODES = frozenset({413, 503})
+
+    def _stop(self, url=None, pool=None):
+        raise MaxRetryError(pool, url or "", RequestCancelled("abandoned"))
+
+    def increment(self, method=None, url=None, *args, **kwargs):
+        if cancelled():
+            self._stop(url, kwargs.get("_pool"))
+        return super().increment(method, url, *args, **kwargs)
+
+    def sleep(self, response=None):
+        seconds = None
+        if self.respect_retry_after_header and response:
+            seconds = self.get_retry_after(response)
+        if not seconds:
+            seconds = self.get_backoff_time()
+        # Same ceiling BaseClient puts on a 429's Retry-After: a server's
+        # header must not be able to park a lane for longer.
+        seconds = min(seconds, MAX_RETRY_AFTER)
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            if cancelled():
+                self._stop()
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            time.sleep(min(left, self._SLICE))
+
+
 def default_retry() -> Retry:
     """Seekr's sync retry policy: patient, because nothing is waiting on it.
 
@@ -208,7 +298,7 @@ def default_retry() -> Retry:
     (0.5+1+2+4+8+16+32+64). That is correct for a background sync and WRONG for
     anything serving an interactive client -- see bounded_retry().
     """
-    return Retry(
+    return CancellableRetry(
         # total caps ALL retry types combined (connect + read + status).
         # Keep it high enough that a flurry of mixed failures doesn't
         # exhaust the budget before legitimate retries can succeed.

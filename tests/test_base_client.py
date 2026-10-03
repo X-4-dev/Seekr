@@ -235,12 +235,41 @@ class RateLimiterTest(unittest.TestCase):
         rl.update_from_headers("nan")
         self.assertIsNone(rl._remaining)
 
-    def test_acquire_sleeps_min_when_no_info(self):
-        rl = RateLimiter(min_sleep=0.01, max_sleep=1.0)
+    def _clocked(self, rl, at):
+        """acquire() at monotonic time `at`; returns the seconds it slept."""
         with patch("sources.time.sleep") as slept, \
-             patch("sources.time.monotonic", return_value=0.0):
+             patch("sources.time.monotonic", return_value=at):
             rl.acquire()
-        slept.assert_called_once()
+        return slept.call_args.args[0] if slept.called else 0.0
+
+    def test_first_call_does_not_sleep(self):
+        # The floor is a gap BETWEEN calls; with no previous call there is
+        # nothing to keep a gap from.
+        rl = RateLimiter(min_sleep=1.0, max_sleep=5.0)
+        self.assertEqual(self._clocked(rl, 100.0), 0.0)
+
+    def test_back_to_back_calls_are_spaced_by_the_floor(self):
+        rl = RateLimiter(min_sleep=1.0, max_sleep=5.0)
+        self._clocked(rl, 100.0)
+        self.assertAlmostEqual(self._clocked(rl, 100.0), 1.0)
+
+    def test_floor_counts_from_the_previous_call_not_from_now(self):
+        # A lane is held for the whole request. Sleeping the floor from NOW
+        # made a lane whose response took r seconds send one call per
+        # floor + r; the next call may go once the floor has passed since
+        # the previous one started.
+        rl = RateLimiter(min_sleep=1.0, max_sleep=5.0)
+        self._clocked(rl, 100.0)
+        self.assertAlmostEqual(self._clocked(rl, 100.6), 0.4)  # r = 0.6
+        self.assertEqual(self._clocked(rl, 104.0), 0.0)        # r = 2.9
+
+    def test_header_backoff_still_sleeps_from_now(self):
+        # Header pressure says the server's window is nearly spent, however
+        # long ago the lane's last call went.
+        rl = RateLimiter(min_sleep=1.0, max_sleep=5.0, headroom=10)
+        self._clocked(rl, 100.0)
+        rl._remaining = 5  # set directly: never expires (see _remaining_at)
+        self.assertAlmostEqual(self._clocked(rl, 200.0), 2.5)
 
     def test_acquire_long_sleep_when_exhausted(self):
         rl = RateLimiter(min_sleep=0.01, max_sleep=1.0, window_seconds=60)

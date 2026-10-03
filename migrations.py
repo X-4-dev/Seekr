@@ -2179,6 +2179,52 @@ def _m049_title_triggers_skip_unchanged(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m050_new_source_id_clears_checked_stamps(conn: sqlite3.Connection) -> None:
+    """A new source id on an album clears its "every source answered" stamps.
+
+    durations_checked_at (m043) and tracks_checked_at (m048) each record that
+    the sources were asked about an album and this was their answer, and keep
+    it off the work list for 30 days. Both answers were given by the sources
+    the album had ids for AT THE TIME. An id that arrives later -- an artist
+    newly linked to MusicBrainz, a Deezer id resolved by title, a Discogs
+    master found by a later listing -- names a source that was never asked,
+    so the stamp no longer describes the album. Since 2026-10-03 a tracklist
+    fetch stamps durations_checked_at too, which made this common: a sync
+    that fetched the tracks before the album's MusicBrainz id existed parked
+    it for 30 days.
+
+    A trigger rather than code in each writer: four paths write these ids
+    (db.upsert_albums' conflict arm and its COALESCE update,
+    update_album_source_id, set_album_release_group_id), and any new one
+    would have to remember. Fires only on a value that is new and not NULL,
+    so the upsert re-writing an unchanged id costs nothing. The body updates
+    neither id column, so it cannot fire itself.
+    """
+    conn.executescript(
+        """
+        DROP TRIGGER IF EXISTS albums_new_source_id_clears_checked;
+        CREATE TRIGGER albums_new_source_id_clears_checked
+        AFTER UPDATE OF discogs_master_id, discogs_release_id,
+                        mb_release_group_id, deezer_album_id ON albums
+        WHEN (new.discogs_master_id IS NOT NULL
+              AND new.discogs_master_id IS NOT old.discogs_master_id)
+          OR (new.discogs_release_id IS NOT NULL
+              AND new.discogs_release_id IS NOT old.discogs_release_id)
+          OR (new.mb_release_group_id IS NOT NULL
+              AND new.mb_release_group_id IS NOT old.mb_release_group_id)
+          OR (new.deezer_album_id IS NOT NULL
+              AND new.deezer_album_id IS NOT old.deezer_album_id)
+        BEGIN
+            UPDATE albums
+               SET durations_checked_at = NULL, tracks_checked_at = NULL
+             WHERE id = new.id
+               AND (durations_checked_at IS NOT NULL
+                    OR tracks_checked_at IS NOT NULL);
+        END;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -2234,6 +2280,8 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("048_album_tracks_checked_at", _m048_album_tracks_checked_at, False),
     ("049_title_triggers_skip_unchanged", _m049_title_triggers_skip_unchanged,
      False),
+    ("050_new_source_id_clears_checked_stamps",
+     _m050_new_source_id_clears_checked_stamps, False),
 ]
 
 

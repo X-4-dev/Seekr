@@ -17,8 +17,10 @@
         artist{{ '' if summary.artists == 1 else 's' }} in {{ summary.duration_text }}
         <span class="muted">(finished {{ summary.finished_at }})</span>.</p>
       <ul class="results">
+        {% if not (params and params.durations_only) %}
         <li class="result"><span class="rname">Albums synced</span><strong>{{ summary.albums }}</strong></li>
         <li class="result"><span class="rname">Track listings fetched</span><strong>{{ summary.tracks }}</strong></li>
+        {% endif %}
         {% if params and params.fill_durations %}
         <li class="result"><span class="rname">Track durations filled</span><strong>{{ summary.durations or 0 }}</strong></li>
         {% if summary.durations_unreachable %}
@@ -34,7 +36,8 @@
         {%- if params.skip %}Skipped artists synced within {{ params.skip }}{% else %}No skip window{% endif %}
         {%- if params.prefix %} &middot; prefix &ldquo;{{ params.prefix }}&rdquo;{% endif %}
         &middot; tracks: {{ params.tracks }}
-        {%- if params.fill_durations %} &middot; fill durations{% endif %}</p>
+        {%- if params.durations_only %} &middot; durations only
+        {%- elif params.fill_durations %} &middot; fill durations{% endif %}</p>
       {% endif %}
       {% if summary.errors %}
       <details>

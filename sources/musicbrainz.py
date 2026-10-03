@@ -1,8 +1,8 @@
 """
 MusicBrainz source client.
 
-MB has a strict 1 req/sec limit. We respect this with a min_sleep of 1.0
-in the rate limiter, and use long-form User-Agent headers per their TOS.
+MB has a strict 1 req/sec limit. We respect this with a 1.05s gap between
+calls in the rate limiter, and use long-form User-Agent headers per their TOS.
 """
 
 from __future__ import annotations
@@ -77,14 +77,18 @@ _SECONDARY_MAP = {
 # aggregate rate by spreading requests across N IPs. (The probe showed MB
 # was being generous in practice — sustained ~160/min per IP — but we don't
 # need to push it.)
-_MB_PER_IP_FLOOR = 1.0
+#
+# 1.05, not 1.0: the limiter keeps the floor as the gap between call starts
+# (since 2026-10-03), so a busy lane sends exactly one call per floor, and MB
+# answers anything over 1/s with 503s.
+_MB_PER_IP_FLOOR = 1.05
 
 # Rate limiter profiles. 'default' = single-IP citizen mode (one lane).
 # 'proxy' = one lane per upstream IP (lane_count = PROXY_IP_COUNT), each lane a
 # persistent connection throttled at the per-IP floor. A lane pins to one exit
 # IP behind a connection-bound sticky proxy, so there is no division by IP
 # count — per-lane throttling caps each IP directly.
-_RATE_PROFILE_DEFAULT = dict(min_sleep=1.0, max_sleep=2.0, headroom=0)
+_RATE_PROFILE_DEFAULT = dict(min_sleep=_MB_PER_IP_FLOOR, max_sleep=2.0, headroom=0)
 _RATE_PROFILE_PER_LANE = dict(min_sleep=_MB_PER_IP_FLOOR, max_sleep=2.0, headroom=0)
 # Talking to the local forwarder, not musicbrainz.org. Lookups and browses are
 # served from local Postgres, so the per-IP floor no longer applies -- it exists

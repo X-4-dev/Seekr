@@ -654,10 +654,11 @@ SECTIONS = (
         "title": "Source rate limits",
         "vars": (
             Setting(
-                "RATE_FLOOR_DEEZER", KIND_PLAIN, "0.2, or 0.1 per proxy lane",
-                "Seconds between Deezer calls on one lane. Deezer publishes "
-                "50 requests/5s per IP, so 0.1 sits exactly ON that ceiling "
-                "with nothing left for a co-tenant; raise it to buy headroom. "
+                "RATE_FLOOR_DEEZER", KIND_PLAIN, "0.2, or 0.12 per proxy lane",
+                "Seconds between the starts of Deezer calls on one lane. "
+                "Deezer publishes 50 requests/5s per IP, so 0.1 would sit "
+                "exactly ON that ceiling; the 0.12 default leaves a little "
+                "for a co-tenant, and raising it buys more headroom. "
                 "A 403 from api.deezer.com is that ceiling being enforced. "
                 "Applies immediately on save — no restart.",
                 editable=True, value_type="float",
@@ -676,17 +677,19 @@ SECTIONS = (
                 min_value=0.0, exclusive_min=True, max_value=60.0,
             ),
             Setting(
-                "RATE_FLOOR_DISCOGS", KIND_PLAIN, "1.0",
-                "Seconds between Discogs calls on one lane. Discogs allows 60 "
-                "requests/minute per IP -- and per IP is the whole story: a "
-                "second token buys nothing. Applies immediately on save.",
+                "RATE_FLOOR_DISCOGS", KIND_PLAIN, "1.05",
+                "Seconds between the starts of Discogs calls on one lane. "
+                "Discogs allows 60 requests/minute per IP -- and per IP is "
+                "the whole story: a second token buys nothing. 1.0 would sit "
+                "exactly on that ceiling. Applies immediately on save.",
                 editable=True, value_type="float",
                 min_value=0.0, exclusive_min=True, max_value=60.0,
             ),
             Setting(
-                "RATE_FLOOR_MUSICBRAINZ", KIND_PLAIN, "1.0",
-                "Seconds between calls to musicbrainz.org on one lane. The "
-                "published limit is 1 request/second per IP. Ignored when "
+                "RATE_FLOOR_MUSICBRAINZ", KIND_PLAIN, "1.05",
+                "Seconds between the starts of calls to musicbrainz.org on "
+                "one lane. The published limit is 1 request/second per IP, "
+                "so 1.0 would sit exactly on it. Ignored when "
                 "MUSICBRAINZ_API_BASE points at a mirror -- see "
                 "RATE_FLOOR_MUSICBRAINZ_LOCAL. Applies immediately on save.",
                 editable=True, value_type="float",
@@ -714,8 +717,10 @@ SECTIONS = (
                 min_value=0.0, exclusive_min=True, max_value=60.0,
             ),
             Setting(
-                "RATE_FLOOR_LISTENBRAINZ", KIND_PLAIN, "0.25",
-                "Seconds between ListenBrainz calls on one lane. LB also "
+                "RATE_FLOOR_LISTENBRAINZ", KIND_PLAIN, "0.35",
+                "Seconds between ListenBrainz calls on one lane. LB allows "
+                "30 requests per ~10 s per IP (3/s), so below 0.334 a busy "
+                "lane spends the window faster than it refills. LB also "
                 "signals headroom through X-RateLimit-* headers, which back "
                 "off on their own above this floor. Applies immediately on save.",
                 editable=True, value_type="float",

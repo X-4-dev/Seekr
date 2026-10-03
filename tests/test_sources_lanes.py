@@ -16,7 +16,10 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
+
+from urllib3.exceptions import MaxRetryError
 
 import sync
 from sources import (
@@ -29,6 +32,13 @@ from sources import (
     RateLimiter,
     _parse_exit_ip,
     probe_exit_ips,
+)
+from sources._lanes import (
+    CancellableRetry,
+    RequestCancelled,
+    cancel_scope,
+    cancelled,
+    default_retry,
 )
 from sources.deezer import DeezerClient
 from sources.discogs import DiscogsClient
@@ -149,16 +159,16 @@ class LaneCountTest(unittest.TestCase):
     def test_default_mode_single_lane_citizen_floor(self):
         dg = DiscogsClient("t", "ua")
         self.assertEqual(len(dg._pool._lanes), 1)
-        self.assertEqual(self._floor(dg), 1.0)
+        self.assertEqual(self._floor(dg), 1.05)
         dz = DeezerClient("t", "ua")
         self.assertEqual(len(dz._pool._lanes), 1)
-        self.assertEqual(self._floor(dz), 0.2)  # citizen 0.2, not per-IP 0.1
+        self.assertEqual(self._floor(dz), 0.2)  # citizen 0.2, not per-IP 0.12
 
     def test_proxy_mode_n_lanes_at_per_ip_floor(self):
         for cls, floor in (
-            (DiscogsClient, 1.0),
-            (MusicBrainzClient, 1.0),
-            (DeezerClient, 0.1),  # per-IP floor, lower than the 0.2 citizen rate
+            (DiscogsClient, 1.05),
+            (MusicBrainzClient, 1.05),
+            (DeezerClient, 0.12),  # per-IP floor, lower than the 0.2 citizen rate
         ):
             c = cls("t", "ua", **self.PROXY)
             self.assertEqual(len(c._pool._lanes), 6, cls.__name__)
@@ -176,7 +186,7 @@ class LaneCountTest(unittest.TestCase):
         # would be a ban vector, so the client must stay single-lane.
         c = DiscogsClient("t", "ua", rate_limit_profile="proxy", proxy_ip_count=6)
         self.assertEqual(len(c._pool._lanes), 1)
-        self.assertEqual(self._floor(c), 1.0)
+        self.assertEqual(self._floor(c), 1.05)
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +248,7 @@ class DeezerDirectRouteTest(unittest.TestCase):
         dz = self._client(**self.PROXY)
         self.assertFalse(dz.direct)
         self.assertEqual(len(dz._pool.lanes), 12)
-        self.assertEqual(self._floors(dz), {0.1})
+        self.assertEqual(self._floors(dz), {0.12})
 
     def test_a_configured_direct_floor_is_a_per_ip_rate(self):
         # The knob an operator can reason about is Deezer's published per-IP
@@ -456,9 +466,10 @@ class RateFloorTest(unittest.TestCase):
     """
 
     def test_set_min_sleep_changes_pacing(self):
-        # Two acquires at a 0.05 floor must cost >= 0.10, not >= 0.05:
-        # the looser bound is satisfied by only ONE of the two pacing, so it
-        # would still pass if the new floor were applied once and then lost.
+        # Three back-to-back acquires at a 0.05 floor must cost >= 0.10, not
+        # >= 0.05: the floor is a gap between calls, so the first goes at
+        # once and the next two are each spaced by it. The looser bound would
+        # still pass if the new floor were applied once and then lost.
         # time.sleep never returns early, so the sum is a hard lower bound.
         limiter = RateLimiter(min_sleep=0.0, max_sleep=0.0)
         limiter.acquire()
@@ -466,7 +477,24 @@ class RateFloorTest(unittest.TestCase):
         started = time.monotonic()
         limiter.acquire()
         limiter.acquire()
+        limiter.acquire()
         self.assertGreaterEqual(time.monotonic() - started, 0.1)
+
+    def test_a_busy_lane_makes_one_call_per_max_of_floor_and_response(self):
+        # A lane is held for the whole request (acquire, then the GET). With
+        # the floor slept from NOW, a lane whose responses take as long as
+        # the floor ran at HALF the floor's rate: one call per floor + r.
+        # Measured 2026-10-03: Discogs listing pages take 3-17 s against a
+        # 1 s floor. Here floor = r = 0.2 s: 8 calls cost ~1.6 s, not the
+        # ~3.2 s the old rule took; the upper bound sits between the two.
+        limiter = RateLimiter(min_sleep=0.2, max_sleep=0.2)
+        started = time.monotonic()
+        for _ in range(8):
+            limiter.acquire()
+            time.sleep(0.2)  # the response, with the lane still held
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, 1.6)
+        self.assertLess(elapsed, 2.8)
 
     def test_min_sleep_is_readable(self):
         limiter = RateLimiter(min_sleep=0.2, max_sleep=1.0)
@@ -527,6 +555,192 @@ class RateFloorTest(unittest.TestCase):
         finally:
             client.close()
 
+
+# ---------------------------------------------------------------------------
+# Cancellation: abandoned work stops instead of riding out its retries
+# ---------------------------------------------------------------------------
+
+
+class _Token:
+    def __init__(self, cancelled=False):
+        self.cancelled = cancelled
+
+
+class _CountingSession:
+    def __init__(self):
+        self.calls = 0
+
+    def get(self, *args, **kwargs):
+        self.calls += 1
+        return FakeResp(200)
+
+    def close(self):
+        pass
+
+
+class _Always502(BaseHTTPRequestHandler):
+    hits = 0
+
+    def do_GET(self):
+        type(self).hits += 1
+        body = b'{"message": "Discogs is unavailable right now."}'
+        self.send_response(502)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class CancellationTest(unittest.TestCase):
+    def test_without_a_scope_the_retry_is_plain_retry(self):
+        retry = default_retry()
+        self.assertIsInstance(retry, CancellableRetry)
+        nxt = retry.increment("GET", "/x", error=OSError("boom"))
+        self.assertEqual(nxt.total, retry.total - 1)
+        self.assertIs(type(nxt), CancellableRetry)
+
+    def test_a_cancelled_scope_stops_retrying(self):
+        with cancel_scope(_Token(cancelled=True)):
+            with self.assertRaises(MaxRetryError) as caught:
+                default_retry().increment("GET", "/x", error=OSError("boom"))
+        self.assertIsInstance(caught.exception.reason, RequestCancelled)
+
+    def test_cancelling_wakes_a_long_backoff(self):
+        # default_retry's backoff reaches 64 s; an abandoned request must not
+        # sit it out holding the lane.
+        token = _Token()
+        retry = default_retry().new(backoff_factor=10.0)
+        for _ in range(3):
+            retry = retry.increment("GET", "/x", error=OSError("boom"))
+        threading.Timer(0.2, lambda: setattr(token, "cancelled", True)).start()
+        started = time.monotonic()
+        with cancel_scope(token):
+            with self.assertRaises(MaxRetryError):
+                retry.sleep()
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_the_scope_is_per_thread_and_restored(self):
+        token = _Token(cancelled=True)
+        seen = []
+        with cancel_scope(token):
+            t = threading.Thread(target=lambda: seen.append(cancelled()))
+            t.start()
+            t.join()
+            self.assertTrue(cancelled())
+        self.assertFalse(cancelled())
+        self.assertEqual(seen, [False])
+
+    def test_a_cancelled_caller_sends_no_request(self):
+        session = _CountingSession()
+        client = BaseClient(user_agent="ua", rate_limiter_factory=_zero_limiter)
+        client._pool._lanes[0].session = session
+        with cancel_scope(_Token(cancelled=True)):
+            self.assertIsNone(client.get_json("http://example.invalid/x"))
+        self.assertEqual(session.calls, 0)
+        self.assertIsNotNone(client.get_json("http://example.invalid/x"))
+        self.assertEqual(session.calls, 1)
+
+    def test_a_cancelled_caller_does_not_wait_out_the_limiter(self):
+        # Work abandoned while it queued for a lane gives the lane back at
+        # once, rather than sleeping the floor for a request it will not send.
+        client = BaseClient(
+            user_agent="ua",
+            rate_limiter_factory=lambda: RateLimiter(min_sleep=5.0, max_sleep=5.0),
+        )
+        client._pool._lanes[0].session = _CountingSession()
+        client.get_json("http://example.invalid/x")  # next call due in 5 s
+        started = time.monotonic()
+        with cancel_scope(_Token(cancelled=True)):
+            self.assertIsNone(client.get_json("http://example.invalid/x"))
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_a_429_reaches_the_client_instead_of_urllib3(self):
+        # MEASURED 2026-10-03: Discogs answered 429 + Retry-After 392 on most
+        # proxy exits. urllib3 retried that itself -- 392 s a time, uncapped,
+        # up to 8 times, lane held -- all 13 lanes stalled, and the 429 never
+        # reached BaseClient, so the run's telemetry read "0 429s".
+        class _ThrottleOnce(BaseHTTPRequestHandler):
+            hits = 0
+
+            def do_GET(self):
+                type(self).hits += 1
+                if type(self).hits == 1:
+                    self.send_response(429)
+                    self.send_header("Retry-After", "1")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _ThrottleOnce)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        client = BaseClient(user_agent="ua", rate_limiter_factory=_zero_limiter)
+        try:
+            body = client.get_json(f"http://127.0.0.1:{srv.server_address[1]}/x")
+        finally:
+            srv.shutdown()
+            client.close()
+        self.assertEqual(body, {"ok": True})
+        self.assertEqual(client.rate_limit_hits, 1)  # seen, logged, counted
+        self.assertEqual(_ThrottleOnce.hits, 2)      # one retry, not urllib3's
+
+    def test_a_retry_after_urllib3_still_honours_is_capped(self):
+        from urllib3.response import HTTPResponse
+        resp = HTTPResponse(body=b"", status=503, headers={"Retry-After": "9999"},
+                            preload_content=False)
+        retry = default_retry().increment("GET", "/x", response=resp)
+        # On a thread, so a regression fails the test instead of sleeping
+        # 9999 s inside it.
+        done = threading.Event()
+
+        def nap():
+            retry.sleep(resp)
+            done.set()
+
+        with patch("sources._lanes.MAX_RETRY_AFTER", 0.3):
+            threading.Thread(target=nap, daemon=True).start()
+            self.assertTrue(done.wait(1.5), "Retry-After was not capped")
+
+    def test_an_abandoned_request_stops_hitting_a_failing_server(self):
+        # Real HTTP, real urllib3 retries: a server answering 502 forever is
+        # retried with backoff (0.5, 1, 2, 4 ... s). Before cancellation
+        # existed an abandoned worker went on doing that for minutes.
+        _Always502.hits = 0
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Always502)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}/x"
+        client = BaseClient(user_agent="ua", rate_limiter_factory=_zero_limiter)
+        token = _Token()
+        done = threading.Event()
+
+        def worker():
+            with cancel_scope(token):
+                client.get_json(url)
+            done.set()
+
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+            time.sleep(1.0)  # into the backoff ladder
+            self.assertGreaterEqual(_Always502.hits, 2)
+            token.cancelled = True
+            self.assertTrue(done.wait(1.5), "worker kept retrying")
+            settled = _Always502.hits
+            time.sleep(1.0)
+            self.assertEqual(_Always502.hits, settled)
+        finally:
+            srv.shutdown()
+            client.close()
 
 if __name__ == "__main__":
     unittest.main()

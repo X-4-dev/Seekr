@@ -25,7 +25,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, NamedTuple
@@ -372,6 +372,13 @@ class SyncReport:
     pool_tasks: int = 0
     pool_queued_s: float = 0.0
     pool_run_s: float = 0.0
+    # The same for albums whose durations went through the _DurationPipeline:
+    # one task per album, its queue time summed over the source stages it
+    # waited in. Kept apart from pool_*, which in a full sync count the
+    # track fetches.
+    dur_tasks: int = 0
+    dur_queued_s: float = 0.0
+    dur_run_s: float = 0.0
     art_fetched: int = 0
 
 
@@ -538,6 +545,7 @@ def _fetch_tracks_for_album(
     album: dict,
     artist: dict,
     deezer_catalog: Optional[dict[str, int]],
+    outages: Optional[list[str]] = None,
 ) -> Optional[list[RemoteTrack]]:
     """
     Try each source in TRACK_SOURCE_PRIORITY order until one returns tracks.
@@ -547,22 +555,88 @@ def _fetch_tracks_for_album(
     again as donors.
 
     Side effects: stores any newly resolved source IDs (deezer_album_id,
-    mb_release_group_id) on the album row.
+    mb_release_group_id) on the album row, and stamps durations_checked_at
+    when the durations were borrowed with every source answering (see
+    _borrow_and_stamp).
+
+    Each source is asked strictly, so one that did not answer is told apart
+    from one with no tracklist. Either way the next source is tried, as
+    before; the difference is only whether the durations stamp may be
+    written. `outages`, when given, receives the sources that did not
+    answer: with it empty and no tracks, every source answered "no
+    tracklist" (see _fetch_one_album_tracks).
     """
     asked: list[str] = []
+    if outages is None:
+        outages = []
     for source_name in _source_order(sources, db, "TRACK_SOURCE_PRIORITY"):
-        tracks = _fetch_tracks_from_source(
-            sources, db, album, source_name, deezer_catalog)
+        try:
+            tracks = _fetch_tracks_from_source(
+                sources, db, album, source_name, deezer_catalog, strict=True)
+        except SourceUnavailable:
+            log.info("track fetch: %s did not answer for album %s; trying "
+                     "the next source", source_name, album.get("id"))
+            outages.append(source_name)
+            tracks = None
+        except Exception:
+            # Not an outage report but a failure in our own handling (a bad
+            # id, a DB error): still move on, but keep the traceback.
+            log.warning("track fetch: %s failed for album %s; trying the "
+                        "next source", source_name, album.get("id"),
+                        exc_info=True)
+            outages.append(source_name)
+            tracks = None
         if tracks:
             if any(t.duration_s is None for t in tracks):
-                tracks = _borrow_durations(
-                    sources, db, album, tracks,
+                tracks = _borrow_and_stamp(
+                    sources, db, album, artist, tracks,
                     _duration_donors(sources, db, [*asked, source_name]),
-                    deezer_catalog)
+                    deezer_catalog, outages)
             return tracks
         asked.append(source_name)
 
     return None
+
+
+def _borrow_and_stamp(
+    sources: SourceRegistry,
+    db: Database,
+    album: dict,
+    artist: dict,
+    tracks: list[RemoteTrack],
+    donors: list[str],
+    deezer_catalog: Optional[dict[str, int]],
+    outages: list[str],
+) -> list[RemoteTrack]:
+    """_borrow_durations for a tracklist being fetched, then the stamp the
+    duration backfill would write: durations_checked_at, when every source
+    answered.
+
+    Without the stamp, a freshly fetched tracklist that no source could
+    complete stayed eligible for the backfill and the full sync's
+    fill_durations, which asked every source again for an answer they had
+    just given. With it, the album waits DURATION_RECHECK_DAYS like one the
+    backfill checked.
+
+    `outages` carries the sources that already failed while the tracklist
+    itself was being looked for: a source that was down then was never
+    asked as a donor either, so no stamp. Deezer counts as down when the
+    artist's catalog -- the only way to resolve a Deezer id by title --
+    could not be built for an album without one (as in
+    _confirm_no_tracklist).
+    """
+    outages = list(outages)
+    filled = _borrow_durations(sources, db, album, tracks, donors,
+                               deezer_catalog, outages=outages)
+    # Any enabled Deezer, not just a Deezer still among the donors: one
+    # placed ahead of the winner in TRACK_SOURCE_PRIORITY was "asked" for
+    # the tracklist with no id and no catalog -- no request -- and so is
+    # excluded from the donors without ever having been consulted.
+    deezer_unconsulted = ("deezer" in sources.ordered_sources()
+                          and _deezer_unconsulted(album, artist, deezer_catalog))
+    if not outages and not deezer_unconsulted and album.get("id") is not None:
+        db.mark_durations_checked(album["id"])
+    return filled
 
 
 def _source_order(sources: SourceRegistry, db: Database,
@@ -698,16 +772,36 @@ def _backfill_album(
     days-long full-library fill, would park every album it touched for 30
     days with nothing filled -- a failure recorded as a verdict.
     """
-    stored = db.get_album_track_rows(album["id"])
-    ours = [RemoteTrack(r["medium_number"], r["position"], r["title"], r["duration_s"])
-            for r in stored]
-    filled = 0
+    ours = _stored_tracklist(db, album)
+    borrowed = None
     outages: list[str] = []
-    if ours and any(t.duration_s is None for t in ours):
+    if _has_gaps(ours):
         borrowed = _borrow_durations(
             sources, db, album, ours,
             _source_order(sources, db, "DURATION_SOURCE_PRIORITY"), None,
             outages=outages)
+    return _finish_backfill(db, album, ours, borrowed, outages)
+
+
+def _stored_tracklist(db: Database, album: dict) -> list[RemoteTrack]:
+    return [RemoteTrack(r["medium_number"], r["position"], r["title"], r["duration_s"])
+            for r in db.get_album_track_rows(album["id"])]
+
+
+def _has_gaps(tracks: list[RemoteTrack]) -> bool:
+    """A non-empty tracklist with at least one track lacking a duration."""
+    return bool(tracks) and any(t.duration_s is None for t in tracks)
+
+
+def _finish_backfill(
+    db: Database, album: dict, ours: list[RemoteTrack],
+    borrowed: Optional[list[RemoteTrack]], outages: list[str],
+) -> tuple[int, bool]:
+    """The end of _backfill_album: write the durations `borrowed` (None when
+    no source was asked) gained over the stored `ours`, and stamp
+    durations_checked_at unless a source failed. Returns as _backfill_album."""
+    filled = 0
+    if borrowed is not None:
         fills = [(b.medium_number, b.position, b.duration_s)
                  for o, b in zip(_in_order(ours), borrowed)
                  if o.duration_s is None and b.duration_s is not None]
@@ -715,6 +809,164 @@ def _backfill_album(
     if not outages:
         db.mark_durations_checked(album["id"])
     return filled, not outages
+
+
+def _sends_a_request(album: dict, source_name: str) -> bool:
+    """Whether _fetch_tracks_from_source, given no Deezer catalog, would ask
+    `source_name` anything about `album`. Without the id it asks by, it
+    returns None with no request -- the "no tracklist" answer, which
+    _borrow_durations skips. Must stay in step with that function; a source
+    it does not know is assumed to send one."""
+    if source_name == "deezer":
+        return bool(album.get("deezer_album_id"))
+    if source_name == "discogs":
+        return bool(album.get("discogs_master_id") or album.get("discogs_release_id"))
+    if source_name == "musicbrainz":
+        return bool(album.get("mb_release_group_id"))
+    return True
+
+
+# Threads per lane in a source's stage of the _DurationPipeline. A lane is a
+# connection; a second thread per lane has the next request ready while the
+# first one's response or limiter floor is pending, so a lane never idles
+# waiting for a thread. More only adds threads parked in the lane queue.
+_PIPELINE_THREADS_PER_LANE = 2
+
+
+@dataclasses.dataclass
+class _DurationJob:
+    """One album on its way through the _DurationPipeline."""
+    album: dict
+    ours: list[RemoteTrack]        # the stored tracklist, as read
+    filled: list[RemoteTrack]      # ours plus what donors have lent so far
+    donors: list[str]              # sources still to ask, in order
+    done: Future
+    report: Optional[SyncReport]
+    outages: list[str] = dataclasses.field(default_factory=list)
+    enqueued: float = 0.0
+    queued_s: float = 0.0
+    run_s: float = 0.0
+
+
+class _DurationPipeline:
+    """The duration fill with one worker pool PER SOURCE, for every
+    sync_all_artists run that fills durations (durations-only, or a full sync
+    with fill_durations).
+
+    Through the shared album pool, each album took one thread for its whole
+    fill and asked its donors one after another (_backfill_album). When one
+    source was at its budget, the pool's threads piled up behind it and the
+    other sources idled. MEASURED 2026-10-03 on the test stack: in the minutes
+    Deezer held its 8/s budget the mirror fell to 220-734 requests/min, and
+    reached 520-1,350/min in the others -- neither stayed saturated, and the
+    run levelled off at ~15 albums/s whatever the worker count.
+
+    Here an album is a job that moves between the sources' pools: it waits
+    in the queue of the donor it needs next, holding no thread, so a
+    saturated source accumulates queued jobs while the others keep working.
+    Each pool has _PIPELINE_THREADS_PER_LANE threads per lane of its client.
+    In a full sync the album pool's track fetches use the same clients: the
+    lanes still cap the requests in flight and each lane's limiter its rate,
+    so the extra threads only wait for a lane, they add no load.
+
+    Same rules as _backfill_album, which this splits into stages: the same
+    donor order (DURATION_SOURCE_PRIORITY, read when the album starts), one
+    donor at a time through _borrow_durations (so `_aligned` decides, and a
+    donor that fails is an outage), the next donor asked only while gaps
+    remain, and _finish_backfill's write and outage-aware stamp. A donor
+    that would send no request (_sends_a_request) is passed over without
+    queueing, exactly as _borrow_durations would skip its None.
+    """
+
+    def __init__(self, sources: SourceRegistry, db: Database) -> None:
+        self._sources = sources
+        self._db = db
+        self._pools: dict[str, ThreadPoolExecutor] = {}
+        self._lock = threading.Lock()
+
+    def _pool(self, source_name: str) -> ThreadPoolExecutor:
+        with self._lock:
+            pool = self._pools.get(source_name)
+            if pool is None:
+                client = getattr(self._sources, source_name, None)
+                lanes = getattr(client, "lane_count", 1)
+                pool = ThreadPoolExecutor(
+                    max_workers=max(1, lanes) * _PIPELINE_THREADS_PER_LANE,
+                    thread_name_prefix=f"dur-{source_name}")
+                self._pools[source_name] = pool
+            return pool
+
+    def queued(self) -> dict[str, int]:
+        """Jobs waiting for a thread, per source."""
+        with self._lock:
+            pools = dict(self._pools)
+        return {name: pool._work_queue.qsize() for name, pool in pools.items()}
+
+    def submit(self, album: dict, report: Optional[SyncReport] = None) -> Future:
+        """Start `album`'s fill. The future's result is _backfill_album's
+        (tracks filled, every source answered); a failure is logged and
+        reads (0, False), as _fill_artist_durations counts it."""
+        job = _DurationJob(album=album, ours=[], filled=[], donors=[],
+                           done=Future(), report=report)
+        try:
+            job.ours = _stored_tracklist(self._db, album)
+            if _has_gaps(job.ours):
+                job.filled = _in_order(job.ours)
+                # A copy: the job pops donors off as it asks them.
+                job.donors = list(_source_order(
+                    self._sources, self._db, "DURATION_SOURCE_PRIORITY"))
+            self._advance(job)
+        except Exception:
+            self._fail(job)
+        return job.done
+
+    def _advance(self, job: _DurationJob) -> None:
+        """Queue the job on its next donor's pool, or finish it."""
+        while job.donors and _has_gaps(job.filled):
+            donor = job.donors.pop(0)
+            if not _sends_a_request(job.album, donor):
+                continue
+            job.enqueued = time.monotonic()
+            self._pool(donor).submit(self._ask, job, donor)
+            return
+        borrowed = job.filled if _has_gaps(job.ours) else None
+        result = _finish_backfill(self._db, job.album, job.ours, borrowed,
+                                  job.outages)
+        self._record(job)
+        job.done.set_result(result)
+
+    def _ask(self, job: _DurationJob, donor: str) -> None:
+        started = time.monotonic()
+        job.queued_s += started - job.enqueued
+        try:
+            job.filled = _borrow_durations(
+                self._sources, self._db, job.album, job.filled, [donor], None,
+                outages=job.outages)
+            job.run_s += time.monotonic() - started
+            self._advance(job)
+        except Exception:
+            self._fail(job)
+
+    def _fail(self, job: _DurationJob) -> None:
+        log.exception("fill durations failed for album %s", job.album.get("id"))
+        if not job.done.done():
+            self._record(job)
+            job.done.set_result((0, False))
+
+    def _record(self, job: _DurationJob) -> None:
+        """The album as one task in the report's dur_* stats."""
+        if job.report is None:
+            return
+        with _POOL_TIMING_LOCK:
+            job.report.dur_tasks += 1
+            job.report.dur_queued_s += job.queued_s
+            job.report.dur_run_s += job.run_s
+
+    def shutdown(self) -> None:
+        with self._lock:
+            pools = list(self._pools.values())
+        for pool in pools:
+            pool.shutdown(wait=True)
 
 
 def _fill_artist_durations(
@@ -725,6 +977,7 @@ def _fill_artist_durations(
     *,
     executor: Optional[ThreadPoolExecutor] = None,
     report: Optional[SyncReport] = None,
+    pipeline: Optional[_DurationPipeline] = None,
 ) -> tuple[int, int]:
     """The full sync's fill_durations step for one artist. Returns (tracks
     filled, albums left unstamped because a source did not answer).
@@ -735,7 +988,9 @@ def _fill_artist_durations(
     in-place fill (backfill_album_durations) over the artist's albums in
     `track_scope` that have gaps and were not checked within
     DURATION_RECHECK_DAYS. Albums go through the shared album pool when there
-    is one, so the per-source rate limiters bound it like any track fetch. One
+    is one, so the per-source rate limiters bound it like any track fetch --
+    or through `pipeline`'s per-source pools when given (sync_all_artists
+    passes one). One
     album's failure is logged and skipped; it never fails the artist.
     """
     albums = db.albums_needing_durations_for_artist(artist_id, track_scope)
@@ -749,13 +1004,51 @@ def _fill_artist_durations(
             log.exception("fill durations failed for album %s", album.get("id"))
             return 0, False
 
-    if executor is None:
+    if pipeline is not None:
+        results = [f.result() for f in as_completed(
+            [pipeline.submit(a, report) for a in albums])]
+    elif executor is None:
         results = [_one(album) for album in albums]
     else:
         results = [f.result() for f in as_completed(
             [_submit_timed(executor, report, _one, a) for a in albums])]
     return (sum(n for n, _ in results),
             sum(1 for _, answered in results if not answered))
+
+
+def fill_durations_only(
+    sources: SourceRegistry,
+    db: Database,
+    artist: dict,
+    track_scope: str,
+    *,
+    album_executor: Optional[ThreadPoolExecutor] = None,
+    pipeline: Optional[_DurationPipeline] = None,
+) -> SyncReport:
+    """A full sync's durations-only pass for one artist: the fill_durations
+    step and nothing else.
+
+    No metadata, discography listing, album upsert, track fetch, dedupe,
+    artwork or similar-artists work, and synced_at is left alone -- nothing
+    was synced. The fill reads the albums and tracklists already stored and
+    asks each source only by the ids those albums carry, so it needs none of
+    that: in prod's 2026-10-02 full sync, listings were 71% of artist-worker
+    time and artwork 23%, all of it spent again by a sync run just to fill
+    durations.
+
+    Same albums, rules and stamps as fill_durations inside a sync
+    (_fill_artist_durations): albums in `track_scope` with a track lacking a
+    duration, not checked within DURATION_RECHECK_DAYS; stamped only when
+    every source answered. `pipeline`, when given, runs the albums through
+    per-source pools instead of `album_executor` (_DurationPipeline).
+    """
+    report = SyncReport(artist_name=artist["name"])
+    with _phase(report, "durations"):
+        (report.durations_filled,
+         report.durations_unreachable) = _fill_artist_durations(
+            sources, db, artist["id"], track_scope,
+            executor=album_executor, report=report, pipeline=pipeline)
+    return report
 
 
 def backfill_wanted_durations(
@@ -901,10 +1194,11 @@ def _confirm_no_tracklist(
 
     Cost: one extra round per tracklist-less album per recheck window, where
     before it was one round per sync forever. Albums with no source id at
-    all cost no request.
+    all cost no request. _fetch_one_album_tracks calls this only when the
+    fetch met an outage; when every source answered the fetch, its "no
+    tracklist" is the verdict already (_record_no_tracklist).
     """
-    if (deezer_catalog is None and artist.get("deezer_id")
-            and not album.get("deezer_album_id")):
+    if _deezer_unconsulted(album, artist, deezer_catalog):
         return None
     asked: list[str] = []
     for source_name in _source_order(sources, db, "TRACK_SOURCE_PRIORITY"):
@@ -917,17 +1211,37 @@ def _confirm_no_tracklist(
             return None
         if tracks:
             if any(t.duration_s is None for t in tracks):
-                tracks = _borrow_durations(
-                    sources, db, album, tracks,
+                tracks = _borrow_and_stamp(
+                    sources, db, album, artist, tracks,
                     _duration_donors(sources, db, [*asked, source_name]),
-                    deezer_catalog)
+                    deezer_catalog, [])
             return tracks
         asked.append(source_name)
+    _record_no_tracklist(db, album, artist, deezer_catalog)
+    return None
+
+
+def _deezer_unconsulted(album: Mapping, artist: Mapping,
+                        deezer_catalog: Optional[dict[str, int]]) -> bool:
+    """Deezer was never asked about `album`: the artist has a Deezer id,
+    but the album has none and there is no catalog to resolve one by title.
+    An outage, never a verdict."""
+    return bool(deezer_catalog is None and artist.get("deezer_id")
+                and not album.get("deezer_album_id"))
+
+
+def _record_no_tracklist(db: Database, album: Mapping, artist: Mapping,
+                         deezer_catalog: Optional[dict[str, int]]) -> None:
+    """Every source answered and none has a tracklist: stamp
+    tracks_checked_at (m048), so the album leaves the work list and the
+    synced_at completeness check for TRACKS_RECHECK_DAYS -- unless Deezer
+    was never consulted."""
+    if _deezer_unconsulted(album, artist, deezer_catalog):
+        return
     log.info("track check: no source has a tracklist for %r (album %s); "
              "not asking again for %d days", album.get("title"),
              album.get("id"), TRACKS_RECHECK_DAYS)
     db.mark_tracks_checked(album["id"])
-    return None
 
 
 def _fetch_one_album_tracks(
@@ -945,12 +1259,21 @@ def _fetch_one_album_tracks(
     future.result() and break the result tally for the whole artist.
     """
     try:
+        outages: list[str] = []
         tracks = _fetch_tracks_for_album(
-            sources, db, album, artist, deezer_catalog,
+            sources, db, album, artist, deezer_catalog, outages=outages,
         )
-        if not tracks:
+        if not tracks and outages:
+            # A source did not answer: ask every source again, strictly. A
+            # transient miss may answer now; an outage still stamps nothing.
             tracks = _confirm_no_tracklist(
                 sources, db, album, artist, deezer_catalog)
+        elif not tracks:
+            # Every source answered the fetch itself, strictly, with no
+            # tracklist. That IS the verdict: asking them all again (as
+            # before) cost each tracklist-less album a second round,
+            # Discogs' scarce budget included.
+            _record_no_tracklist(db, album, artist, deezer_catalog)
         if not tracks:
             return False
         if not db.save_tracks(album["id"], [x.as_row() for x in tracks]):
@@ -1411,10 +1734,15 @@ def sync_artist(
     track_scope: str = "missing",
     album_executor: Optional[ThreadPoolExecutor] = None,
     fill_durations: bool = False,
+    duration_pipeline: Optional[_DurationPipeline] = None,
 ) -> SyncReport:
     """
     Sync one artist's full discography across all configured sources, then
     optionally fetch tracks for its albums missing them.
+
+    `fill_durations` then fills the durations of the artist's stored
+    tracklists (_fill_artist_durations): through `duration_pipeline` when
+    the caller has one (sync_all_artists does), else `album_executor`.
 
     `track_scope` selects which albums get tracks: "missing" (monitored/
     unowned, the default), "owned", or "all". It only widens what we attempt
@@ -1518,7 +1846,8 @@ def sync_artist(
                 (report.durations_filled,
                  report.durations_unreachable) = _fill_artist_durations(
                     sources, db, artist_id, track_scope,
-                    executor=album_executor, report=report)
+                    executor=album_executor, report=report,
+                    pipeline=duration_pipeline)
 
     # ----- Artwork cache warming -----
     # After the album upserts so new covers are included. Best-effort like
@@ -1568,6 +1897,7 @@ def sync_all_artists(
     skip_synced_within: Optional[timedelta] = None,
     track_scope: str = "missing",
     fill_durations: bool = False,
+    durations_only: bool = False,
 ) -> list[SyncReport]:
     """
     Sync every artist in parallel, bounded by `max_workers` (None resolves
@@ -1581,6 +1911,15 @@ def sync_all_artists(
         than `now - skip_synced_within`. Artists with no synced_at
         (never synced) always pass this filter.
 
+    `durations_only` runs fill_durations_only for each artist instead of
+    sync_artist: only the duration fill, over what is already stored, with
+    no listing and no synced_at stamp, its albums moving through a
+    _DurationPipeline rather than the shared album pool. It ignores
+    skip_synced_within -- a
+    window over synced_at would skip exactly the recently synced artists
+    whose tracklists are the ones to fill; the per-album
+    DURATION_RECHECK_DAYS stamp is what makes a repeat run cheap.
+
     Concurrency has two tiers, both bounded by `max_workers`:
       - The artist pool runs up to `max_workers` artists' discography pulls
         concurrently.
@@ -1589,6 +1928,10 @@ def sync_all_artists(
         through one pool keeps `max_workers` requests in flight regardless of
         how albums cluster — a single prolific artist saturates the proxy
         instead of fetching its albums serially while other IPs idle.
+      - With fill_durations (or durations_only), the duration fill goes
+        through a _DurationPipeline instead: one pool per source, sized to
+        its lanes, so a source at its budget queues albums rather than
+        holding threads the other sources need.
 
     Each request is still serialized by the per-source RateLimiter, so the
     aggregate rate never exceeds the configured per-IP floor × PROXY_IP_COUNT
@@ -1601,6 +1944,12 @@ def sync_all_artists(
     """
     if max_workers is None:
         max_workers = default_parallel_artists(db)
+    if durations_only:
+        fill_durations = True
+        if skip_synced_within is not None:
+            log.info("sync: durations only -- ignoring skip_synced_within=%s",
+                     skip_synced_within)
+            skip_synced_within = None
 
     # The sync only needs id/name/synced_at, so select exactly those: a full
     # SELECT * drags every artist's multi-KB `profile` bio into the dispatch
@@ -1664,28 +2013,44 @@ def sync_all_artists(
         "prefix": name_prefix,
         "skip_synced_within": str(skip_synced_within) if skip_synced_within else None,
         "track_scope": track_scope, "fill_durations": fill_durations,
+        "durations_only": durations_only,
     }
     # The shared album pool is created OUTSIDE (and so outlives) the artist
     # pool: the inner `with` drains every artist task before the album pool
     # shuts down, guaranteeing no album future is left orphaned. No deadlock
     # is possible because album tasks never submit back into either pool.
-    with ThreadPoolExecutor(
+    # The durations pipeline outlives it the same way; its stages submit only
+    # into each other, never into the artist pool, and wait on nothing.
+    pipeline = _DurationPipeline(sources, db) if fill_durations else None
+    with contextlib.ExitStack() as stack, ThreadPoolExecutor(
         max_workers=max_workers, thread_name_prefix="trk",
     ) as album_ex, _SyncTelemetry.open(
         db, sources, album_ex, artists=len(artists), total=total,
-        workers=max_workers, params=run_params,
+        workers=max_workers, params=run_params, pipeline=pipeline,
     ) as telemetry:
+        if pipeline is not None:
+            stack.callback(pipeline.shutdown)
         with ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="sync",
         ) as ex:
-            futures = {
-                ex.submit(
-                    sync_artist, sources, db, a["id"],
-                    track_scope=track_scope, album_executor=album_ex,
-                    fill_durations=fill_durations,
-                ): a
-                for a in artists
-            }
+            if durations_only:
+                futures = {
+                    ex.submit(
+                        fill_durations_only, sources, db, a, track_scope,
+                        pipeline=pipeline,
+                    ): a
+                    for a in artists
+                }
+            else:
+                futures = {
+                    ex.submit(
+                        sync_artist, sources, db, a["id"],
+                        track_scope=track_scope, album_executor=album_ex,
+                        fill_durations=fill_durations,
+                        duration_pipeline=pipeline,
+                    ): a
+                    for a in artists
+                }
             for i, fut in enumerate(as_completed(futures), 1):
                 artist = futures[fut]
                 # Heartbeat: a running 429 tally every N artists, mirroring the
@@ -1712,12 +2077,16 @@ def sync_all_artists(
                         if rep.durations_unreachable:
                             fill += (f" ({rep.durations_unreachable} album(s) "
                                      f"left for a source outage)")
-                    log.info(
-                        "[%d/%d] %s: %d albums, %d tracks%s%s",
-                        i, len(artists), rep.artist_name,
-                        rep.albums_synced, rep.tracks_fetched, fill,
-                        f", errors: {len(rep.errors)}" if rep.errors else "",
-                    )
+                    if durations_only:
+                        log.info("[%d/%d] %s: durations only%s",
+                                 i, len(artists), rep.artist_name, fill)
+                    else:
+                        log.info(
+                            "[%d/%d] %s: %d albums, %d tracks%s%s",
+                            i, len(artists), rep.artist_name,
+                            rep.albums_synced, rep.tracks_fetched, fill,
+                            f", errors: {len(rep.errors)}" if rep.errors else "",
+                        )
                 except Exception:
                     log.exception(
                         "[%d/%d] sync failed: %s",
@@ -1765,8 +2134,10 @@ class _SyncTelemetry:
     telemetry off for the run with one warning; it never fails the sync.
     """
 
-    def __init__(self, path: Optional[Path], sources, album_ex) -> None:
+    def __init__(self, path: Optional[Path], sources, album_ex,
+                 pipeline: Optional[_DurationPipeline] = None) -> None:
         self._path = path
+        self._pipeline = pipeline
         self._file = None
         self._lock = threading.Lock()
         self._sources = sources
@@ -1787,7 +2158,8 @@ class _SyncTelemetry:
 
     @classmethod
     @contextlib.contextmanager
-    def open(cls, db: Database, sources, album_ex, **start_fields):
+    def open(cls, db: Database, sources, album_ex,
+             pipeline: Optional[_DurationPipeline] = None, **start_fields):
         path = None
         try:
             root = Path(db.path).resolve().parent / _TELEMETRY_DIR
@@ -1797,7 +2169,7 @@ class _SyncTelemetry:
         except Exception:
             log.warning("sync telemetry: no usable directory; running without "
                         "it", exc_info=True)
-        tel = cls(path, sources, album_ex)
+        tel = cls(path, sources, album_ex, pipeline)
         if tel._file is not None:
             log.info("sync telemetry: writing %s", path)
             tel._write({"t": "start",
@@ -1837,11 +2209,16 @@ class _SyncTelemetry:
             "t": "artist", "i": i, "id": artist_id, "name": rep.artist_name,
             "albums": rep.albums_synced, "tracks": rep.tracks_fetched,
             "deduped": rep.albums_deduped, "art": rep.art_fetched,
+            "durations": rep.durations_filled,
+            "durations_unreachable": rep.durations_unreachable,
             "errors": len(rep.errors), "error_sample": rep.errors[:3],
             "timings": {k: round(v, 3) for k, v in rep.timings.items()},
             "pool_tasks": rep.pool_tasks,
             "pool_queued_s": round(rep.pool_queued_s, 3),
             "pool_run_s": round(rep.pool_run_s, 3),
+            "dur_tasks": rep.dur_tasks,
+            "dur_queued_s": round(rep.dur_queued_s, 3),
+            "dur_run_s": round(rep.dur_run_s, 3),
         })
 
     def _beat(self) -> None:
@@ -1859,9 +2236,13 @@ class _SyncTelemetry:
                 "429": hits.get(name, 0) - self._last_429.get(name, 0)}
         self._last_pacing, self._last_429 = pacing, hits
         queue = getattr(self._album_ex, "_work_queue", None)
-        self._write({"t": "hb", "done": self._done,
-                     "album_queue": queue.qsize() if queue is not None else None,
-                     "sources": sources})
+        record = {"t": "hb", "done": self._done,
+                  "album_queue": queue.qsize() if queue is not None else None}
+        if self._pipeline is not None:
+            # Albums waiting for a source's duration stage: the queue that
+            # stays up is the source the fill is bound by.
+            record["stage_queues"] = self._pipeline.queued()
+        self._write({**record, "sources": sources})
 
     def finish(self, reports: list[SyncReport]) -> None:
         self._stop.set()
@@ -1873,6 +2254,8 @@ class _SyncTelemetry:
             "t": "end", "artists": len(reports),
             "albums": sum(r.albums_synced for r in reports),
             "tracks": sum(r.tracks_fetched for r in reports),
+            "durations": sum(r.durations_filled for r in reports),
+            "durations_unreachable": sum(r.durations_unreachable for r in reports),
             "errors": sum(len(r.errors) for r in reports),
         })
 
@@ -2136,8 +2519,11 @@ def _anchor_titles(sources, source: str, source_artist_id: str) -> set[str]:
     # per master to type it (see DiscogsClient.list_albums), which would turn
     # this bounded probe into up to _ANCHOR_TITLE_PROBE extra requests on the
     # add path. Source-specific because Deezer's list_albums has no such
-    # parameter — and no such cost.
-    kwargs = {"classify": False} if source == "discogs" else {}
+    # parameter — and no such cost. concurrent=False for the same
+    # reason: islice stops early, and parallel page fetches started past
+    # page 1 would keep lanes busy on pages nobody reads.
+    kwargs = ({"classify": False, "concurrent": False}
+              if source == "discogs" else {})
     try:
         titles = set()
         for item in itertools.islice(
@@ -5330,7 +5716,10 @@ def _catalogue_titles(sources, target_source: str, artist_id, *,
     if client is None:
         # Not a catalogue of zero releases -- a question nobody was asked.
         return None
-    kwargs = {"classify": False} if target_source == "discogs" else {}
+    # concurrent=False: this islices to `cap`, so pages fetched ahead
+    # in parallel would be paid for and never read.
+    kwargs = ({"classify": False, "concurrent": False}
+              if target_source == "discogs" else {})
     # Deezer and Discogs artist ids are integers; MusicBrainz's is a UUID.
     # `int()` on a UUID raises, the except below swallowed it as "the source
     # did not answer", and no request was ever made -- so stage 2b abstained
