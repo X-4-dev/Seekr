@@ -202,6 +202,19 @@ class AccessLogTest(unittest.TestCase):
                 httpd.server_close()
         self.assertNotIn("GET /health", err.getvalue())
 
+    def test_listen_backlog_absorbs_a_burst(self):
+        # socketserver listens with a backlog of 5. Past that the kernel drops
+        # the SYN and the client waits out a 1s+ retransmit: the mirror box
+        # counted 24 ListenOverflows in the forwarder's netns under a load test.
+        from forwarder.app import build_server
+
+        cfg = Config.from_env({"MBF_LISTEN_HOST": "127.0.0.1", "MBF_LISTEN_PORT": "0"})
+        httpd = build_server(cfg, lambda environ, start_response: [])
+        try:
+            self.assertGreaterEqual(httpd.request_queue_size, 128)
+        finally:
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

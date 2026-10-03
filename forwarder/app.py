@@ -295,6 +295,9 @@ class Forwarder:
 
 class _ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
     daemon_threads = True
+    # socketserver's default listen backlog is 5; a burst past that has its SYN
+    # dropped and the client waits out a 1s+ retransmit.
+    request_queue_size = 128
 
     def handle_error(self, request, client_address):
         # A client that went quiet past client_socket_timeout is routine, not

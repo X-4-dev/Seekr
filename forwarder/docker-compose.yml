@@ -44,6 +44,9 @@ services:
       # Searches the mirror's own Solr answers (tools/mb-search-refresh/ loads
       # exactly these indexes). Zero results or an error still go upstream.
       MBF_LOCAL_SEARCH: "release,release-group,artist"
+      # Clients rarely repeat a lookup within the hour (17% hit rate under beets),
+      # and the 12 GB box needs the memory for web workers.
+      MBF_LOOKUP_CACHE_MB: "16"
       MBF_USER_AGENT: "seekr-mb-forwarder/1.0 ( you@example.com )"
 
 networks:
