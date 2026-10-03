@@ -8,7 +8,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/opt/mb-search-refresh/refresh-search-indexes.sh
-# A full reload streams ~10 GB and restores three collections: ~7 min measured.
+# A full reload streams ~10 GB and restores three collections: ~7 min measured,
+# plus ~8.5 min to force-merge them (2026-10-03).
 TimeoutStartSec=2h
 Nice=10
 IOSchedulingClass=idle

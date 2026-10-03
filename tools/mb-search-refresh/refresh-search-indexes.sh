@@ -17,11 +17,19 @@
 #     replicationFactor=8. RESTORE defaults to the backup's value, so on this
 #     single node it is forced to 1 -- and checked afterwards.
 #
+#   * Each restored collection is force-merged to ONE segment. The backups arrive
+#     as 20-24 segments carrying their deleted docs; measured 2026-10-03, merging
+#     cut Solr CPU per search by 50% (artist), 75% (release-group) and 32%
+#     (release), shrank release-group 8.7 -> 4.7 GB, and took ~1 / 3.5 / 4 min.
+#     MusicBrainz's solrconfig drops client optimize requests (its default chain
+#     is ignore-commit-from-client), so a non-default `allow-optimize` chain is
+#     added to the collection's configset first. Clients still get the default.
+#
 # Integrity: curl -f and pipefail catch HTTP errors and truncation; zstd's frame
 # checksum catches corruption. The loaded timestamp is recorded only after every
 # collection restored, so a failed run is simply retried by the next one.
 #
-# Usage: refresh-search-indexes.sh [--force]
+# Usage: refresh-search-indexes.sh [--force | --merge-only]
 
 set -euo pipefail
 
@@ -39,12 +47,52 @@ log() { echo "$(date -u +%FT%TZ) $*"; }
 die() { log "ERROR: $*"; exit 1; }
 in_search() { docker compose -f "$COMPOSE_DIR/docker-compose.yml" exec -T search "$@"; }
 
+segments() {
+    { in_search curl -fsS --max-time 30 "$SOLR/$1/admin/luke?numTerms=0&wt=json" || true; } \
+        | sed -n 's/.*"segmentCount" *: *\([0-9]*\).*/\1/p' | head -1
+}
+
+# Merge collection $1 to one segment (see the header for why and what it costs).
+# A merge that does not finish is logged, not fatal: the restore itself is good.
+force_merge() {
+    local c=$1 cfg conf before
+    conf=$(in_search curl -fsS --max-time 30 "$SOLR/admin/collections?action=CLUSTERSTATUS&collection=$c&wt=json" \
+        | sed -n 's/.*"configName" *: *"\([^"]*\)".*/\1/p' | head -1)
+    [[ -n "$conf" ]] || { log "WARN $c: no configName; not merged"; return 0; }
+    cfg=/tmp/solrconfig-$conf.xml
+    in_search solr zk cp -z localhost:9983 "zk:/configs/$conf/solrconfig.xml" "$cfg" > /dev/null 2>&1 \
+        || { log "WARN $c: cannot read configset $conf; not merged"; return 0; }
+    if ! in_search grep -q 'name="allow-optimize"' "$cfg"; then
+        in_search sed -i 's#</config>#  <!-- mb-search-refresh: non-default chain so a restored, read-only index can be force-merged. -->\n  <updateRequestProcessorChain name="allow-optimize">\n    <processor class="solr.LogUpdateProcessorFactory"/>\n    <processor class="solr.DistributedUpdateProcessorFactory"/>\n    <processor class="solr.RunUpdateProcessorFactory"/>\n  </updateRequestProcessorChain>\n</config>#' "$cfg"
+        in_search grep -q 'name="allow-optimize"' "$cfg" \
+            || { log "WARN $c: could not add the allow-optimize chain; not merged"; return 0; }
+        in_search solr zk cp -z localhost:9983 "$cfg" "zk:/configs/$conf/solrconfig.xml" > /dev/null 2>&1 \
+            || { log "WARN $c: cannot write configset $conf; not merged"; return 0; }
+        in_search curl -fsS --max-time 300 "$SOLR/admin/collections?action=RELOAD&name=$c&wt=json" > /dev/null \
+            || { log "WARN $c: reload after adding allow-optimize failed; not merged"; return 0; }
+        log "$c: added the allow-optimize update chain to configset $conf"
+    fi
+    before=$(segments "$c")
+    log "$c: merging $before segments to 1"
+    in_search curl -fsS --max-time 3600 "$SOLR/$c/update?update.chain=allow-optimize&optimize=true&maxSegments=1&waitSearcher=true&wt=json" > /dev/null \
+        || { log "WARN $c: optimize request failed"; return 0; }
+    [[ "$(segments "$c")" == 1 ]] && log "$c: merged to 1 segment" \
+        || log "WARN $c: still $(segments "$c") segments after optimize"
+}
+
 force=0
+merge_only=0
 [[ "${1:-}" == "--force" ]] && force=1
+[[ "${1:-}" == "--merge-only" ]] && merge_only=1
 
 mkdir -p "$STATE_DIR"
 exec 9>"$STATE_DIR/lock"
 flock -n 9 || { log "another refresh is running; exiting"; exit 0; }
+
+if [[ $merge_only -eq 1 ]]; then
+    for c in "${COLLECTIONS[@]}"; do force_merge "$c"; done
+    exit 0
+fi
 
 latest=$(curl -fsS --max-time 60 "$BASE_URL/LATEST")
 [[ "$latest" =~ ^[0-9]{8}-[0-9]{6}$ ]] || die "unexpected LATEST: '$latest'"
@@ -96,6 +144,7 @@ for c in "${COLLECTIONS[@]}"; do
         | sed -n 's/.*"numDocs" *: *\([0-9]*\).*/\1/p' | head -1)
     log "$c: restored, $docs documents"
     (( ${docs:-0} > 0 )) || die "$c: restored collection is empty"
+    force_merge "$c"
 done
 
 echo "$latest" > "$STATE_DIR/loaded"

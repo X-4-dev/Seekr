@@ -3,7 +3,8 @@
 Loads and refreshes the MusicBrainz mirror's Solr search indexes — **only** the ones
 its clients search: `artist`, `release-group`, `release`. The forwarder
 (`forwarder/`, `MBF_LOCAL_SEARCH`) answers those searches locally and asks
-musicbrainz.org only on zero results or an error.
+musicbrainz.org only on an error (and on zero results unless
+`MBF_LOCAL_SEARCH_EMPTY_UPSTREAM=0`, which the mirror box sets).
 
 ## Why a subset
 
@@ -21,6 +22,21 @@ are ~10 GB compressed, ~14 GB unpacked.
   which MusicBrainz's search handler answers with 0 on a full index.
 - Records the loaded backup timestamp only after every collection restored; the cron runs
   twice a day and does nothing until data.metabrainz.org publishes a newer one.
+- **Force-merges each restored collection to one segment.** The backups arrive as 20-24
+  segments still carrying deleted docs. Measured 2026-10-03 on the box:
+
+  | Collection | Merge time | Size | Solr CPU per search | p50 / p95 at 40-60/s |
+  |---|---|---|---|---|
+  | artist | 58 s | 1.18 → 1.15 GB | 7.7 → 3.9 ms | 15/25 → 14/18 ms |
+  | release-group | 199 s | 8.7 → 4.7 GB | 26.7 → 6.5 ms | 24/47 → 17/23 ms |
+  | release | 246 s | 7.1 → 5.6 GB | 77 → 52.7 ms | 68/188 → 56/150 ms |
+
+  Mixed traffic at 120 searches/s: p95 459 → 105 ms, p99 706 → 165 ms, box CPU 74 → 54%.
+  MusicBrainz's solrconfig makes `ignore-commit-from-client` the **default** update chain,
+  so a plain `optimize` is silently dropped (log: "optimize from client application
+  ignored"). The script adds a non-default `allow-optimize` chain to the collection's
+  configset once and optimizes through it; clients still get the ignoring default. A merge
+  that fails is logged as `WARN`, not fatal. `--merge-only` re-merges without downloading.
 
 ## Install (mirror box)
 
@@ -36,4 +52,5 @@ be running: `docker compose up -d --no-deps search` in `/opt/musicbrainz-docker`
 Log: `journalctl -u mb-search-refresh` (the first load, run by hand, is in
 `/var/log/mb-search-refresh.log`). State: `/var/lib/mb-search-refresh/`.
 Force a reload now: `systemctl start mb-search-refresh` after deleting
-`/var/lib/mb-search-refresh/loaded`, or run the script with `--force`.
+`/var/lib/mb-search-refresh/loaded`, or run the script with `--force`. Merge only:
+`refresh-search-indexes.sh --merge-only`.
