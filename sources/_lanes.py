@@ -111,15 +111,25 @@ class RateLimiter:
                 self._remaining_at = None
 
             if self._remaining is not None and self._remaining <= 0:
-                sleep_for = self._window_seconds + 5
+                backoff = self._window_seconds + 5
             elif self._remaining is not None and self._remaining < self._headroom:
                 # Linearly scale sleep as we approach the limit
                 scale = 1 - (self._remaining / self._headroom)
-                sleep_for = max(self._min_sleep, self._max_sleep * scale)
+                backoff = max(self._min_sleep, self._max_sleep * scale)
             else:
-                sleep_for = self._min_sleep
+                backoff = None
 
-            wake_at = max(now + sleep_for, self._next_call_at)
+            # The floor is a minimum GAP between call starts, not a sleep in
+            # front of every call. A lane is held for the whole request, so
+            # sleeping the floor from NOW made a busy lane send one call per
+            # floor + response time -- with Discogs' multi-second listing
+            # pages, under half the rate the floor allows. Header pressure
+            # still sleeps from now: it says the server's window is nearly
+            # spent, however long ago the last call went.
+            if backoff is None:
+                wake_at = max(now, self._next_call_at)
+            else:
+                wake_at = max(now + backoff, self._next_call_at)
             self._next_call_at = wake_at + self._min_sleep
             wait = wake_at - now
 

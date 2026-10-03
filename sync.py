@@ -2136,8 +2136,11 @@ def _anchor_titles(sources, source: str, source_artist_id: str) -> set[str]:
     # per master to type it (see DiscogsClient.list_albums), which would turn
     # this bounded probe into up to _ANCHOR_TITLE_PROBE extra requests on the
     # add path. Source-specific because Deezer's list_albums has no such
-    # parameter — and no such cost.
-    kwargs = {"classify": False} if source == "discogs" else {}
+    # parameter — and no such cost. concurrent_pages=False for the same
+    # reason: islice stops early, and parallel page fetches started past
+    # page 1 would keep lanes busy on pages nobody reads.
+    kwargs = ({"classify": False, "concurrent_pages": False}
+              if source == "discogs" else {})
     try:
         titles = set()
         for item in itertools.islice(
@@ -5330,7 +5333,10 @@ def _catalogue_titles(sources, target_source: str, artist_id, *,
     if client is None:
         # Not a catalogue of zero releases -- a question nobody was asked.
         return None
-    kwargs = {"classify": False} if target_source == "discogs" else {}
+    # concurrent_pages=False: this islices to `cap`, so pages fetched ahead
+    # in parallel would be paid for and never read.
+    kwargs = ({"classify": False, "concurrent_pages": False}
+              if target_source == "discogs" else {})
     # Deezer and Discogs artist ids are integers; MusicBrainz's is a UUID.
     # `int()` on a UUID raises, the except below swallowed it as "the source
     # did not answer", and no request was ever made -- so stage 2b abstained

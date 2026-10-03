@@ -22,6 +22,8 @@ with no master releases still yields nothing without raising.
 from __future__ import annotations
 
 import contextlib
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -31,6 +33,7 @@ from matching import normalize_title
 from sources import RateLimiter, SourceUnavailable
 from sources.lookupcache import clear_all_caches
 from sources.discogs import (
+    _MAX_PAGE_WORKERS,
     DiscogsClient,
     DiscogsError,
     _parse_position,
@@ -502,6 +505,185 @@ class ListAlbumsTest(unittest.TestCase):
         }
         result = self._list([page1, page2])
         self.assertEqual([m for _, m in result], [1, 2])
+
+
+# ---------------------------------------------------------------------------
+# Listing pages: page size and concurrent fetching
+# ---------------------------------------------------------------------------
+
+
+class _PagedListing:
+    """A fake Discogs listing keyed by page number, not call order.
+
+    Pages are fetched on worker threads, so a queue served in arrival order
+    could not say which page a request asked for. `delay(page)` is the
+    response time; `pages_reported(page)` is the count each page carries,
+    so a test can make the catalogue shrink or grow mid-read.
+    """
+
+    def __init__(self, pages, *, delay=lambda p: 0.0,
+                 pages_reported=None, fail_at=None):
+        self.pages = pages
+        self.delay = delay
+        self.pages_reported = pages_reported or (lambda p: pages)
+        self.fail_at = fail_at
+        self.requested: list[int] = []
+        self.params: list[dict] = []
+        self.in_flight = 0
+        self.most_in_flight = 0
+        self._lock = threading.Lock()
+
+    def get_strict(self, path, params=None):
+        page = params["page"]
+        with self._lock:
+            self.requested.append(page)
+            self.params.append(dict(params))
+            self.in_flight += 1
+            self.most_in_flight = max(self.most_in_flight, self.in_flight)
+        try:
+            time.sleep(self.delay(page))
+        finally:
+            with self._lock:
+                self.in_flight -= 1
+        if page == self.fail_at:
+            raise SourceUnavailable("discogs: request did not answer")
+        return {
+            "releases": [_master(page * 1000 + i, f"P{page}-{i}")
+                         for i in range(2)],
+            "pagination": {"pages": self.pages_reported(page)},
+        }
+
+
+def _lanes_client(lanes: int) -> DiscogsClient:
+    # Proxy profile: one lane per exit IP. The URL is never dialled --
+    # get_strict is faked -- it only selects the multi-lane profile.
+    return DiscogsClient(
+        token="", user_agent="seekr-test/1.0 ( test@example.com )",
+        proxy_url="http://127.0.0.1:9", rate_limit_profile="proxy",
+        proxy_ip_count=lanes,
+    )
+
+
+def _ids(result):
+    return [m for _, m in result]
+
+
+def _expected_ids(*pages):
+    return [p * 1000 + i for p in pages for i in range(2)]
+
+
+class ListingPagesTest(unittest.TestCase):
+    def _run(self, listing, *, lanes=4, **kwargs):
+        client = _lanes_client(lanes)
+        with patch.object(client, "get_strict", side_effect=listing.get_strict):
+            return list(client.list_albums(1, classify=False, **kwargs))
+
+    def test_asks_for_500_per_page(self):
+        # Discogs documents 100 as the maximum but serves 500, and an
+        # uncached page costs time in proportion to the artist's whole
+        # catalogue, not the page: a fifth as many pages is a fifth the time.
+        listing = _PagedListing(1)
+        self._run(listing)
+        self.assertEqual(listing.params[0]["per_page"], 500)
+
+    def test_later_pages_are_fetched_in_parallel_and_yielded_in_order(self):
+        # Later pages answer FIRST, so an implementation that yielded in
+        # completion order would scramble the discography.
+        listing = _PagedListing(9, delay=lambda p: 0.05 + (9 - p) * 0.02)
+        started = time.monotonic()
+        result = self._run(listing, lanes=4)
+        elapsed = time.monotonic() - started
+        self.assertEqual(_ids(result), _expected_ids(*range(1, 10)))
+        # Fetched one after another: ~1.2 s. Four at a time: well under.
+        self.assertLess(elapsed, 0.8)
+
+    def test_one_artist_never_has_more_pages_in_flight_than_the_cap(self):
+        # MEASURED 2026-10-03: 13 pages of ONE mega-artist at once made
+        # Discogs answer 502 "unavailable" on page after page, through every
+        # retry, and the listing failed (Beethoven, Mozart, Handel all
+        # three). Spare lanes must not be spent piling onto one artist.
+        listing = _PagedListing(30, delay=lambda p: 0.02)
+        result = self._run(listing, lanes=13)
+        self.assertEqual(_ids(result), _expected_ids(*range(1, 31)))
+        self.assertLessEqual(listing.most_in_flight, _MAX_PAGE_WORKERS)
+        self.assertGreater(listing.most_in_flight, 1)
+
+    def test_one_lane_reads_pages_one_by_one(self):
+        listing = _PagedListing(3)
+        result = self._run(listing, lanes=1)
+        self.assertEqual(_ids(result), _expected_ids(1, 2, 3))
+        self.assertEqual(listing.requested, [1, 2, 3])
+
+    def test_a_failed_page_raises_after_the_pages_before_it(self):
+        # A truncated read must raise, so sync never stamps synced_at on it.
+        listing = _PagedListing(6, fail_at=4)
+        client = _lanes_client(4)
+        seen = []
+        with patch.object(client, "get_strict", side_effect=listing.get_strict):
+            with self.assertRaises(DiscogsError):
+                for _, master_id in client.list_albums(1, classify=False):
+                    seen.append(master_id)
+        self.assertEqual(seen, _expected_ids(1, 2, 3))
+
+    def test_a_404_after_page_one_is_a_truncated_read(self):
+        client = _lanes_client(4)
+        page1 = {"releases": [_master(1, "A")], "pagination": {"pages": 3}}
+
+        def get_strict(path, params=None):
+            return page1 if params["page"] == 1 else None  # None = 404
+
+        with patch.object(client, "get_strict", side_effect=get_strict):
+            with self.assertRaises(DiscogsError):
+                list(client.list_albums(1, classify=False))
+
+    def test_a_catalogue_that_shrank_mid_read_ends_where_it_says(self):
+        # Page 1 promised 5 pages; page 3 says there are only 3. Pages 4 and
+        # 5 may already have been fetched ahead, but are not yielded -- the
+        # same answer as reading the pages one by one.
+        listing = _PagedListing(
+            5, pages_reported=lambda p: 5 if p < 3 else 3)
+        result = self._run(listing, lanes=4)
+        self.assertEqual(_ids(result), _expected_ids(1, 2, 3))
+
+    def test_a_catalogue_that_grew_mid_read_is_read_to_its_new_end(self):
+        listing = _PagedListing(
+            3, pages_reported=lambda p: 3 if p < 3 else 4)
+        result = self._run(listing, lanes=4)
+        self.assertEqual(_ids(result), _expected_ids(1, 2, 3, 4))
+
+    def test_nothing_past_page_one_is_fetched_until_it_is_read(self):
+        # The bounded title probes islice. A probe satisfied by page 1 must
+        # cost one request, not one per lane.
+        listing = _PagedListing(20)
+        client = _lanes_client(4)
+        with patch.object(client, "get_strict", side_effect=listing.get_strict):
+            gen = client.list_albums(1, classify=False)
+            next(gen)
+            next(gen)  # both page-1 items
+            gen.close()
+        time.sleep(0.1)
+        self.assertEqual(listing.requested, [1])
+
+    def test_stopping_early_stops_the_workers(self):
+        listing = _PagedListing(40, delay=lambda p: 0.03)
+        client = _lanes_client(2)
+        with patch.object(client, "get_strict", side_effect=listing.get_strict):
+            gen = client.list_albums(1, classify=False)
+            for _ in range(3):  # into page 2, which starts the workers
+                next(gen)
+            gen.close()
+        time.sleep(0.3)
+        settled = len(listing.requested)
+        time.sleep(0.2)
+        # Each worker finishes the request it is on and takes no more.
+        self.assertEqual(len(listing.requested), settled)
+        self.assertLess(settled, 10)
+
+    def test_concurrent_pages_off_reads_one_by_one(self):
+        listing = _PagedListing(4)
+        result = self._run(listing, lanes=4, concurrent_pages=False)
+        self.assertEqual(_ids(result), _expected_ids(1, 2, 3, 4))
+        self.assertEqual(listing.requested, [1, 2, 3, 4])
 
 
 # ---------------------------------------------------------------------------

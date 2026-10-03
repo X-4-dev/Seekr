@@ -105,6 +105,7 @@ class _FakeDiscogs:
         # Records the `classify` flag of each list_albums call, so a caller
         # that only wants titles can be held to not paying for typing.
         self.classify_calls: list[bool] = []
+        self.concurrent_pages_calls: list[bool] = []
         self.known_types_calls: list = []
         self._raises = raises
         self._meta = meta if meta is not None else RemoteArtistMeta()
@@ -117,10 +118,12 @@ class _FakeDiscogs:
     def resolve_artist(self, name):
         return self._resolve_map.get(name)
 
-    def list_albums(self, discogs_id, *, classify=True, known_types=None):
+    def list_albums(self, discogs_id, *, classify=True, known_types=None,
+                    concurrent_pages=True):
         if self._raises:
             raise RuntimeError("discogs boom")
         self.classify_calls.append(classify)
+        self.concurrent_pages_calls.append(concurrent_pages)
         self.known_types_calls.append(known_types)
         return iter(self._albums)
 
@@ -304,6 +307,9 @@ class CollectHelpersTest(unittest.TestCase):
         titles = sync._anchor_titles(reg, "discogs", "10")
         self.assertEqual(titles, {normalize_title("Alpha")})
         self.assertEqual(dc.classify_calls, [False])
+        # islice stops early: pages fetched ahead in parallel would be paid
+        # for and never read.
+        self.assertEqual(dc.concurrent_pages_calls, [False])
 
     def test_collect_discogs_asks_for_typing(self):
         dc = _FakeDiscogs(albums=[
@@ -1229,7 +1235,7 @@ class RateFloorWiringTest(unittest.TestCase):
             reg = build_sources_from_env({})
         try:
             for attr, expected in (
-                ("deezer", 0.2), ("discogs", 1.0), ("musicbrainz", 1.0),
+                ("deezer", 0.2), ("discogs", 1.05), ("musicbrainz", 1.05),
                 ("lastfm", 0.25), ("listenbrainz", 0.25),
             ):
                 self.assertEqual(
@@ -1423,7 +1429,7 @@ class DeezerDirectWiringTest(unittest.TestCase):
         self.assertFalse(reg.deezer.direct)
         self.assertTrue(self._proxied(reg.deezer))
         self.assertEqual(len(reg.deezer._pool.lanes), 12)
-        self.assertEqual(self._floors(reg.deezer), {0.1})
+        self.assertEqual(self._floors(reg.deezer), {0.12})
 
     def test_the_lane_count_is_configurable(self):
         reg = self._registry({"DEEZER_DIRECT_LANES": "2"})

@@ -149,16 +149,16 @@ class LaneCountTest(unittest.TestCase):
     def test_default_mode_single_lane_citizen_floor(self):
         dg = DiscogsClient("t", "ua")
         self.assertEqual(len(dg._pool._lanes), 1)
-        self.assertEqual(self._floor(dg), 1.0)
+        self.assertEqual(self._floor(dg), 1.05)
         dz = DeezerClient("t", "ua")
         self.assertEqual(len(dz._pool._lanes), 1)
-        self.assertEqual(self._floor(dz), 0.2)  # citizen 0.2, not per-IP 0.1
+        self.assertEqual(self._floor(dz), 0.2)  # citizen 0.2, not per-IP 0.12
 
     def test_proxy_mode_n_lanes_at_per_ip_floor(self):
         for cls, floor in (
-            (DiscogsClient, 1.0),
-            (MusicBrainzClient, 1.0),
-            (DeezerClient, 0.1),  # per-IP floor, lower than the 0.2 citizen rate
+            (DiscogsClient, 1.05),
+            (MusicBrainzClient, 1.05),
+            (DeezerClient, 0.12),  # per-IP floor, lower than the 0.2 citizen rate
         ):
             c = cls("t", "ua", **self.PROXY)
             self.assertEqual(len(c._pool._lanes), 6, cls.__name__)
@@ -176,7 +176,7 @@ class LaneCountTest(unittest.TestCase):
         # would be a ban vector, so the client must stay single-lane.
         c = DiscogsClient("t", "ua", rate_limit_profile="proxy", proxy_ip_count=6)
         self.assertEqual(len(c._pool._lanes), 1)
-        self.assertEqual(self._floor(c), 1.0)
+        self.assertEqual(self._floor(c), 1.05)
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +238,7 @@ class DeezerDirectRouteTest(unittest.TestCase):
         dz = self._client(**self.PROXY)
         self.assertFalse(dz.direct)
         self.assertEqual(len(dz._pool.lanes), 12)
-        self.assertEqual(self._floors(dz), {0.1})
+        self.assertEqual(self._floors(dz), {0.12})
 
     def test_a_configured_direct_floor_is_a_per_ip_rate(self):
         # The knob an operator can reason about is Deezer's published per-IP
@@ -456,9 +456,10 @@ class RateFloorTest(unittest.TestCase):
     """
 
     def test_set_min_sleep_changes_pacing(self):
-        # Two acquires at a 0.05 floor must cost >= 0.10, not >= 0.05:
-        # the looser bound is satisfied by only ONE of the two pacing, so it
-        # would still pass if the new floor were applied once and then lost.
+        # Three back-to-back acquires at a 0.05 floor must cost >= 0.10, not
+        # >= 0.05: the floor is a gap between calls, so the first goes at
+        # once and the next two are each spaced by it. The looser bound would
+        # still pass if the new floor were applied once and then lost.
         # time.sleep never returns early, so the sum is a hard lower bound.
         limiter = RateLimiter(min_sleep=0.0, max_sleep=0.0)
         limiter.acquire()
@@ -466,7 +467,23 @@ class RateFloorTest(unittest.TestCase):
         started = time.monotonic()
         limiter.acquire()
         limiter.acquire()
+        limiter.acquire()
         self.assertGreaterEqual(time.monotonic() - started, 0.1)
+
+    def test_a_busy_lane_makes_one_call_per_max_of_floor_and_response(self):
+        # A lane is held for the whole request (acquire, then the GET). With
+        # the floor slept from NOW, a lane whose responses take as long as
+        # the floor ran at HALF the floor's rate: one call per floor + r.
+        # Measured 2026-10-03: Discogs listing pages take 3-17 s against a
+        # 1 s floor. Here floor = r = 0.2 s: 8 calls cost ~1.6 s, not ~3.2 s.
+        limiter = RateLimiter(min_sleep=0.2, max_sleep=0.2)
+        started = time.monotonic()
+        for _ in range(8):
+            limiter.acquire()
+            time.sleep(0.2)  # the response, with the lane still held
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, 1.6)
+        self.assertLess(elapsed, 2.4)
 
     def test_min_sleep_is_readable(self):
         limiter = RateLimiter(min_sleep=0.2, max_sleep=1.0)
