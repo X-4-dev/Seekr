@@ -255,6 +255,15 @@ class CancellableRetry(Retry):
 
     _SLICE = 0.25
 
+    # 429 is NOT retried here. urllib3 retries any status in this set that
+    # carries Retry-After, sleeping it out uncapped with the lane held, up to
+    # `total` times -- and the 429 never reaches BaseClient, whose throttle
+    # path clamps the wait (MAX_RETRY_AFTER), retries once, logs it and
+    # counts it. MEASURED 2026-10-03: Discogs answered 429 + Retry-After 392
+    # on most proxy exits; all 13 lanes slept in here, the durations run
+    # stalled with 1,933 albums queued, and the telemetry read "0 429s".
+    RETRY_AFTER_STATUS_CODES = frozenset({413, 503})
+
     def _stop(self, url=None, pool=None):
         raise MaxRetryError(pool, url or "", RequestCancelled("abandoned"))
 
@@ -269,6 +278,9 @@ class CancellableRetry(Retry):
             seconds = self.get_retry_after(response)
         if not seconds:
             seconds = self.get_backoff_time()
+        # Same ceiling BaseClient puts on a 429's Retry-After: a server's
+        # header must not be able to park a lane for longer.
+        seconds = min(seconds, MAX_RETRY_AFTER)
         deadline = time.monotonic() + max(0.0, seconds)
         while True:
             if cancelled():

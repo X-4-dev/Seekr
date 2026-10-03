@@ -657,6 +657,61 @@ class CancellationTest(unittest.TestCase):
             self.assertIsNone(client.get_json("http://example.invalid/x"))
         self.assertLess(time.monotonic() - started, 1.0)
 
+    def test_a_429_reaches_the_client_instead_of_urllib3(self):
+        # MEASURED 2026-10-03: Discogs answered 429 + Retry-After 392 on most
+        # proxy exits. urllib3 retried that itself -- 392 s a time, uncapped,
+        # up to 8 times, lane held -- all 13 lanes stalled, and the 429 never
+        # reached BaseClient, so the run's telemetry read "0 429s".
+        class _ThrottleOnce(BaseHTTPRequestHandler):
+            hits = 0
+
+            def do_GET(self):
+                type(self).hits += 1
+                if type(self).hits == 1:
+                    self.send_response(429)
+                    self.send_header("Retry-After", "1")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _ThrottleOnce)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        client = BaseClient(user_agent="ua", rate_limiter_factory=_zero_limiter)
+        try:
+            body = client.get_json(f"http://127.0.0.1:{srv.server_address[1]}/x")
+        finally:
+            srv.shutdown()
+            client.close()
+        self.assertEqual(body, {"ok": True})
+        self.assertEqual(client.rate_limit_hits, 1)  # seen, logged, counted
+        self.assertEqual(_ThrottleOnce.hits, 2)      # one retry, not urllib3's
+
+    def test_a_retry_after_urllib3_still_honours_is_capped(self):
+        from urllib3.response import HTTPResponse
+        resp = HTTPResponse(body=b"", status=503, headers={"Retry-After": "9999"},
+                            preload_content=False)
+        retry = default_retry().increment("GET", "/x", response=resp)
+        # On a thread, so a regression fails the test instead of sleeping
+        # 9999 s inside it.
+        done = threading.Event()
+
+        def nap():
+            retry.sleep(resp)
+            done.set()
+
+        with patch("sources._lanes.MAX_RETRY_AFTER", 0.3):
+            threading.Thread(target=nap, daemon=True).start()
+            self.assertTrue(done.wait(1.5), "Retry-After was not capped")
+
     def test_an_abandoned_request_stops_hitting_a_failing_server(self):
         # Real HTTP, real urllib3 retries: a server answering 502 forever is
         # retried with backoff (0.5, 1, 2, 4 ... s). Before cancellation
