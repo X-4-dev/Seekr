@@ -545,6 +545,7 @@ def _fetch_tracks_for_album(
     album: dict,
     artist: dict,
     deezer_catalog: Optional[dict[str, int]],
+    outages: Optional[list[str]] = None,
 ) -> Optional[list[RemoteTrack]]:
     """
     Try each source in TRACK_SOURCE_PRIORITY order until one returns tracks.
@@ -561,10 +562,13 @@ def _fetch_tracks_for_album(
     Each source is asked strictly, so one that did not answer is told apart
     from one with no tracklist. Either way the next source is tried, as
     before; the difference is only whether the durations stamp may be
-    written.
+    written. `outages`, when given, receives the sources that did not
+    answer: with it empty and no tracks, every source answered "no
+    tracklist" (see _fetch_one_album_tracks).
     """
     asked: list[str] = []
-    outages: list[str] = []
+    if outages is None:
+        outages = []
     for source_name in _source_order(sources, db, "TRACK_SOURCE_PRIORITY"):
         try:
             tracks = _fetch_tracks_from_source(
@@ -628,9 +632,8 @@ def _borrow_and_stamp(
     # placed ahead of the winner in TRACK_SOURCE_PRIORITY was "asked" for
     # the tracklist with no id and no catalog -- no request -- and so is
     # excluded from the donors without ever having been consulted.
-    deezer_unconsulted = (
-        "deezer" in sources.ordered_sources() and deezer_catalog is None
-        and artist.get("deezer_id") and not album.get("deezer_album_id"))
+    deezer_unconsulted = ("deezer" in sources.ordered_sources()
+                          and _deezer_unconsulted(album, artist, deezer_catalog))
     if not outages and not deezer_unconsulted and album.get("id") is not None:
         db.mark_durations_checked(album["id"])
     return filled
@@ -1191,10 +1194,11 @@ def _confirm_no_tracklist(
 
     Cost: one extra round per tracklist-less album per recheck window, where
     before it was one round per sync forever. Albums with no source id at
-    all cost no request.
+    all cost no request. _fetch_one_album_tracks calls this only when the
+    fetch met an outage; when every source answered the fetch, its "no
+    tracklist" is the verdict already (_record_no_tracklist).
     """
-    if (deezer_catalog is None and artist.get("deezer_id")
-            and not album.get("deezer_album_id")):
+    if _deezer_unconsulted(album, artist, deezer_catalog):
         return None
     asked: list[str] = []
     for source_name in _source_order(sources, db, "TRACK_SOURCE_PRIORITY"):
@@ -1213,11 +1217,31 @@ def _confirm_no_tracklist(
                     deezer_catalog, [])
             return tracks
         asked.append(source_name)
+    _record_no_tracklist(db, album, artist, deezer_catalog)
+    return None
+
+
+def _deezer_unconsulted(album: Mapping, artist: Mapping,
+                        deezer_catalog: Optional[dict[str, int]]) -> bool:
+    """Deezer was never asked about `album`: the artist has a Deezer id,
+    but the album has none and there is no catalog to resolve one by title.
+    An outage, never a verdict."""
+    return bool(deezer_catalog is None and artist.get("deezer_id")
+                and not album.get("deezer_album_id"))
+
+
+def _record_no_tracklist(db: Database, album: Mapping, artist: Mapping,
+                         deezer_catalog: Optional[dict[str, int]]) -> None:
+    """Every source answered and none has a tracklist: stamp
+    tracks_checked_at (m048), so the album leaves the work list and the
+    synced_at completeness check for TRACKS_RECHECK_DAYS -- unless Deezer
+    was never consulted."""
+    if _deezer_unconsulted(album, artist, deezer_catalog):
+        return
     log.info("track check: no source has a tracklist for %r (album %s); "
              "not asking again for %d days", album.get("title"),
              album.get("id"), TRACKS_RECHECK_DAYS)
     db.mark_tracks_checked(album["id"])
-    return None
 
 
 def _fetch_one_album_tracks(
@@ -1235,12 +1259,21 @@ def _fetch_one_album_tracks(
     future.result() and break the result tally for the whole artist.
     """
     try:
+        outages: list[str] = []
         tracks = _fetch_tracks_for_album(
-            sources, db, album, artist, deezer_catalog,
+            sources, db, album, artist, deezer_catalog, outages=outages,
         )
-        if not tracks:
+        if not tracks and outages:
+            # A source did not answer: ask every source again, strictly. A
+            # transient miss may answer now; an outage still stamps nothing.
             tracks = _confirm_no_tracklist(
                 sources, db, album, artist, deezer_catalog)
+        elif not tracks:
+            # Every source answered the fetch itself, strictly, with no
+            # tracklist. That IS the verdict: asking them all again (as
+            # before) cost each tracklist-less album a second round,
+            # Discogs' scarce budget included.
+            _record_no_tracklist(db, album, artist, deezer_catalog)
         if not tracks:
             return False
         if not db.save_tracks(album["id"], [x.as_row() for x in tracks]):

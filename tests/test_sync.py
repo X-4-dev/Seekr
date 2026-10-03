@@ -490,11 +490,12 @@ class SyncArtistTest(_SyncDBFixture):
         aid = self._add_discogs_artist()
         reg = self._alpha_registry(_Counting(albums=self._alpha()))
         sync.sync_artist(reg, self.db, aid)
-        # The fetch, then the check. Both strict since the fetch learned to
-        # tell an outage from "no tracklist" (it may stamp durations).
-        self.assertEqual(calls, [True, True])
+        # One strict fetch: every source answered it, so its "no tracklist"
+        # is the verdict -- no second round to confirm what was just said.
+        self.assertEqual(calls, [True])
+        self.assertIsNotNone(self.db.get_albums_for_artist(aid)[0]["tracks_checked_at"])
         sync.sync_artist(reg, self.db, aid)
-        self.assertEqual(calls, [True, True])
+        self.assertEqual(calls, [True])
 
     def test_a_parked_album_is_asked_again_after_the_window(self):
         from db import TRACKS_RECHECK_DAYS
