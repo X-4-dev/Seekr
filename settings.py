@@ -717,8 +717,10 @@ SECTIONS = (
                 min_value=0.0, exclusive_min=True, max_value=60.0,
             ),
             Setting(
-                "RATE_FLOOR_LISTENBRAINZ", KIND_PLAIN, "0.25",
-                "Seconds between ListenBrainz calls on one lane. LB also "
+                "RATE_FLOOR_LISTENBRAINZ", KIND_PLAIN, "0.35",
+                "Seconds between ListenBrainz calls on one lane. LB allows "
+                "30 requests per ~10 s per IP (3/s), so below 0.334 a busy "
+                "lane spends the window faster than it refills. LB also "
                 "signals headroom through X-RateLimit-* headers, which back "
                 "off on their own above this floor. Applies immediately on save.",
                 editable=True, value_type="float",

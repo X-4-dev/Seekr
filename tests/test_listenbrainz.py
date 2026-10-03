@@ -215,6 +215,16 @@ class LaneSelectionTest(unittest.TestCase):
     def test_source_name_defaults_to_listenbrainz(self):
         self.assertEqual(ListenBrainzClient("ua").source_name, "listenbrainz")
 
+    def test_the_floor_keeps_a_busy_lane_inside_lbs_window(self):
+        # LB allows 30 requests per ~10 s per IP (measured 2026-10-02). The
+        # floor is the gap between call starts, so a busy lane sends exactly
+        # 1/floor per second: it must not exceed 30/10 = 3/s.
+        from sources import listenbrainz
+        c = ListenBrainzClient("ua")
+        floor = c._pool.lanes[0].limiter.min_sleep
+        self.assertEqual(floor, listenbrainz._LB_FLOOR)
+        self.assertLessEqual(1 / floor, 30 / listenbrainz._LB_WINDOW_SECONDS)
+
 
 # ---------------------------------------------------------------------------
 # _fetch_top_track_titles chain placement

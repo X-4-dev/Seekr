@@ -1244,7 +1244,7 @@ class RateFloorWiringTest(unittest.TestCase):
         try:
             for attr, expected in (
                 ("deezer", 0.2), ("discogs", 1.05), ("musicbrainz", 1.05),
-                ("lastfm", 0.25), ("listenbrainz", 0.25),
+                ("lastfm", 0.25), ("listenbrainz", 0.35),
             ):
                 self.assertEqual(
                     self._floors(reg, attr), {expected},
