@@ -33,9 +33,11 @@ from matching import normalize_title
 from sources import RateLimiter, SourceUnavailable
 from sources.lookupcache import clear_all_caches
 from sources.discogs import (
+    _MAX_DETAIL_WORKERS,
     _MAX_PAGE_WORKERS,
     DiscogsClient,
     DiscogsError,
+    _Prefetch,
     _parse_position,
     _parse_tracklist,
     _vinyl_side_to_medium,
@@ -589,13 +591,14 @@ class ListingPagesTest(unittest.TestCase):
     def test_later_pages_are_fetched_in_parallel_and_yielded_in_order(self):
         # Later pages answer FIRST, so an implementation that yielded in
         # completion order would scramble the discography.
-        listing = _PagedListing(9, delay=lambda p: 0.05 + (9 - p) * 0.02)
+        listing = _PagedListing(9, delay=lambda p: 0.1 + (9 - p) * 0.03)
         started = time.monotonic()
         result = self._run(listing, lanes=4)
         elapsed = time.monotonic() - started
         self.assertEqual(_ids(result), _expected_ids(*range(1, 10)))
-        # Fetched one after another: ~1.2 s. Four at a time: well under.
-        self.assertLess(elapsed, 0.8)
+        # One after another: ~2.0 s. Three at a time: ~0.8 s. The bound sits
+        # between them with room for a loaded box either side.
+        self.assertLess(elapsed, 1.5)
 
     def test_one_artist_never_has_more_pages_in_flight_than_the_cap(self):
         # MEASURED 2026-10-03: 13 pages of ONE mega-artist at once made
@@ -667,23 +670,124 @@ class ListingPagesTest(unittest.TestCase):
     def test_stopping_early_stops_the_workers(self):
         listing = _PagedListing(40, delay=lambda p: 0.03)
         client = _lanes_client(2)
+        # The fake stays patched in while we watch: unpatched, a straggling
+        # worker would hit the real client, fail at once and go uncounted.
         with patch.object(client, "get_strict", side_effect=listing.get_strict):
             gen = client.list_albums(1, classify=False)
             for _ in range(3):  # into page 2, which starts the workers
                 next(gen)
             gen.close()
-        time.sleep(0.3)
-        settled = len(listing.requested)
-        time.sleep(0.2)
-        # Each worker finishes the request it is on and takes no more.
-        self.assertEqual(len(listing.requested), settled)
+            time.sleep(0.3)
+            settled = len(listing.requested)
+            time.sleep(0.2)
+            # Each worker finishes the request it is on and takes no more.
+            self.assertEqual(len(listing.requested), settled)
         self.assertLess(settled, 10)
 
-    def test_concurrent_pages_off_reads_one_by_one(self):
+    def test_workers_fetch_inside_the_cancel_scope(self):
+        # What lets a worker's own request stop retrying once the consumer
+        # has gone (sources._lanes.cancel_scope): the fetch must see it.
+        from sources._lanes import cancelled
+        prefetch = _Prefetch(
+            lambda key: (time.sleep(0.2), cancelled())[1], ["k"], 1, "test")
+        time.sleep(0.05)
+        prefetch.cancelled = True
+        self.assertTrue(prefetch.result("k"))
+
+    def test_concurrent_off_reads_one_by_one(self):
         listing = _PagedListing(4)
-        result = self._run(listing, lanes=4, concurrent_pages=False)
+        result = self._run(listing, lanes=4, concurrent=False)
         self.assertEqual(_ids(result), _expected_ids(1, 2, 3, 4))
         self.assertEqual(listing.requested, [1, 2, 3, 4])
+
+
+class _Details:
+    """Fake /releases/{id} lookups keyed by id, safe across threads."""
+
+    SINGLE = {"formats": [{"name": "Vinyl", "descriptions": ['7"', "Single"]}]}
+
+    def __init__(self, delay=0.0):
+        self.delay = delay
+        self.asked: list[str] = []
+        self.in_flight = 0
+        self.most_in_flight = 0
+        self._lock = threading.Lock()
+
+    def get(self, path, params=None):
+        with self._lock:
+            self.asked.append(path)
+            self.in_flight += 1
+            self.most_in_flight = max(self.most_in_flight, self.in_flight)
+        try:
+            time.sleep(self.delay)
+            return self.SINGLE
+        finally:
+            with self._lock:
+                self.in_flight -= 1
+
+
+class MasterLookupsTest(unittest.TestCase):
+    """A master's type needs one /releases lookup (its main_release). On a
+    first sync that is one request per master, and they used to go one after
+    another inside the listing: most of an artist's Discogs time for a
+    mid-sized catalogue (Glenn Miller: 338 requests, ~127 s)."""
+
+    def _page(self, n, **extra):
+        return {"releases": [_master(i, f"T{i}", main_release=900 + i)
+                             for i in range(n)],
+                "pagination": {"pages": 1}, **extra}
+
+    def _list(self, client, page, details, **kwargs):
+        with patch.object(client, "get_strict", return_value=page), \
+             patch.object(client, "get", side_effect=details.get):
+            return list(client.list_albums(1, **kwargs))
+
+    def test_lookups_run_a_few_at_a_time_and_keep_their_order(self):
+        details = _Details(delay=0.15)
+        started = time.monotonic()
+        result = self._list(_lanes_client(13), self._page(12), details)
+        elapsed = time.monotonic() - started
+        self.assertEqual([m for _, m in result], list(range(12)))
+        self.assertTrue(all(a.release_type == "Single" for a, _ in result))
+        self.assertEqual(len(details.asked), 12)
+        # One by one: 12 x 0.15 = 1.8 s. Four at a time: ~0.45 s.
+        self.assertLess(elapsed, 1.2)
+        self.assertLessEqual(details.most_in_flight, _MAX_DETAIL_WORKERS)
+        self.assertGreater(details.most_in_flight, 1)
+
+    def test_known_types_and_classify_false_still_cost_nothing(self):
+        details = _Details()
+        known = {normalize_title(f"T{i}"): "EP" for i in range(0, 12, 2)}
+        result = self._list(_lanes_client(13), self._page(12), details,
+                            known_types=known)
+        self.assertEqual(sorted(details.asked),
+                         sorted(f"/releases/{900 + i}" for i in range(1, 12, 2)))
+        self.assertEqual([a.release_type for a, _ in result][:2], ["EP", "Single"])
+
+        details = _Details()
+        self._list(_lanes_client(13), self._page(12), details, classify=False)
+        self.assertEqual(details.asked, [])
+
+    def test_concurrent_off_looks_up_one_by_one_in_order(self):
+        details = _Details()
+        self._list(_lanes_client(13), self._page(5), details, concurrent=False)
+        self.assertEqual(details.asked, [f"/releases/{900 + i}" for i in range(5)])
+        self.assertEqual(details.most_in_flight, 1)
+
+    def test_stopping_early_stops_the_lookups(self):
+        details = _Details(delay=0.05)
+        client = _lanes_client(13)
+        with patch.object(client, "get_strict", return_value=self._page(60)), \
+             patch.object(client, "get", side_effect=details.get):
+            gen = client.list_albums(1)
+            next(gen)
+            gen.close()
+            # Watched while still patched (see test_stopping_early_stops_the_workers).
+            time.sleep(0.3)
+            settled = len(details.asked)
+            time.sleep(0.2)
+            self.assertEqual(len(details.asked), settled)
+        self.assertLess(settled, 20)
 
 
 # ---------------------------------------------------------------------------

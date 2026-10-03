@@ -13,6 +13,7 @@ not ask again.
 from __future__ import annotations
 
 import unittest
+from datetime import timedelta
 from unittest.mock import patch
 
 import sync
@@ -123,6 +124,79 @@ class SyncAllArtistsTest(_Artist):
         self.assertEqual(self._durations(album_id), [None, None])
 
 
+class DurationsOnlyTest(_Artist):
+    """durations_only: the fill and nothing else, over what a previous sync
+    stored. In prod's 2026-10-02 full sync, discography listings were 71% of
+    artist-worker time and artwork 23% -- all of it paid again by a sync run
+    only to fill durations."""
+
+    def _run(self, reg=None, **kwargs):
+        reg = reg or self._registry()
+        return reg, sync.sync_all_artists(reg, self.db, max_workers=2,
+                                          durations_only=True, **kwargs)
+
+    def _synced_at(self, aid):
+        return self.db.get_artist(aid)["synced_at"]
+
+    def test_it_fills_without_listing_anything(self):
+        aid, album_id = self._seed()
+        reg, reports = self._run()
+        self.assertEqual(self._durations(album_id), [284, 259])
+        self.assertEqual(sync.summarize_sync_reports(reports, 1.0)["durations"], 2)
+        self.assertEqual(reg.discogs.classify_calls, [])  # no list_albums
+
+    def test_it_adds_no_albums_and_leaves_synced_at_alone(self):
+        aid, _ = self._seed()
+        before = self._synced_at(aid)
+        reg = self._registry()
+        reg.discogs._albums.append(
+            (RemoteAlbum("Kid A", 2000, "Album", source_album_id="200"), 200))
+        self._run(reg)
+        self.assertEqual([a["title"] for a in self.db.get_albums_for_artist(aid)],
+                         ["OK Computer"])
+        self.assertEqual(self._synced_at(aid), before)
+
+    def test_it_ignores_the_skip_window(self):
+        # The artist was synced moments ago (by _seed). A skip window would
+        # leave out exactly the artists whose stored tracklists are the point.
+        aid, album_id = self._seed()
+        self._run(skip_synced_within=timedelta(days=7))
+        self.assertEqual(self._durations(album_id), [284, 259])
+
+    def test_a_rerun_asks_no_source_again(self):
+        aid, album_id = self._seed()
+        self._run()
+        with patch.object(sync, "_backfill_album") as backfill:
+            self._run()
+        backfill.assert_not_called()
+
+    def test_the_track_scope_applies(self):
+        aid, album_id = self._seed()
+        self._run(track_scope="owned")
+        self.assertEqual(self._durations(album_id), [None, None])
+
+    def test_the_telemetry_records_what_it_filled(self):
+        import json
+        from pathlib import Path
+        self._seed()
+        self._run()
+        root = Path(self.db.path).resolve().parent / "sync-telemetry"
+        recs = [json.loads(line) for f in sorted(root.glob("sync-*.jsonl"))
+                for line in f.read_text("utf-8").splitlines()]
+        start = [r for r in recs if r["t"] == "start"][-1]
+        self.assertTrue(start["params"]["durations_only"])
+        self.assertEqual([r["durations"] for r in recs if r["t"] == "artist"][-1], 2)
+        self.assertEqual([r for r in recs if r["t"] == "end"][-1]["durations"], 2)
+
+    def test_a_source_outage_leaves_the_album_for_the_next_run(self):
+        aid, album_id = self._seed()
+        with patch.object(sync, "_backfill_album", return_value=(0, False)):
+            _, reports = self._run()
+        self.assertEqual(
+            sync.summarize_sync_reports(reports, 1.0)["durations_unreachable"], 1)
+        self.assertEqual(len(self.db.albums_needing_durations_for_artist(aid)), 1)
+
+
 try:
     from starlette.testclient import TestClient  # noqa: F401
     _HAS_TESTCLIENT = True
@@ -162,6 +236,38 @@ if _HAS_TESTCLIENT:
             text = self.client.get("/ui/partials/sync-status", headers=_HEADERS).text
             self.assertIn("Track durations filled", text)
             self.assertIn("fill durations", text)
+
+        def test_the_durations_only_checkbox_reaches_the_sync(self):
+            # The form's skip box defaults to 7d; durations only must not
+            # pass it on (it would skip every artist synced this week).
+            with self._no_csrf(), patch.object(web, "sync_all_artists", return_value=[]) as syn:
+                self.client.post("/ui/sync/start", headers=_HEADERS,
+                                 data={"skip": "7", "durations_only": "on"})
+            kw = syn.call_args.kwargs
+            self.assertIs(kw["durations_only"], True)
+            self.assertIs(kw["fill_durations"], True)
+            self.assertIsNone(kw["skip_synced_within"])
+
+        def test_the_status_panel_reports_durations_only(self):
+            report = sync.SyncReport(artist_name="A", durations_filled=5)
+            with self._no_csrf(), patch.object(web, "sync_all_artists", return_value=[report]):
+                self.client.post("/ui/sync/start", headers=_HEADERS,
+                                 data={"skip": "7", "durations_only": "on"})
+            text = self.client.get("/ui/partials/sync-status", headers=_HEADERS).text
+            self.assertIn("Track durations filled", text)
+            self.assertIn("durations only", text)
+            self.assertNotIn("Albums synced", text)
+            self.assertIn("No skip window", text)
+
+        def test_the_api_accepts_durations_only(self):
+            with patch.object(main, "sync_all_artists", return_value=[]) as syn:
+                r = self.client.post("/sync?durations_only=true&skip_synced_within=7d",
+                                     headers=_HEADERS)
+            body = r.json()
+            self.assertEqual((body["durations_only"], body["fill_durations"],
+                              body["skip_synced_within"]), (True, True, None))
+            self.assertIs(syn.call_args.kwargs["durations_only"], True)
+            self.assertIsNone(syn.call_args.kwargs["skip_synced_within"])
 
         def test_the_api_accepts_it(self):
             with patch.object(main, "sync_all_artists", return_value=[]) as syn:

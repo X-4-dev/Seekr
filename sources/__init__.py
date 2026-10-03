@@ -50,6 +50,8 @@ from sources._lanes import (  # noqa: F401
     LanePool,
     RateLimiter,
     build_session,
+    cancel_scope,
+    cancelled,
 )
 
 log = logging.getLogger(__name__)
@@ -415,8 +417,16 @@ class BaseClient:
             return None, None
 
         with stack:
+            # Work abandoned while it queued for a lane (see cancel_scope)
+            # gives the lane straight back rather than spending a request,
+            # and the limiter slot that comes with it, on an answer nobody
+            # will read.
+            if cancelled():
+                return None, None
             lane.limiter.acquire()
             self._record_pacing(time.monotonic() - waited_from)
+            if cancelled():
+                return None, None
 
             try:
                 resp = lane.session.get(
@@ -438,6 +448,12 @@ class BaseClient:
                 )
                 return None, None
             except requests.RequestException as exc:
+                if cancelled():
+                    # CancellableRetry stopped retrying because the caller
+                    # went away: not a failure of the source.
+                    log.debug("[%s] GET %s abandoned: %s",
+                              self.source_name, url, exc)
+                    return None, None
                 # urllib3 wraps MaxRetryError around the underlying cause; check
                 # it so we can log a useful timeout value even after retries.
                 #
@@ -459,6 +475,10 @@ class BaseClient:
                 log.error("[%s] GET %s %s%s: %s", self.source_name, url, kind, limit_str, exc)
                 return None, None
 
+            if resp.status_code in self._throttle_statuses and cancelled():
+                # Do not sit out a Retry-After (up to MAX_RETRY_AFTER, with
+                # the lane held) for an answer nobody will read.
+                return None, resp.status_code
             if resp.status_code in self._throttle_statuses:
                 hits = self._record_rate_limit()
                 retry_after = resp.headers.get("Retry-After", "60")

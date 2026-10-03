@@ -780,7 +780,7 @@ class _DiscogsWithCatalogue(_Discogs):
         self.catalogue_raises_for = catalogue_raises_for or {}
 
     def list_albums(self, artist_id, *, classify=True, known_types=None,
-                    concurrent_pages=True):
+                    concurrent=True):
         self.calls.append(("list_albums", artist_id, classify))
         if self.catalogue_raises:
             raise self.catalogue_raises

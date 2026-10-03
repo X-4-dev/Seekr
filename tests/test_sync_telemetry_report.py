@@ -61,6 +61,22 @@ class ReportTest(unittest.TestCase):
         self.assertIn("Mozart", top)
         self.assertNotIn("Small", top)
 
+    def test_a_durations_run_reports_what_it_filled_and_its_rate(self):
+        recs = [dict(r) for r in RECORDS]
+        recs[0] = dict(recs[0], params={"track_scope": "missing",
+                                        "fill_durations": True,
+                                        "durations_only": True})
+        recs[1] = dict(recs[1], durations=7, durations_unreachable=1)
+        recs[2] = dict(recs[2], durations=3, durations_unreachable=0)
+        out = self._run([json.dumps(r) for r in recs])
+        # 4 album tasks over 120 s.
+        self.assertIn("10 track durations filled; 1 album(s) left unstamped "
+                      "for a source outage; 4 album tasks = 0.0/s", out)
+
+    def test_a_plain_sync_has_no_durations_line(self):
+        out = self._run([json.dumps(r) for r in RECORDS])
+        self.assertNotIn("durations filled", out)
+
     def test_a_torn_last_line_and_no_end_record_are_reported(self):
         lines = [json.dumps(r) for r in RECORDS[:-1]] + ['{"t": "artist", "na']
         out = self._run(lines, "--top", "1")

@@ -16,10 +16,11 @@ import queue
 import re
 import threading
 from concurrent.futures import Future
-from typing import Callable, Iterator, Mapping, Optional
+from typing import Callable, Hashable, Iterable, Iterator, Mapping, Optional
 
 from matching import album_key, normalize_title
 
+from ._lanes import cancel_scope
 from .lookupcache import cached_lookup
 
 from . import (
@@ -126,53 +127,81 @@ _LISTING_PER_PAGE = 500
 # pages in parallel are fine: prod's 13-lane full sync saw none.
 _MAX_PAGE_WORKERS = 3
 
+# Most per-master format lookups (/releases/{main_release}) of ONE artist in
+# flight at once. These are cheap, distinct records (~0.35 s each through the
+# proxy), unlike the listing pages, so the limit is fairness: one artist's
+# first sync must not take every lane from the other workers' listings.
+_MAX_DETAIL_WORKERS = 4
 
-class _PagePrefetch:
-    """Fetches listing pages on worker threads, one Future per page.
 
-    Workers take pages in ascending order, so the page the consumer needs
-    next is always the first to start. Every request still goes through the
+class _Prefetch:
+    """Fetches keys on worker threads, one Future per key.
+
+    Workers take keys in the order given, so the one the consumer needs next
+    is always the first to start. Every request still goes through the
     client's lane pool, which caps what is in flight at the lane count.
 
-    `cancelled` is a plain attribute rather than an Event: it is set from a
-    generator's `finally`, which the GC may run on a thread that already
-    holds a lock (see _listing_pages). Workers finish the request they are
-    on and take no more.
+    Cancelling sets a plain attribute rather than an Event: it is done from
+    a generator's `finally`, which the GC may run on a thread that already
+    holds a lock (see _listing_pages). Workers run inside a cancel_scope on
+    this object, so once it is set they take no more keys, skip a request
+    they have not yet sent and stop retrying the one they are on (see
+    sources._lanes.cancel_scope). Only a response already on its way is
+    waited out.
     """
 
-    def __init__(self, fetch: Callable[[int], Optional[dict]],
-                 pages: range, workers: int):
+    def __init__(self, fetch: Callable[[Hashable], Optional[dict]],
+                 keys: Iterable[Hashable], workers: int, name: str):
         self.cancelled = False
-        self._futures: dict[int, Future] = {p: Future() for p in pages}
-        self._todo: "queue.SimpleQueue[int]" = queue.SimpleQueue()
-        for p in pages:
-            self._todo.put(p)
+        self._futures: dict[Hashable, Future] = {k: Future() for k in keys}
+        self._todo: "queue.SimpleQueue[Hashable]" = queue.SimpleQueue()
+        for k in self._futures:
+            self._todo.put(k)
         for i in range(workers):
             threading.Thread(
                 target=self._run, args=(fetch,), daemon=True,
-                name=f"discogs-pages-{i}",
+                name=f"discogs-{name}-{i}",
             ).start()
 
-    def _run(self, fetch: Callable[[int], Optional[dict]]) -> None:
-        while not self.cancelled:
-            try:
-                page = self._todo.get_nowait()
-            except queue.Empty:
-                return
-            future = self._futures[page]
-            future.set_running_or_notify_cancel()
-            try:
-                future.set_result(fetch(page))
-            except BaseException as exc:
-                future.set_exception(exc)
+    def _run(self, fetch: Callable[[Hashable], Optional[dict]]) -> None:
+        with cancel_scope(self):
+            while not self.cancelled:
+                try:
+                    key = self._todo.get_nowait()
+                except queue.Empty:
+                    return
+                future = self._futures[key]
+                future.set_running_or_notify_cancel()
+                try:
+                    future.set_result(fetch(key))
+                except BaseException as exc:
+                    future.set_exception(exc)
 
-    def __contains__(self, page: int) -> bool:
-        return page in self._futures
+    def __contains__(self, key: Hashable) -> bool:
+        return key in self._futures
 
-    def result(self, page: int) -> Optional[dict]:
-        """The page's body, waiting for it; re-raises what its fetch raised.
-        A page beyond the prefetched range is the caller's to fetch."""
-        return self._futures[page].result()
+    def result(self, key: Hashable) -> Optional[dict]:
+        """The key's answer, waiting for it; re-raises what its fetch raised.
+        A key outside the prefetched set is the caller's to fetch."""
+        return self._futures[key].result()
+
+
+class _OneByOne:
+    """_Prefetch's interface with no threads: each key is fetched when it is
+    asked for, on the caller's thread. Used when concurrency is off or would
+    be a single worker anyway."""
+
+    def __init__(self, fetch: Callable[[Hashable], Optional[dict]],
+                 keys: Iterable[Hashable]):
+        self.cancelled = False
+        self._fetch = fetch
+        self._keys = set(keys)
+
+    def __contains__(self, key: Hashable) -> bool:
+        return key in self._keys
+
+    def result(self, key: Hashable) -> Optional[dict]:
+        return self._fetch(key)
 
 
 def _barcode_matches(requested: str, found: Optional[str]) -> bool:
@@ -429,7 +458,7 @@ class DiscogsClient(BaseClient):
     def list_albums(
         self, artist_id: int, *, classify: bool = True,
         known_types: Optional[Mapping[str, str]] = None,
-        concurrent_pages: bool = True,
+        concurrent: bool = True,
     ) -> Iterator[tuple[RemoteAlbum, Optional[int]]]:
         """
         Yield (album, master_id) tuples for an artist's releases.
@@ -470,10 +499,11 @@ class DiscogsClient(BaseClient):
         from the map: their `format` string types them for free and is more
         current than anything stored.
 
-        `concurrent_pages` (default on) fetches pages 2..N a few at a time
-        once the consumer reads past page 1; see _listing_pages.
+        `concurrent` (default on) fetches pages 2..N a few at a time once
+        the consumer reads past page 1 (see _listing_pages), and a page's
+        master lookups a few at a time when the consumer reaches that page.
         Callers that stop early -- the bounded title probes, which islice --
-        pass False, so stopping never leaves page fetches in flight.
+        pass False, so stopping never leaves fetches in flight.
 
         Raises DiscogsError on HTTP/transport failure (including a failure
         partway through pagination) so a dropped request can't silently
@@ -492,44 +522,70 @@ class DiscogsClient(BaseClient):
         A 404 at page > 1 still raises — page 1 answered, so the artist
         exists and the 404 is a truncated read.
         """
-        for data in self._listing_pages(artist_id, concurrent=concurrent_pages):
-            for item in data.get("releases") or []:
-                if item.get("role") not in (None, "Main"):
-                    continue
-                item_type = item.get("type")
-                if item_type not in ("master", "release"):
-                    continue
+        known = known_types or {}
+        for data in self._listing_pages(artist_id, concurrent=concurrent):
+            items = [
+                item for item in data.get("releases") or []
+                if item.get("role") in (None, "Main")
+                and item.get("type") in ("master", "release")
+            ]
+            # One /releases lookup per master this page needs typed: a
+            # master carries no format data anywhere but its release page.
+            lookups = [
+                item["main_release"] for item in items
+                if item.get("type") == "master"
+                and item.get("main_release")
+                and not known.get(album_key(item.get("title", "Unknown")))
+            ] if classify else []
+            details = self._lookups(
+                lookups, lambda rid: self.get(f"/releases/{rid}"),
+                limit=_MAX_DETAIL_WORKERS if concurrent else 1,
+                name="releases",
+            )
+            try:
+                yield from self._albums_from(items, known, details)
+            finally:
+                details.cancelled = True
 
-                item_id = item.get("id")
-                year = item.get("year") or None
-                if year is not None and not (1900 <= year <= 2100):
-                    year = None
+    def _albums_from(
+        self, items: list[dict], known: Mapping[str, str], details,
+    ) -> Iterator[tuple[RemoteAlbum, Optional[int]]]:
+        """list_albums' yield for one page's kept items; `details` serves
+        each master's /releases lookup (a _Prefetch or _OneByOne)."""
+        for item in items:
+            item_type = item.get("type")
+            item_id = item.get("id")
+            year = item.get("year") or None
+            if year is not None and not (1900 <= year <= 2100):
+                year = None
 
-                is_master = item_type == "master"
-                release_id = item.get("main_release") if is_master else item_id
-                title = item.get("title", "Unknown")
+            is_master = item_type == "master"
+            release_id = item.get("main_release") if is_master else item_id
+            title = item.get("title", "Unknown")
 
-                stored = (known_types or {}).get(album_key(title))
-                if is_master and stored:
-                    release_type = stored
-                else:
-                    # Masters carry no format data anywhere but their release
-                    # page; standalone releases already carry `format`.
-                    detail = None
-                    if classify and is_master and release_id:
-                        detail = self.get(f"/releases/{release_id}")
-                    release_type = self._classify_release(item, detail)
+            stored = known.get(album_key(title))
+            if is_master and stored:
+                release_type = stored
+            else:
+                # Masters carry no format data anywhere but their release
+                # page; standalone releases already carry `format`. A
+                # master the lookups skipped (classify=False, or no
+                # main_release) is typed from the listing alone.
+                detail = None
+                if is_master and release_id and release_id in details:
+                    detail = details.result(release_id)
+                release_type = self._classify_release(item, detail)
 
-                yield (
-                    RemoteAlbum(
-                        title=title,
-                        year=year,
-                        release_type=release_type,
-                        thumb=item.get("thumb"),
-                        source_album_id=str(release_id) if release_id else None,
-                    ),
-                    item_id if is_master else None,
-                )
+            yield (
+                RemoteAlbum(
+                    title=title,
+                    year=year,
+                    release_type=release_type,
+                    thumb=item.get("thumb"),
+                    source_album_id=str(release_id) if release_id else None,
+                ),
+                item_id if is_master else None,
+            )
 
     def _listing_page(self, artist_id: int, page: int) -> Optional[dict]:
         """One /artists/{id}/releases page: the body, or None for a 404.
@@ -584,8 +640,8 @@ class DiscogsClient(BaseClient):
         Page 1 is fetched alone: it is the only one most artists have, and
         it says how many there are. Once the consumer reads past it, pages
         2..N are fetched on up to _MAX_PAGE_WORKERS threads (fewer with fewer
-        lanes; see _PagePrefetch) and still yielded in order. An uncached page costs time in proportion to
-        the artist's WHOLE catalogue (measured 2026-10-03: Duke Ellington
+        lanes; see _Prefetch) and still yielded in order. An uncached page
+        costs time in proportion to the artist's WHOLE catalogue (measured 2026-10-03: Duke Ellington
         16 s a page, Zappa 3.5 s), so fetched one after another a mega-artist
         held a single lane for hours -- the last 2h53m of prod's 10h39m full
         sync was Mozart alone -- while the other lanes idled. A few pages
@@ -611,20 +667,14 @@ class DiscogsClient(BaseClient):
         if pages is None or pages <= 1:
             return
 
-        workers = (min(pages - 1, len(self._pool.lanes), _MAX_PAGE_WORKERS)
-                   if concurrent else 0)
-        prefetch = (
-            _PagePrefetch(
-                lambda p: self._listing_page(artist_id, p),
-                range(2, pages + 1), workers,
-            )
-            if workers > 1 else None
+        prefetch = self._lookups(
+            range(2, pages + 1), lambda p: self._listing_page(artist_id, p),
+            limit=_MAX_PAGE_WORKERS if concurrent else 1, name="pages",
         )
         try:
             page = 2
             while page <= pages:
-                data = (prefetch.result(page)
-                        if prefetch is not None and page in prefetch
+                data = (prefetch.result(page) if page in prefetch
                         else self._listing_page(artist_id, page))
                 if data is None:
                     # Page 1 answered, so the artist DOES exist. A 404 after
@@ -646,8 +696,18 @@ class DiscogsClient(BaseClient):
             # Lock-free on purpose: this runs when the consumer stops early,
             # and for an abandoned generator the GC runs it on whatever
             # thread happens to allocate -- possibly one holding a lock.
-            if prefetch is not None:
-                prefetch.cancelled = True
+            prefetch.cancelled = True
+
+    def _lookups(self, keys, fetch, *, limit: int, name: str):
+        """A _Prefetch over `keys` on up to `limit` workers (never more than
+        there are lanes), or a _OneByOne when that comes to one worker. A
+        single-lane client therefore fetches lazily on the caller's thread,
+        exactly as before concurrency existed."""
+        keys = list(dict.fromkeys(keys))
+        workers = min(len(keys), len(self._pool.lanes), limit)
+        if workers > 1:
+            return _Prefetch(fetch, keys, workers, name)
+        return _OneByOne(fetch, keys)
 
     # ------------------------------------------------------------------
     # Track fetching

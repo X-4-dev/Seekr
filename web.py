@@ -6083,6 +6083,7 @@ def sync_start(
     # A checkbox: sent as "on" when ticked, absent when not. Form(None), not a
     # string default -- a FastAPI Form default replaces an empty string.
     fill_durations: Optional[str] = Form(None),
+    durations_only: Optional[str] = Form(None),
 ):
     """Start a full sync with the form's options. Mirrors main.full_sync's
     normalization: bad values fall back to the safe defaults rather than
@@ -6097,17 +6098,23 @@ def sync_start(
     if tracks not in ("missing", "owned", "all"):
         tracks = "missing"
     clean_prefix = prefix.rstrip("*%").strip() or None
-    skip_within, skip_label, skip_error = _parse_skip_window(skip)
+    only = (durations_only or "").lower() in ("on", "true", "1", "yes")
+    # Durations only ignores the skip window (see sync_all_artists): the
+    # form defaults to 7d, which would skip every artist synced this week --
+    # the very ones whose stored tracklists the run is for.
+    skip_within, skip_label, skip_error = (
+        (None, None, None) if only else _parse_skip_window(skip))
     if skip_error:
         # Nothing started: a 15k-artist walk is not the right answer to a
         # typo. The message replaces the panel for this response only.
         return _sync_status_response(request, error=skip_error)
-    fill = (fill_durations or "").lower() in ("on", "true", "1", "yes")
+    fill = only or (fill_durations or "").lower() in ("on", "true", "1", "yes")
     run_params = {
         "skip": skip_label if skip_within else None,
         "prefix": clean_prefix,
         "tracks": tracks,
         "fill_durations": fill,
+        "durations_only": only,
     }
 
     # Mirror main.full_sync: acquire non-blocking; if a sync is already
@@ -6123,6 +6130,7 @@ def sync_start(
                     skip_synced_within=skip_within,
                     track_scope=tracks,
                     fill_durations=fill,
+                    durations_only=only,
                 )
                 app_state.full_sync_state = {
                     "summary": summarize_sync_reports(

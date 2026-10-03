@@ -36,6 +36,10 @@ Artists never synced are always included, whatever the window.">
     <input type="checkbox" name="fill_durations" value="on">
     <span>Fill missing track durations</span>
   </label>
+  <label class="field field-check" title="Fill missing track durations and do nothing else: no discography listing, no track fetch, no artwork. Uses the albums and tracklists the last sync stored, so it is much faster than a full sync. Ignores the skip window; albums checked in the last 30 days are skipped.">
+    <input type="checkbox" name="durations_only" value="on">
+    <span>Durations only (no sync)</span>
+  </label>
   <button type="submit">Start full sync</button>
 </form>
 {# Stable live region: the inner #sync-status is swapped on each poll,

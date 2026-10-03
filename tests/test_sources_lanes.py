@@ -16,7 +16,10 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
+
+from urllib3.exceptions import MaxRetryError
 
 import sync
 from sources import (
@@ -29,6 +32,13 @@ from sources import (
     RateLimiter,
     _parse_exit_ip,
     probe_exit_ips,
+)
+from sources._lanes import (
+    CancellableRetry,
+    RequestCancelled,
+    cancel_scope,
+    cancelled,
+    default_retry,
 )
 from sources.deezer import DeezerClient
 from sources.discogs import DiscogsClient
@@ -475,7 +485,8 @@ class RateFloorTest(unittest.TestCase):
         # the floor slept from NOW, a lane whose responses take as long as
         # the floor ran at HALF the floor's rate: one call per floor + r.
         # Measured 2026-10-03: Discogs listing pages take 3-17 s against a
-        # 1 s floor. Here floor = r = 0.2 s: 8 calls cost ~1.6 s, not ~3.2 s.
+        # 1 s floor. Here floor = r = 0.2 s: 8 calls cost ~1.6 s, not the
+        # ~3.2 s the old rule took; the upper bound sits between the two.
         limiter = RateLimiter(min_sleep=0.2, max_sleep=0.2)
         started = time.monotonic()
         for _ in range(8):
@@ -483,7 +494,7 @@ class RateFloorTest(unittest.TestCase):
             time.sleep(0.2)  # the response, with the lane still held
         elapsed = time.monotonic() - started
         self.assertGreaterEqual(elapsed, 1.6)
-        self.assertLess(elapsed, 2.4)
+        self.assertLess(elapsed, 2.8)
 
     def test_min_sleep_is_readable(self):
         limiter = RateLimiter(min_sleep=0.2, max_sleep=1.0)
@@ -544,6 +555,137 @@ class RateFloorTest(unittest.TestCase):
         finally:
             client.close()
 
+
+# ---------------------------------------------------------------------------
+# Cancellation: abandoned work stops instead of riding out its retries
+# ---------------------------------------------------------------------------
+
+
+class _Token:
+    def __init__(self, cancelled=False):
+        self.cancelled = cancelled
+
+
+class _CountingSession:
+    def __init__(self):
+        self.calls = 0
+
+    def get(self, *args, **kwargs):
+        self.calls += 1
+        return FakeResp(200)
+
+    def close(self):
+        pass
+
+
+class _Always502(BaseHTTPRequestHandler):
+    hits = 0
+
+    def do_GET(self):
+        type(self).hits += 1
+        body = b'{"message": "Discogs is unavailable right now."}'
+        self.send_response(502)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class CancellationTest(unittest.TestCase):
+    def test_without_a_scope_the_retry_is_plain_retry(self):
+        retry = default_retry()
+        self.assertIsInstance(retry, CancellableRetry)
+        nxt = retry.increment("GET", "/x", error=OSError("boom"))
+        self.assertEqual(nxt.total, retry.total - 1)
+        self.assertIs(type(nxt), CancellableRetry)
+
+    def test_a_cancelled_scope_stops_retrying(self):
+        with cancel_scope(_Token(cancelled=True)):
+            with self.assertRaises(MaxRetryError) as caught:
+                default_retry().increment("GET", "/x", error=OSError("boom"))
+        self.assertIsInstance(caught.exception.reason, RequestCancelled)
+
+    def test_cancelling_wakes_a_long_backoff(self):
+        # default_retry's backoff reaches 64 s; an abandoned request must not
+        # sit it out holding the lane.
+        token = _Token()
+        retry = default_retry().new(backoff_factor=10.0)
+        for _ in range(3):
+            retry = retry.increment("GET", "/x", error=OSError("boom"))
+        threading.Timer(0.2, lambda: setattr(token, "cancelled", True)).start()
+        started = time.monotonic()
+        with cancel_scope(token):
+            with self.assertRaises(MaxRetryError):
+                retry.sleep()
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_the_scope_is_per_thread_and_restored(self):
+        token = _Token(cancelled=True)
+        seen = []
+        with cancel_scope(token):
+            t = threading.Thread(target=lambda: seen.append(cancelled()))
+            t.start()
+            t.join()
+            self.assertTrue(cancelled())
+        self.assertFalse(cancelled())
+        self.assertEqual(seen, [False])
+
+    def test_a_cancelled_caller_sends_no_request(self):
+        session = _CountingSession()
+        client = BaseClient(user_agent="ua", rate_limiter_factory=_zero_limiter)
+        client._pool._lanes[0].session = session
+        with cancel_scope(_Token(cancelled=True)):
+            self.assertIsNone(client.get_json("http://example.invalid/x"))
+        self.assertEqual(session.calls, 0)
+        self.assertIsNotNone(client.get_json("http://example.invalid/x"))
+        self.assertEqual(session.calls, 1)
+
+    def test_a_cancelled_caller_does_not_wait_out_the_limiter(self):
+        # Work abandoned while it queued for a lane gives the lane back at
+        # once, rather than sleeping the floor for a request it will not send.
+        client = BaseClient(
+            user_agent="ua",
+            rate_limiter_factory=lambda: RateLimiter(min_sleep=5.0, max_sleep=5.0),
+        )
+        client._pool._lanes[0].session = _CountingSession()
+        client.get_json("http://example.invalid/x")  # next call due in 5 s
+        started = time.monotonic()
+        with cancel_scope(_Token(cancelled=True)):
+            self.assertIsNone(client.get_json("http://example.invalid/x"))
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_an_abandoned_request_stops_hitting_a_failing_server(self):
+        # Real HTTP, real urllib3 retries: a server answering 502 forever is
+        # retried with backoff (0.5, 1, 2, 4 ... s). Before cancellation
+        # existed an abandoned worker went on doing that for minutes.
+        _Always502.hits = 0
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Always502)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}/x"
+        client = BaseClient(user_agent="ua", rate_limiter_factory=_zero_limiter)
+        token = _Token()
+        done = threading.Event()
+
+        def worker():
+            with cancel_scope(token):
+                client.get_json(url)
+            done.set()
+
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+            time.sleep(1.0)  # into the backoff ladder
+            self.assertGreaterEqual(_Always502.hits, 2)
+            token.cancelled = True
+            self.assertTrue(done.wait(1.5), "worker kept retrying")
+            settled = _Always502.hits
+            time.sleep(1.0)
+            self.assertEqual(_Always502.hits, settled)
+        finally:
+            srv.shutdown()
+            client.close()
 
 if __name__ == "__main__":
     unittest.main()

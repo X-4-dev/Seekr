@@ -37,6 +37,7 @@ from typing import Iterator, Optional
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import MaxRetryError
 from urllib3.util.retry import Retry
 
 # Ceiling on how long a 429's Retry-After can make us sleep. The sleep holds
@@ -211,6 +212,73 @@ class LanePool:
             lane.session.close()
 
 
+_scope = threading.local()
+
+
+def cancelled() -> bool:
+    """Whether the calling thread's work has been abandoned (cancel_scope)."""
+    token = getattr(_scope, "token", None)
+    return token is not None and bool(getattr(token, "cancelled", False))
+
+
+@contextmanager
+def cancel_scope(token) -> Iterator[None]:
+    """Run the block with `token` -- anything with a `cancelled` attribute --
+    as this thread's cancellation token.
+
+    Once the token reads cancelled, BaseClient skips any GET it has not yet
+    sent and CancellableRetry stops retrying, so a worker fetching for a
+    consumer that has gone away stops within a fraction of a second instead
+    of riding out the whole retry budget (minutes, under default_retry) on
+    a lane other work is waiting for. A request already on the wire still
+    runs to its answer: nothing here can interrupt a socket read.
+    """
+    previous = getattr(_scope, "token", None)
+    _scope.token = token
+    try:
+        yield
+    finally:
+        _scope.token = previous
+
+
+class RequestCancelled(Exception):
+    """The caller abandoned this request (see cancel_scope)."""
+
+
+class CancellableRetry(Retry):
+    """Retry that gives up as soon as the calling thread's work is cancelled.
+
+    Checked before each retry and throughout each backoff sleep -- the sleep
+    is sliced, because a backoff can be 64 s. Without a cancel_scope it is
+    exactly Retry.
+    """
+
+    _SLICE = 0.25
+
+    def _stop(self, url=None, pool=None):
+        raise MaxRetryError(pool, url or "", RequestCancelled("abandoned"))
+
+    def increment(self, method=None, url=None, *args, **kwargs):
+        if cancelled():
+            self._stop(url, kwargs.get("_pool"))
+        return super().increment(method, url, *args, **kwargs)
+
+    def sleep(self, response=None):
+        seconds = None
+        if self.respect_retry_after_header and response:
+            seconds = self.get_retry_after(response)
+        if not seconds:
+            seconds = self.get_backoff_time()
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            if cancelled():
+                self._stop()
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            time.sleep(min(left, self._SLICE))
+
+
 def default_retry() -> Retry:
     """Seekr's sync retry policy: patient, because nothing is waiting on it.
 
@@ -218,7 +286,7 @@ def default_retry() -> Retry:
     (0.5+1+2+4+8+16+32+64). That is correct for a background sync and WRONG for
     anything serving an interactive client -- see bounded_retry().
     """
-    return Retry(
+    return CancellableRetry(
         # total caps ALL retry types combined (connect + read + status).
         # Keep it high enough that a flurry of mixed failures doesn't
         # exhaust the budget before legitimate retries can succeed.

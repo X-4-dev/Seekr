@@ -2549,6 +2549,17 @@ def full_sync(
             "checked in the last 30 days are skipped."
         ),
     ),
+    durations_only: bool = Query(
+        False,
+        description=(
+            "Fill missing track durations and do NOTHING else: no "
+            "discography listing, track fetch, artwork or synced_at stamp. "
+            "Reuses the albums and tracklists a previous sync stored, so it "
+            "is far faster than a sync with fill_durations. Implies "
+            "fill_durations and ignores skip_synced_within (the 30-day "
+            "per-album check is what makes a re-run cheap)."
+        ),
+    ),
 ):
     # Validate and normalise inputs BEFORE taking the lock, so a bad
     # request never has to release it on the error path.
@@ -2569,11 +2580,13 @@ def full_sync(
         clean_prefix = prefix.rstrip("*%").strip() or None
 
     skip_within = None
-    if skip_synced_within:
+    if skip_synced_within and not durations_only:
         try:
             skip_within = parse_duration(skip_synced_within)
         except ValueError as exc:
             raise HTTPException(400, f"Invalid skip_synced_within: {exc}")
+    if durations_only:
+        fill_durations = True
 
     if not _full_sync_lock.acquire(blocking=False):
         return {"status": "sync_already_running"}
@@ -2585,6 +2598,7 @@ def full_sync(
         "prefix": clean_prefix,
         "tracks": tracks,
         "fill_durations": fill_durations,
+        "durations_only": durations_only,
     }
 
     def _run():
@@ -2597,6 +2611,7 @@ def full_sync(
                 skip_synced_within=skip_within,
                 track_scope=tracks,
                 fill_durations=fill_durations,
+                durations_only=durations_only,
             )
             app.state.full_sync_state = {
                 "summary": summarize_sync_reports(
@@ -2623,6 +2638,7 @@ def full_sync(
         "skip_synced_within": str(skip_within) if skip_within else None,
         "tracks": tracks,
         "fill_durations": fill_durations,
+        "durations_only": durations_only,
     }
 
 

@@ -103,6 +103,13 @@ def report(records: list[dict], top: int) -> None:
           f"{sum(a.get('tracks', 0) for a in artists)} tracklists fetched, "
           f"{sum(a.get('deduped', 0) for a in artists)} deduped, "
           f"{sum(a.get('art', 0) for a in artists)} images cached")
+    if start.get("params", {}).get("fill_durations"):
+        tasks = sum(a.get("pool_tasks", 0) for a in artists)
+        rate = tasks / duration if duration else 0.0
+        print(f"durations    {sum(a.get('durations', 0) for a in artists)} track "
+              f"durations filled; {sum(a.get('durations_unreachable', 0) for a in artists)} "
+              f"album(s) left unstamped for a source outage; "
+              f"{tasks} album tasks = {rate:.1f}/s")
     print(f"errors       {errors} across "
           f"{sum(1 for a in artists if a.get('errors'))} artists")
     if not artists:

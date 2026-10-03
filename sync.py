@@ -547,22 +547,74 @@ def _fetch_tracks_for_album(
     again as donors.
 
     Side effects: stores any newly resolved source IDs (deezer_album_id,
-    mb_release_group_id) on the album row.
+    mb_release_group_id) on the album row, and stamps durations_checked_at
+    when the durations were borrowed with every source answering (see
+    _borrow_and_stamp).
+
+    Each source is asked strictly, so one that did not answer is told apart
+    from one with no tracklist. Either way the next source is tried, as
+    before; the difference is only whether the durations stamp may be
+    written.
     """
     asked: list[str] = []
+    outages: list[str] = []
     for source_name in _source_order(sources, db, "TRACK_SOURCE_PRIORITY"):
-        tracks = _fetch_tracks_from_source(
-            sources, db, album, source_name, deezer_catalog)
+        try:
+            tracks = _fetch_tracks_from_source(
+                sources, db, album, source_name, deezer_catalog, strict=True)
+        except Exception:
+            log.info("track fetch: %s did not answer for album %s; trying "
+                     "the next source", source_name, album.get("id"))
+            outages.append(source_name)
+            tracks = None
         if tracks:
             if any(t.duration_s is None for t in tracks):
-                tracks = _borrow_durations(
-                    sources, db, album, tracks,
+                tracks = _borrow_and_stamp(
+                    sources, db, album, artist, tracks,
                     _duration_donors(sources, db, [*asked, source_name]),
-                    deezer_catalog)
+                    deezer_catalog, outages)
             return tracks
         asked.append(source_name)
 
     return None
+
+
+def _borrow_and_stamp(
+    sources: SourceRegistry,
+    db: Database,
+    album: dict,
+    artist: dict,
+    tracks: list[RemoteTrack],
+    donors: list[str],
+    deezer_catalog: Optional[dict[str, int]],
+    outages: list[str],
+) -> list[RemoteTrack]:
+    """_borrow_durations for a tracklist being fetched, then the stamp the
+    duration backfill would write: durations_checked_at, when every source
+    answered.
+
+    Without the stamp, a freshly fetched tracklist that no source could
+    complete stayed eligible for the backfill and the full sync's
+    fill_durations, which asked every source again for an answer they had
+    just given. With it, the album waits DURATION_RECHECK_DAYS like one the
+    backfill checked.
+
+    `outages` carries the sources that already failed while the tracklist
+    itself was being looked for: a source that was down then was never
+    asked as a donor either, so no stamp. Deezer counts as down when the
+    artist's catalog -- the only way to resolve a Deezer id by title --
+    could not be built for an album without one (as in
+    _confirm_no_tracklist).
+    """
+    outages = list(outages)
+    filled = _borrow_durations(sources, db, album, tracks, donors,
+                               deezer_catalog, outages=outages)
+    deezer_unconsulted = (
+        "deezer" in donors and deezer_catalog is None
+        and artist.get("deezer_id") and not album.get("deezer_album_id"))
+    if not outages and not deezer_unconsulted and album.get("id") is not None:
+        db.mark_durations_checked(album["id"])
+    return filled
 
 
 def _source_order(sources: SourceRegistry, db: Database,
@@ -758,6 +810,39 @@ def _fill_artist_durations(
             sum(1 for _, answered in results if not answered))
 
 
+def fill_durations_only(
+    sources: SourceRegistry,
+    db: Database,
+    artist: dict,
+    track_scope: str,
+    *,
+    album_executor: Optional[ThreadPoolExecutor] = None,
+) -> SyncReport:
+    """A full sync's durations-only pass for one artist: the fill_durations
+    step and nothing else.
+
+    No metadata, discography listing, album upsert, track fetch, dedupe,
+    artwork or similar-artists work, and synced_at is left alone -- nothing
+    was synced. The fill reads the albums and tracklists already stored and
+    asks each source only by the ids those albums carry, so it needs none of
+    that: in prod's 2026-10-02 full sync, listings were 71% of artist-worker
+    time and artwork 23%, all of it spent again by a sync run just to fill
+    durations.
+
+    Same albums, rules and stamps as fill_durations inside a sync
+    (_fill_artist_durations): albums in `track_scope` with a track lacking a
+    duration, not checked within DURATION_RECHECK_DAYS; stamped only when
+    every source answered.
+    """
+    report = SyncReport(artist_name=artist["name"])
+    with _phase(report, "durations"):
+        (report.durations_filled,
+         report.durations_unreachable) = _fill_artist_durations(
+            sources, db, artist["id"], track_scope,
+            executor=album_executor, report=report)
+    return report
+
+
 def backfill_wanted_durations(
     sources: SourceRegistry, db: Database, batch: int,
 ) -> tuple[int, int]:
@@ -917,10 +1002,10 @@ def _confirm_no_tracklist(
             return None
         if tracks:
             if any(t.duration_s is None for t in tracks):
-                tracks = _borrow_durations(
-                    sources, db, album, tracks,
+                tracks = _borrow_and_stamp(
+                    sources, db, album, artist, tracks,
                     _duration_donors(sources, db, [*asked, source_name]),
-                    deezer_catalog)
+                    deezer_catalog, [])
             return tracks
         asked.append(source_name)
     log.info("track check: no source has a tracklist for %r (album %s); "
@@ -1568,6 +1653,7 @@ def sync_all_artists(
     skip_synced_within: Optional[timedelta] = None,
     track_scope: str = "missing",
     fill_durations: bool = False,
+    durations_only: bool = False,
 ) -> list[SyncReport]:
     """
     Sync every artist in parallel, bounded by `max_workers` (None resolves
@@ -1580,6 +1666,13 @@ def sync_all_artists(
       - skip_synced_within: skip artists whose synced_at is more recent
         than `now - skip_synced_within`. Artists with no synced_at
         (never synced) always pass this filter.
+
+    `durations_only` runs fill_durations_only for each artist instead of
+    sync_artist: only the duration fill, over what is already stored, with
+    no listing and no synced_at stamp. It ignores skip_synced_within -- a
+    window over synced_at would skip exactly the recently synced artists
+    whose tracklists are the ones to fill; the per-album
+    DURATION_RECHECK_DAYS stamp is what makes a repeat run cheap.
 
     Concurrency has two tiers, both bounded by `max_workers`:
       - The artist pool runs up to `max_workers` artists' discography pulls
@@ -1601,6 +1694,12 @@ def sync_all_artists(
     """
     if max_workers is None:
         max_workers = default_parallel_artists(db)
+    if durations_only:
+        fill_durations = True
+        if skip_synced_within is not None:
+            log.info("sync: durations only -- ignoring skip_synced_within=%s",
+                     skip_synced_within)
+            skip_synced_within = None
 
     # The sync only needs id/name/synced_at, so select exactly those: a full
     # SELECT * drags every artist's multi-KB `profile` bio into the dispatch
@@ -1664,6 +1763,7 @@ def sync_all_artists(
         "prefix": name_prefix,
         "skip_synced_within": str(skip_synced_within) if skip_synced_within else None,
         "track_scope": track_scope, "fill_durations": fill_durations,
+        "durations_only": durations_only,
     }
     # The shared album pool is created OUTSIDE (and so outlives) the artist
     # pool: the inner `with` drains every artist task before the album pool
@@ -1678,14 +1778,23 @@ def sync_all_artists(
         with ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="sync",
         ) as ex:
-            futures = {
-                ex.submit(
-                    sync_artist, sources, db, a["id"],
-                    track_scope=track_scope, album_executor=album_ex,
-                    fill_durations=fill_durations,
-                ): a
-                for a in artists
-            }
+            if durations_only:
+                futures = {
+                    ex.submit(
+                        fill_durations_only, sources, db, a, track_scope,
+                        album_executor=album_ex,
+                    ): a
+                    for a in artists
+                }
+            else:
+                futures = {
+                    ex.submit(
+                        sync_artist, sources, db, a["id"],
+                        track_scope=track_scope, album_executor=album_ex,
+                        fill_durations=fill_durations,
+                    ): a
+                    for a in artists
+                }
             for i, fut in enumerate(as_completed(futures), 1):
                 artist = futures[fut]
                 # Heartbeat: a running 429 tally every N artists, mirroring the
@@ -1712,12 +1821,16 @@ def sync_all_artists(
                         if rep.durations_unreachable:
                             fill += (f" ({rep.durations_unreachable} album(s) "
                                      f"left for a source outage)")
-                    log.info(
-                        "[%d/%d] %s: %d albums, %d tracks%s%s",
-                        i, len(artists), rep.artist_name,
-                        rep.albums_synced, rep.tracks_fetched, fill,
-                        f", errors: {len(rep.errors)}" if rep.errors else "",
-                    )
+                    if durations_only:
+                        log.info("[%d/%d] %s: durations only%s",
+                                 i, len(artists), rep.artist_name, fill)
+                    else:
+                        log.info(
+                            "[%d/%d] %s: %d albums, %d tracks%s%s",
+                            i, len(artists), rep.artist_name,
+                            rep.albums_synced, rep.tracks_fetched, fill,
+                            f", errors: {len(rep.errors)}" if rep.errors else "",
+                        )
                 except Exception:
                     log.exception(
                         "[%d/%d] sync failed: %s",
@@ -1837,6 +1950,8 @@ class _SyncTelemetry:
             "t": "artist", "i": i, "id": artist_id, "name": rep.artist_name,
             "albums": rep.albums_synced, "tracks": rep.tracks_fetched,
             "deduped": rep.albums_deduped, "art": rep.art_fetched,
+            "durations": rep.durations_filled,
+            "durations_unreachable": rep.durations_unreachable,
             "errors": len(rep.errors), "error_sample": rep.errors[:3],
             "timings": {k: round(v, 3) for k, v in rep.timings.items()},
             "pool_tasks": rep.pool_tasks,
@@ -1873,6 +1988,8 @@ class _SyncTelemetry:
             "t": "end", "artists": len(reports),
             "albums": sum(r.albums_synced for r in reports),
             "tracks": sum(r.tracks_fetched for r in reports),
+            "durations": sum(r.durations_filled for r in reports),
+            "durations_unreachable": sum(r.durations_unreachable for r in reports),
             "errors": sum(len(r.errors) for r in reports),
         })
 
@@ -2136,10 +2253,10 @@ def _anchor_titles(sources, source: str, source_artist_id: str) -> set[str]:
     # per master to type it (see DiscogsClient.list_albums), which would turn
     # this bounded probe into up to _ANCHOR_TITLE_PROBE extra requests on the
     # add path. Source-specific because Deezer's list_albums has no such
-    # parameter — and no such cost. concurrent_pages=False for the same
+    # parameter — and no such cost. concurrent=False for the same
     # reason: islice stops early, and parallel page fetches started past
     # page 1 would keep lanes busy on pages nobody reads.
-    kwargs = ({"classify": False, "concurrent_pages": False}
+    kwargs = ({"classify": False, "concurrent": False}
               if source == "discogs" else {})
     try:
         titles = set()
@@ -5333,9 +5450,9 @@ def _catalogue_titles(sources, target_source: str, artist_id, *,
     if client is None:
         # Not a catalogue of zero releases -- a question nobody was asked.
         return None
-    # concurrent_pages=False: this islices to `cap`, so pages fetched ahead
+    # concurrent=False: this islices to `cap`, so pages fetched ahead
     # in parallel would be paid for and never read.
-    kwargs = ({"classify": False, "concurrent_pages": False}
+    kwargs = ({"classify": False, "concurrent": False}
               if target_source == "discogs" else {})
     # Deezer and Discogs artist ids are integers; MusicBrainz's is a UUID.
     # `int()` on a UUID raises, the except below swallowed it as "the source

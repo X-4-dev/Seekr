@@ -105,7 +105,7 @@ class _FakeDiscogs:
         # Records the `classify` flag of each list_albums call, so a caller
         # that only wants titles can be held to not paying for typing.
         self.classify_calls: list[bool] = []
-        self.concurrent_pages_calls: list[bool] = []
+        self.concurrent_calls: list[bool] = []
         self.known_types_calls: list = []
         self._raises = raises
         self._meta = meta if meta is not None else RemoteArtistMeta()
@@ -119,11 +119,11 @@ class _FakeDiscogs:
         return self._resolve_map.get(name)
 
     def list_albums(self, discogs_id, *, classify=True, known_types=None,
-                    concurrent_pages=True):
+                    concurrent=True):
         if self._raises:
             raise RuntimeError("discogs boom")
         self.classify_calls.append(classify)
-        self.concurrent_pages_calls.append(concurrent_pages)
+        self.concurrent_calls.append(concurrent)
         self.known_types_calls.append(known_types)
         return iter(self._albums)
 
@@ -309,7 +309,7 @@ class CollectHelpersTest(unittest.TestCase):
         self.assertEqual(dc.classify_calls, [False])
         # islice stops early: pages fetched ahead in parallel would be paid
         # for and never read.
-        self.assertEqual(dc.concurrent_pages_calls, [False])
+        self.assertEqual(dc.concurrent_calls, [False])
 
     def test_collect_discogs_asks_for_typing(self):
         dc = _FakeDiscogs(albums=[
@@ -490,9 +490,11 @@ class SyncArtistTest(_SyncDBFixture):
         aid = self._add_discogs_artist()
         reg = self._alpha_registry(_Counting(albums=self._alpha()))
         sync.sync_artist(reg, self.db, aid)
-        self.assertEqual(calls, [False, True])  # the fetch, then the check
+        # The fetch, then the check. Both strict since the fetch learned to
+        # tell an outage from "no tracklist" (it may stamp durations).
+        self.assertEqual(calls, [True, True])
         sync.sync_artist(reg, self.db, aid)
-        self.assertEqual(calls, [False, True])
+        self.assertEqual(calls, [True, True])
 
     def test_a_parked_album_is_asked_again_after_the_window(self):
         from db import TRACKS_RECHECK_DAYS
@@ -511,11 +513,17 @@ class SyncArtistTest(_SyncDBFixture):
             [album["id"]])
 
     def test_the_strict_check_saves_a_tracklist_the_fetch_missed(self):
-        # The non-strict fetch read a transient failure as "none"; the check
-        # asks again and saves what it gets rather than parking the album.
+        # The fetch met a transient failure and moved on with nothing; the
+        # check asks again and saves what it gets rather than parking the
+        # album.
         class _Flaky(_FakeDiscogs):
+            asked = 0
+
             def fetch_tracks(self, master_id, strict=False):
-                return [RemoteTrack(1, 1, "Song A", 200)] if strict else None
+                type(self).asked += 1
+                if type(self).asked == 1:
+                    raise SourceUnavailable("discogs: transient")
+                return [RemoteTrack(1, 1, "Song A", 200)]
 
         aid = self._add_discogs_artist()
         report = sync.sync_artist(

@@ -1206,7 +1206,8 @@ class FullSyncTest(_MainFixture):
         # Query() defaults that only resolve under the HTTP stack; pass them
         # explicitly when invoking the handler directly.
         params = dict(workers=None, prefix=None,
-                      skip_synced_within=None, tracks="missing")
+                      skip_synced_within=None, tracks="missing",
+                      fill_durations=False, durations_only=False)
         params.update(kw)
         return main.full_sync(self._FakeBG(), **params)
 
