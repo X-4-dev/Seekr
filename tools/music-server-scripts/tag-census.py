@@ -270,10 +270,13 @@ def report(args):
         print(f"  ID3v{version}: {n}")
 
     exact, desc = beets_keys()
+    # Count off the key_id index alone and join files only for each key's
+    # example: joining every file_keys row (tens of millions on a full
+    # collection) to files is a random read per row.
     rows = conn.execute(
-        "SELECT k.key, COUNT(*), MIN(f.path) FROM keys k "
-        "JOIN file_keys fk ON fk.key_id = k.id JOIN files f ON f.id = fk.file_id "
-        "GROUP BY k.id").fetchall()
+        "SELECT k.key, c.n, f.path FROM "
+        "(SELECT key_id, COUNT(*) AS n, MIN(file_id) AS first FROM file_keys GROUP BY key_id) c "
+        "JOIN keys k ON k.id = c.key_id JOIN files f ON f.id = c.first").fetchall()
     rows = [(is_beets(key, exact, desc), key, n, sample) for key, n, sample in rows]
     rows.sort(key=lambda r: (r[0], -r[2], r[1]))
     width = max((len(r[1]) for r in rows), default=3)
