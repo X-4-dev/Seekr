@@ -3,7 +3,7 @@ library: /home/debian/beets/library.db
 #This sets where I want my music stored (directory), and where the database file is located (library).
 
 pluginpath: [/home/debian/beets/plugins]
-plugins: duplicates fetchart embedart musicbrainz deezer discogs missing mbsync lyrics beettiming indexedpaths discard_weak discogspacer filenametracks fromfilename
+plugins: duplicates fetchart embedart musicbrainz deezer discogs missing mbsync lyrics beettiming indexedpaths discard_weak discogspacer filenametracks fromfilename zero
 #These are the plugins that I use to maintain my metadata. "the" is able to recognize prefixes in artist names, and move them to the end of the string. "fetchart" and "embedart" are relatively self-explanatory. "scrub" clears all metadata before applying the new, clean metadata.
 
 beettiming:
@@ -120,6 +120,10 @@ discard_weak:
     path_check_dry_run: no  # keep until the would-path_mismatch lines look right
     path_min_similarity: 0.8
     relabel_import_log: yes
+
+zero:
+  fields: comments
+  update_database: true
 
 paths:
     default: $albumartist/$album%if{$original_year, ($original_year),%if{$year, ($year)}}/$disc-$track $title
