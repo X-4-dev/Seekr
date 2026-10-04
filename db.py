@@ -831,10 +831,10 @@ class Database:
         96 ms and 1.3 ms. (owned_album_titles' `+owned` predates this and
         is the same trap worked around one query at a time.)
 
-        Run at every startup, not once in a migration: a new install
-        migrates an empty database, and statistics gathered then describe
-        nothing; the library grows into the trap afterwards. Startup alone
-        is not enough either -- see planner_stats_outgrown.
+        Not once in a migration: a new install migrates an empty database,
+        and statistics gathered then describe nothing; the library grows into
+        the trap afterwards. Startup gathers them only when there are none
+        (ensure_planner_stats); after that, see planner_stats_outgrown.
 
         The sample is corrected for _FLAG_LED_INDEXES (see there), then
         reloaded: ANALYZE loads what it wrote, not a later edit, and
@@ -873,6 +873,48 @@ class Database:
             conn.execute("RELEASE planner_stats")
             # Still under the write lock: nothing has grown since the ANALYZE.
             self._planner_stats_marks = self._planner_stats_marks_of(conn)
+
+    def ensure_planner_stats(self) -> list[str]:
+        """Startup's statistics: adopt the stored ones when they cover every
+        index, gather them (refresh_planner_stats) when they do not. Returns
+        what was missing -- ["(never gathered)"] or the uncovered indexes --
+        so empty means adopted.
+
+        sqlite_stat1 lives in the database file, so the last process's
+        statistics are still in force; gathering them again at every boot
+        is what made startup slow. ANALYZE counts every table exactly, even
+        under analysis_limit: 1.6 GB of reads on the 3.7 GB production
+        database, 177 s with a cold page cache after a restart (0.3 s warm).
+        Adopting them costs one rowid seek per table (_planner_stats_marks_of),
+        and the planner-stats loop re-gathers when the library outgrows them.
+
+        Gathered still when there are none (a new install, or a process that
+        never got as far as refresh_planner_stats), and when an index on a
+        non-empty table has no row: one a migration added since. ANALYZE
+        writes a row for every index of a table with rows -- `0 0` for an
+        empty partial one -- and none for an empty table, which needs none.
+        """
+        with self._ro() as conn:
+            if conn.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_stat1'"
+                    ).fetchone() is None:
+                missing = ["(never gathered)"]
+            else:
+                missing = [
+                    index for index, table in conn.execute(
+                        "SELECT name, tbl_name FROM sqlite_schema"
+                        " WHERE type = 'index'"
+                        " AND tbl_name NOT LIKE 'sqlite\\_%' ESCAPE '\\'"
+                        " AND name NOT IN"
+                        " (SELECT idx FROM sqlite_stat1 WHERE idx IS NOT NULL)"
+                    ).fetchall()
+                    if conn.execute(
+                        f'SELECT 1 FROM "{table}" LIMIT 1').fetchone()]
+            if not missing:
+                self._planner_stats_marks = self._planner_stats_marks_of(conn)
+                return []
+        self.refresh_planner_stats()
+        return missing
 
     # When a table holds this many times the rows its statistics describe,
     # they are gathered again. Measured on the production snapshot under

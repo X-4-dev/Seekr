@@ -4008,6 +4008,74 @@ class PlannerStatsGrowthTest(_DBFixture):
             fresh.close()
 
 
+class EnsurePlannerStatsTest(_DBFixture):
+    """Database.ensure_planner_stats -- startup adopts the statistics stored
+    in the file instead of re-gathering them: a full ANALYZE read 1.6 GB and
+    took 177 s at boot on the production database with a cold cache."""
+
+    def setUp(self):
+        super().setUp()
+        PlannerStatsGrowthTest._add_artist_albums(self, 1, range(20))
+
+    def _analyzes(self, db: Database) -> list[str]:
+        seen = []
+        conn = db._connect()
+        conn.set_trace_callback(seen.append)
+        try:
+            missing = db.ensure_planner_stats()
+        finally:
+            conn.set_trace_callback(None)
+        self._missing = missing
+        return [s for s in seen if s.lstrip().upper().startswith("ANALYZE")]
+
+    def test_a_database_never_analyzed_is_gathered(self):
+        self.assertTrue(self._analyzes(self.db))
+        self.assertEqual(self._missing, ["(never gathered)"])
+        self.assertEqual(self.db._planner_stats_marks["albums"][2], 20)
+
+    def test_stored_statistics_are_adopted_without_an_analyze(self):
+        self.db.refresh_planner_stats()
+        fresh = Database(str(self.db_path))
+        try:
+            self.assertEqual(self._analyzes(fresh), [])
+            self.assertEqual(self._missing, [])
+            # The marks the outgrown check measures growth from.
+            self.assertEqual(fresh._planner_stats_marks,
+                             self.db._planner_stats_marks)
+        finally:
+            fresh.close()
+
+    def test_adopted_statistics_still_regather_when_outgrown(self):
+        self.db.refresh_planner_stats()
+        fresh = Database(str(self.db_path))
+        try:
+            fresh.ensure_planner_stats()
+            for artist in range(2, 40):
+                PlannerStatsGrowthTest._add_artist_albums(
+                    self, artist, range(100))
+            self.assertIn("albums", fresh.refresh_planner_stats_if_outgrown())
+        finally:
+            fresh.close()
+
+    def test_an_index_added_since_on_a_table_with_rows_is_gathered(self):
+        self.db.refresh_planner_stats()
+        with self.db._tx() as conn:
+            conn.execute("CREATE INDEX idx_test_albums_year ON albums (year)")
+        self.assertTrue(self._analyzes(self.db))
+        self.assertEqual(self._missing, ["idx_test_albums_year"])
+        with self.db._ro() as conn:
+            self.assertIsNotNone(conn.execute(
+                "SELECT 1 FROM sqlite_stat1"
+                " WHERE idx = 'idx_test_albums_year'").fetchone())
+
+    def test_empty_tables_and_an_empty_queue_need_no_rows(self):
+        # Nothing wanted: idx_albums_wanted (partial) is empty, and most
+        # tables have no rows at all, so ANALYZE wrote nothing for them.
+        self.db.refresh_planner_stats()
+        self.assertEqual(self._analyzes(self.db), [])
+        self.assertEqual(self._missing, [])
+
+
 class PlannerStatsLoopTest(_DBFixture):
     """main._planner_stats_once: the background check's body."""
 

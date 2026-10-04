@@ -814,16 +814,21 @@ async def lifespan(app: FastAPI):
     global sources
     db.init()
     _seed_admin_from_env(db)
-    # Query-planner statistics, every boot: without them an `artist_id = ? AND
-    # owned = ?` query scans every album with that `owned` (14 s on the
-    # production snapshot). Bounded at 0.6 s there; see
-    # Database.refresh_planner_stats. Non-fatal: a failure leaves the old
+    # Query-planner statistics: without them an `artist_id = ? AND owned = ?`
+    # query scans every album with that `owned` (14 s on the production
+    # snapshot). The stored ones are adopted; they are gathered only when
+    # missing -- a full ANALYZE is minutes on a cold cache (see
+    # Database.ensure_planner_stats). Non-fatal: a failure leaves the old
     # plans, slow but correct, and the planner-stats loop retries it.
     try:
         _t0 = time.monotonic()
-        db.refresh_planner_stats()
-        log.info("planner statistics refreshed in %.1fs",
-                 time.monotonic() - _t0)
+        _missing = db.ensure_planner_stats()
+        if _missing:
+            log.info("planner statistics gathered in %.1fs (missing: %s)",
+                     time.monotonic() - _t0, ", ".join(_missing))
+        else:
+            log.info("planner statistics adopted in %.1fs",
+                     time.monotonic() - _t0)
     except Exception:
         log.exception("planner statistics refresh failed")
     # Prune download-activity rows past the retention window. IP/User-Agent are
