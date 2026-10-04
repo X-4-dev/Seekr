@@ -3939,6 +3939,53 @@ class PlannerStatsGrowthTest(_DBFixture):
         self.assertIn("albums", grown)
         self.assertEqual(self._described_rows("albums"), 20 + 119 * 100)
 
+    def test_only_the_tables_that_grew_are_analyzed(self):
+        # A whole-database ANALYZE reads every table (1.6 GB in production),
+        # under the write lock; a grown albums table is no reason to.
+        # artists (1 -> 120) is under the row floor, but past the factor:
+        # left out, the queue plans scan it (the test below this one's).
+        self._import()
+        seen = []
+        conn = self.db._connect()
+        conn.set_trace_callback(seen.append)
+        try:
+            self.assertEqual(self.db.refresh_planner_stats_if_outgrown(),
+                             ["albums"])
+        finally:
+            conn.set_trace_callback(None)
+        self.assertEqual(
+            [s for s in seen if s.lstrip().upper().startswith("ANALYZE")
+             and s.strip() != "ANALYZE sqlite_schema"],
+            ['ANALYZE main."albums"', 'ANALYZE main."artists"'])
+
+    def test_a_table_not_analyzed_keeps_its_growth_mark(self):
+        # 1,100 artists outgrow their statistics; albums grow 20 -> 35, short
+        # of the factor. Re-marking albums as of now would forget those 15.
+        with self.db._tx() as conn:
+            conn.executemany(
+                "INSERT INTO artists (id, source, source_artist_id, name,"
+                " normalized_name, monitor_mode, added_at)"
+                " VALUES (?, 'musicbrainz', ?, ?, ?, 'all', 'now')",
+                [(a, str(a), f"A{a}", f"a{a}") for a in range(2, 1102)])
+        self._add_artist_albums(1, range(20, 35))
+        before = self.db._planner_stats_marks["albums"]
+        self.assertEqual(self.db.refresh_planner_stats_if_outgrown(),
+                         ["artists"])
+        self.assertEqual(self.db._planner_stats_marks["albums"], before)
+        self.assertEqual(self._described_rows("albums"), 20)
+        self.assertEqual(self._described_rows("artists"), 1101)
+
+    def test_a_scoped_refresh_still_restates_owned(self):
+        self._import()
+        self.db.refresh_planner_stats_if_outgrown()
+        with self.db._ro() as conn:
+            (stat,) = conn.execute(
+                "SELECT stat FROM sqlite_stat1"
+                " WHERE idx = 'idx_albums_owned_release_key'").fetchone()
+        # Every album unowned: one value, so rows per value = all rows, where
+        # the sample says ~_ANALYSIS_LIMIT.
+        self.assertEqual(stat.split()[:2], [str(20 + 119 * 100)] * 2)
+
     def test_the_queue_plans_for_the_library_it_grew_into(self):
         self._import()
         self.db.refresh_planner_stats_if_outgrown()

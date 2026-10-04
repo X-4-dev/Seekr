@@ -820,7 +820,7 @@ class Database:
         conn.execute("UPDATE sqlite_stat1 SET stat = ? WHERE idx = ?",
                      (" ".join(fields), index))
 
-    def refresh_planner_stats(self) -> None:
+    def refresh_planner_stats(self, tables: list[str] | None = None) -> None:
         """Gather SQLite query-planner statistics (ANALYZE into sqlite_stat1).
 
         Without them SQLite cannot tell that `artist_id` is selective and
@@ -854,13 +854,32 @@ class Database:
         restatement failing after it would leave the sample -- 600x wrong on
         `owned` -- as the statistics. On failure the previous statistics are
         kept, and reloaded, since the failed ANALYZE loaded its own.
+
+        `tables` limits the pass to those tables (refresh_planner_stats_if_
+        outgrown passes the ones that grew): analysis_limit bounds only the
+        sampling, and ANALYZE still reads every table it counts -- 1.6 GB on
+        the production database, minutes on a cold cache, all of it under
+        the write lock. The other tables keep their statistics and their
+        growth marks; resetting a mark would forget growth since it was set.
         """
         with self._tx() as conn:
             conn.execute("SAVEPOINT planner_stats")
             try:
                 conn.execute(f"PRAGMA analysis_limit={self._ANALYSIS_LIMIT}")
-                conn.execute("ANALYZE")
+                if tables is None:
+                    conn.execute("ANALYZE")
+                else:
+                    for table in tables:
+                        conn.execute(f'ANALYZE main."{table}"')
                 for index in self._FLAG_LED_INDEXES:
+                    if tables is not None:
+                        # Restated already, if its table was not analyzed.
+                        row = conn.execute(
+                            "SELECT tbl_name FROM sqlite_schema"
+                            " WHERE type = 'index' AND name = ?",
+                            (index,)).fetchone()
+                        if row is None or row[0] not in tables:
+                            continue
                     self._restate_flag_led_index(conn, index)
                 conn.execute("CREATE TABLE _planner_stats_reload (x)")
                 conn.execute("DROP TABLE _planner_stats_reload")
@@ -872,7 +891,11 @@ class Database:
             conn.execute("ANALYZE sqlite_schema")
             conn.execute("RELEASE planner_stats")
             # Still under the write lock: nothing has grown since the ANALYZE.
-            self._planner_stats_marks = self._planner_stats_marks_of(conn)
+            if tables is None:
+                self._planner_stats_marks = self._planner_stats_marks_of(conn)
+            else:
+                self._planner_stats_marks.update(
+                    self._planner_stats_marks_of(conn, tables))
 
     def ensure_planner_stats(self) -> list[str]:
         """Startup's statistics: adopt the stored ones when they cover every
@@ -930,11 +953,13 @@ class Database:
     _STATS_GROWTH_MIN_ROWS = 1000
 
     @staticmethod
-    def _planner_stats_marks_of(conn: sqlite3.Connection) -> dict:
-        """Per ordinary table: (max rowid, rows, rows the statistics
-        describe) as of now. The first field of a sqlite_stat1 row is the
-        rows its index holds: the table's exact count for a full index, fewer
-        for a partial one -- hence the largest. An empty table has no row."""
+    def _planner_stats_marks_of(conn: sqlite3.Connection,
+                                tables: list[str] | None = None) -> dict:
+        """Per ordinary table (or just `tables`): (max rowid, rows, rows the
+        statistics describe) as of now. The first field of a sqlite_stat1 row
+        is the rows its index holds: the table's exact count for a full
+        index, fewer for a partial one -- hence the largest. An empty table
+        has no row."""
         described: dict[str, int] = {}
         for tbl, stat in conn.execute(
                 "SELECT tbl, stat FROM sqlite_stat1 WHERE stat <> ''"):
@@ -944,15 +969,18 @@ class Database:
                 "SELECT name FROM pragma_table_list"
                 " WHERE schema = 'main' AND type = 'table' AND wr = 0"
                 " AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'").fetchall():
+            if tables is not None and table not in tables:
+                continue
             top = conn.execute(
                 f'SELECT max(rowid) FROM "{table}"').fetchone()[0] or 0
             rows = described.get(table, 0)
             marks[table] = (top, rows, rows)
         return marks
 
-    def planner_stats_outgrown(self) -> list[str]:
+    def planner_stats_outgrown(self, min_rows: int | None = None) -> list[str]:
         """Tables that now hold _STATS_GROWTH_FACTOR times the rows their
-        statistics describe (and _STATS_GROWTH_MIN_ROWS more).
+        statistics describe (and `min_rows`, by default
+        _STATS_GROWTH_MIN_ROWS, more).
 
         Statistics are gathered at startup and describe the library as it
         was then. A restart early in an import leaves statistics of an
@@ -967,12 +995,14 @@ class Database:
         -- rows inserted and deleted again, as claims are -- moves the mark
         up instead, so the same churn is not counted twice.
         """
+        if min_rows is None:
+            min_rows = self._STATS_GROWTH_MIN_ROWS
         marks = self._planner_stats_marks
         grown = []
         with self._ro() as conn:
             for table, (mark, rows_at_mark, described) in list(marks.items()):
                 limit = max(described * self._STATS_GROWTH_FACTOR,
-                            described + self._STATS_GROWTH_MIN_ROWS)
+                            described + min_rows)
                 try:
                     top = conn.execute(
                         f'SELECT max(rowid) FROM "{table}"').fetchone()[0] or 0
@@ -989,13 +1019,23 @@ class Database:
         return grown
 
     def refresh_planner_stats_if_outgrown(self) -> list[str]:
-        """refresh_planner_stats when planner_stats_outgrown names a table,
-        or when no refresh has succeeded in this process yet (the startup one
-        failed); returns the tables that set it off, or ["(never gathered)"]."""
-        grown = (self.planner_stats_outgrown() if self._planner_stats_marks
-                 else ["(never gathered)"])
-        if grown:
+        """refresh_planner_stats of the tables planner_stats_outgrown names,
+        or of every table when no refresh has succeeded in this process yet
+        (the startup one failed); returns the tables that set it off, or
+        ["(never gathered)"]."""
+        if not self._planner_stats_marks:
             self.refresh_planner_stats()
+            return ["(never gathered)"]
+        grown = self.planner_stats_outgrown()
+        if grown:
+            # Plans weigh tables against each other: albums re-gathered
+            # against an artists table still described as 1 row (grown to
+            # 120, under the row floor) puts artists on the outside of the
+            # queue. The floor decides WHETHER to refresh; once refreshing,
+            # every table past the growth factor goes too -- the small ones
+            # the floor ignored are the cheap ones to read.
+            self.refresh_planner_stats(sorted(
+                set(grown) | set(self.planner_stats_outgrown(min_rows=1))))
         return grown
 
     def _genre_formula_params(self) -> list:
