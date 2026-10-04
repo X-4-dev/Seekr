@@ -50,7 +50,12 @@
       {% endif %}
       <ol class="tracklist">
         {% for tr in medium.tracks %}
-        <li>{{ tr.title }}</li>
+        {# A sync stores source durations for albums with no files, so an
+           unowned listing shows them the way the player rows above do. #}
+        <li>{{ tr.title }}
+          {%- if tr.durationSeconds %}
+          <span class="listen-dur muted">{{ tr.durationSeconds|mmss }}</span>
+          {%- endif %}</li>
         {% endfor %}
       </ol>
     {% endfor %}

@@ -900,6 +900,27 @@ class ArtRouteTest(_RouteFixture):
         self.assertEqual(r.status_code, 200)
         self.assertIn("T", r.text)
 
+    def test_album_tracks_fragment_shows_synced_durations(self):
+        # An unowned album has no files to read a length from; the duration
+        # a sync stored from the source is what the listing shows.
+        aid = self._artist("Timed")
+        self.db.upsert_albums(aid, [{
+            "title": "Alb", "year": 2000, "thumb": None, "release_type": "Album",
+            "source": "discogs", "source_priority": 0, "discogs_master_id": 2,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        album_id = self.db.get_albums_for_artist(aid)[0]["id"]
+        self.db.save_tracks(album_id, [
+            {"medium_number": 1, "position": 1, "title": "Timed One",
+             "duration_s": 245},
+            {"medium_number": 1, "position": 2, "title": "Untimed Two"},
+        ])
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("4:05", r.text)
+        # No duration renders nothing, not "0:00".
+        self.assertEqual(r.text.count("listen-dur"), 1)
+
     def test_album_tracks_404(self):
         r = self.client.get("/ui/albums/999/tracks", headers=_HEADERS)
         self.assertEqual(r.status_code, 404)
