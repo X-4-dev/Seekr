@@ -82,12 +82,18 @@ lyrics:
     auto: yes
     fallback: ''
     dist_thresh: 0.20
-    sources: [lrclib, lrcmux, genius]
+    sources: [lrclib, lrcmux]   # genius removed 2026-10-06 (separate Genius run later)
     synced: no
+    keep_synced: no
     genius_api_keys_file: /home/debian/beets/genius_keys.txt
+    log_file: /home/debian/beets/lyrics.tsv
+    error_log: /home/debian/beets/error-lyrics.log
+    skip_file: /home/debian/beets/skips-lyrics.txt
     proxy: http://100.64.10.14:3128
-    no_proxy: [lrclib.net]
+#    no_proxy: [lrclib.net]
     threads: 4
+    lrclib:
+        url: http://127.0.0.1:3300/api   # local mirror, /srv/lrclib (2026-10-06)
 
 fetchart:
     midwidth: 400
@@ -127,3 +133,5 @@ zero:
 
 paths:
     default: $albumartist/$album%if{$original_year, ($original_year),%if{$year, ($year)}}/$disc-$track $title
+
+

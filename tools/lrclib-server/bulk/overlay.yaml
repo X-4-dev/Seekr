@@ -1,0 +1,5 @@
+# Bulk lyrics run 2026-10-06: the local LRCLIB mirror only. lrcmux and Genius come
+# later as a separate pass over what the mirror misses (this run's own skip file
+# keeps those items eligible for it).
+lyrics:
+    sources: [lrclib]
