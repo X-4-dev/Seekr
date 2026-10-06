@@ -39,10 +39,16 @@ import requests
 DEFAULT_URL = "http://localhost:8000"
 #: Seconds between /scan/status polls while tailing a run.
 SCAN_POLL_SECONDS = 5
-#: Read timeout. Generous because a full sync or import runs inside the
-#: request on some endpoints; the scan does not, which is why it is the one
-#: command that starts a job and polls rather than waiting on a socket.
-TIMEOUT = (10, 300)
+#: (connect, read). The read is generous because a full sync or import runs
+#: inside the request on some endpoints; the scan does not, which is why it is
+#: the one command that starts a job and polls rather than waiting on a
+#: socket. The connect was 10s, and a scan keeping the server's one process
+#: busy (it went `unhealthy`, 2026-10-06) missed it over the tailnet.
+TIMEOUT = (30, 300)
+#: How long the scan tail keeps polling through failed status calls before
+#: it gives up. The scan is a server-side job: losing the tail never stops
+#: it, so one missed poll must not end the tail either.
+SCAN_POLL_OUTAGE_SECONDS = 30 * 60
 
 
 def _base() -> str:
@@ -195,10 +201,39 @@ def cmd_scan(ns):
     if ns.no_wait:
         print("Scan started.")
         return 0
+    return _tail_scan()
 
+
+def cmd_scan_watch(ns):
+    """Tail the running scan without starting one; the last run's summary
+    if none is running. `scan` answers a running scan with a 409 on purpose
+    (autotag.sh must not mistake someone else's run for its own), so this is
+    how a dropped tail reattaches."""
+    return _tail_scan()
+
+
+def _tail_scan() -> int:
     last = None
+    down_since = None
     while True:
-        status_code, state = call("GET", "/scan/status")
+        try:
+            status_code, state = call("GET", "/scan/status")
+        except requests.RequestException as exc:
+            now = time.monotonic()
+            if down_since is None:
+                down_since = now
+                print(f"  status poll failed, retrying: {exc}", file=sys.stderr)
+            elif now - down_since > SCAN_POLL_OUTAGE_SECONDS:
+                print(f"seekr-agent: {_base()} unreachable for "
+                      f"{SCAN_POLL_OUTAGE_SECONDS // 60} min; the scan keeps "
+                      "running on the server. Reattach with "
+                      "`seekr-agent scan-watch`.", file=sys.stderr)
+                return 2
+            time.sleep(SCAN_POLL_SECONDS)
+            continue
+        if down_since is not None:
+            down_since = None
+            print("  status poll reconnected", file=sys.stderr)
         if status_code >= 400:
             return emit(status_code, state)
         progress = state.get("progress")
@@ -243,6 +278,7 @@ COMMANDS = {
     "lastfm-similar-import": cmd_lastfm_similar_import,
     "scan": cmd_scan,
     "scan-cancel": cmd_scan_cancel,
+    "scan-watch": cmd_scan_watch,
 }
 
 #: A minimal invocation of every command, used by the test that asserts each
@@ -267,6 +303,7 @@ SMOKE_ARGV = {
     "lastfm-similar-import": ["lastfm-similar-import", "x"],
     "scan": ["scan", "--no-wait"],
     "scan-cancel": ["scan-cancel"],
+    "scan-watch": ["scan-watch"],
 }
 
 _MONITOR_MODES = ("all", "selected", "none")
@@ -369,6 +406,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     add("scan-cancel",
         help="stop the running scan at the next artist folder")
+    add("scan-watch",
+        help="follow the running scan (or show the last one's result)")
 
     return parser
 

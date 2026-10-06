@@ -101,6 +101,11 @@ docker exec -it collection-agent seekr-agent scan
 # Ctrl-C stops the TAIL, not the run - the scan is a background job on the
 # server. This is the gesture that stops it, at the next artist folder:
 docker exec -it collection-agent seekr-agent scan-cancel
+
+# Follow a scan that is already running (a second `scan` refuses with
+# "A scan is already running."), or show the last run's result. The tail
+# rides out failed status polls for 30 minutes before giving up.
+docker exec -it collection-agent seekr-agent scan-watch
 ```
 
 ## Diagnostics

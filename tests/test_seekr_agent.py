@@ -258,6 +258,58 @@ class ScanCommandTest(unittest.TestCase):
         with _api(status_code=409, payloads=[{"detail": "already"}]) as (a, api):
             code = a.main(["scan"])
         self.assertNotEqual(code, 0)
+        # It does not attach: autotag.sh would take another run's exit as
+        # its own. scan-watch is the deliberate way to follow that run.
+        self.assertEqual(len(api.calls), 1)
+
+    def test_scan_watch_tails_without_starting_a_scan(self):
+        with _api(payloads=[
+                {"running": True, "progress": {"done": 1, "total": 2},
+                 "summary": None, "error": None},
+                {"running": False, "progress": None,
+                 "summary": {"stats": {}}, "error": None}]) as (a, api):
+            with patch.object(a.time, "sleep"):
+                code = a.main(["scan-watch"])
+        self.assertEqual(code, 0)
+        self.assertEqual([(c["method"], api.path(i))
+                          for i, c in enumerate(api.calls)],
+                         [("GET", "/scan/status")] * 2)
+
+    def test_a_failed_poll_does_not_end_the_tail(self):
+        """2026-10-06: one connect timeout on /scan/status killed the tail
+        of a scan that ran on for hours. The run is server-side; the tail
+        must outlast a blip."""
+        api = _Api(payloads=[
+            {"started": True},
+            {"running": False, "progress": None,
+             "summary": {"stats": {}}, "error": None}])
+        agent = _load()
+        blips = [agent.requests.ConnectTimeout("blip")] * 2
+
+        def flaky(method, url, **kw):
+            if method == "GET" and blips:
+                raise blips.pop()
+            return api.request(method, url, **kw)
+
+        with patch.dict("os.environ", {"SEEKR_URL": "http://seekr:8000",
+                                       "SEEKR_API_KEY": "k"}), \
+                patch.object(agent.requests, "request", flaky), \
+                patch.object(agent.time, "sleep"):
+            code = agent.main(["scan"])
+        self.assertEqual(code, 0)
+        self.assertEqual(blips, [])
+
+    def test_the_tail_gives_up_after_its_outage_budget(self):
+        agent = _load()
+        clock = iter(range(0, 10_000, 600))
+        with patch.dict("os.environ", {"SEEKR_URL": "http://seekr:8000",
+                                       "SEEKR_API_KEY": "k"}), \
+                patch.object(agent.requests, "request",
+                             side_effect=agent.requests.ConnectTimeout("down")), \
+                patch.object(agent.time, "monotonic", lambda: next(clock)), \
+                patch.object(agent.time, "sleep"):
+            code = agent.main(["scan-watch"])
+        self.assertEqual(code, 2)
 
 
 class ItHoldsNoLogicTest(unittest.TestCase):
@@ -291,14 +343,14 @@ class ItHoldsNoLogicTest(unittest.TestCase):
         """A soft ceiling with a hard purpose: the CLI reached 7,314 lines one
         reasonable addition at a time. Raising this is allowed; doing it
         without noticing is not."""
-        self.assertLess(len(self.source.splitlines()), 400)
+        self.assertLess(len(self.source.splitlines()), 450)
 
     def test_every_command_makes_exactly_one_request(self):
         """`scan` is the sole exception, and it is exempted by name so a
         second multi-call command has to be added here deliberately."""
         agent = _load()
         for command in agent.COMMANDS:
-            if command in ("scan", "user"):
+            if command in ("scan", "scan-watch", "user"):
                 continue
             with self.subTest(command=command):
                 argv = agent.SMOKE_ARGV[command]
