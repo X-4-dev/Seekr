@@ -28,7 +28,7 @@ import sqlite3
 import textwrap
 import threading
 import time
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -47,12 +47,14 @@ from unidecode import unidecode
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
 from urllib3.util.retry import Retry
+from mediafile import MediaFile, UnreadableFileError
+import beets
 from beets import plugins, ui
 from beets.autotag import string_dist
 from beets.dbcore import types
-from beets.dbcore.query import FalseQuery
-from beets.library import Item, parse_query_string
-from beets.util import displayable_path
+from beets.dbcore.query import FalseQuery, InQuery
+from beets.library import Item, ReadError, WriteError, parse_query_string
+from beets.util import displayable_path, syspath
 from beets.util.config import sanitize_choices
 from beets.util.lyrics import INSTRUMENTAL_LYRICS, Lyrics
 from ._utils.requests import (
@@ -2761,6 +2763,66 @@ class CommitBatch:
             tx.__exit__(None, None, None)
 
 
+def write_media(path: bytes, tags: dict[str, Any], id3v23: bool) -> None:
+    """The file half of ``Item.write`` (beets 2.14.1): open, update, save.
+
+    Touches no database and no plugin, so :class:`TagWriter` runs it on its
+    pool.
+    """
+    try:
+        mediafile = MediaFile(syspath(path), id3v23=id3v23)
+    except UnreadableFileError as exc:
+        raise ReadError(path, exc)
+    mediafile.update(tags)
+    try:
+        mediafile.save()
+    except UnreadableFileError as exc:
+        raise WriteError(path, exc)
+
+
+class TagWriter:
+    """``Item.write`` split so the file work runs on a pool of threads.
+
+    Writing a file was half of a threaded ``beet lyrics``'s main thread
+    (measured 2026-10-06: mutagen reads the whole tag, then moves the audio
+    when the lyrics outgrow the tag's padding). Files are independent, and
+    mutagen's file I/O runs outside the GIL.
+
+    What stays on the main thread is building the tags and the
+    ``write``/``after_write`` events (``zero`` edits the tags there). The
+    tags are ``Item.write``'s ``dict(item)`` filtered to ``_media_fields``,
+    read straight from those fields: they are all the item's own, and
+    ``dict(item)`` would also query the album for its keys.
+    """
+
+    def __init__(self, workers: int) -> None:
+        self._pool = ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="lyrics-write"
+        )
+
+    def submit(self, item: Item, tags: dict[str, Any]) -> Future:
+        """Start writing ``item`` to its file; call :meth:`finish` after."""
+        path = item.path
+        id3v23 = beets.config["id3v23"].get(bool)
+        item_tags = {
+            k: item[k] for k in item._media_fields
+        }
+        item_tags.update(tags)
+        plugins.send("write", item=item, path=path, tags=item_tags)
+        return self._pool.submit(write_media, path, item_tags, id3v23)
+
+    @staticmethod
+    def finish(item: Item, future: Future) -> None:
+        """Raise what the write raised, or do ``Item.write``'s epilogue."""
+        future.result()
+        item.mtime = item.current_mtime()
+        plugins.send("after_write", item=item, path=item.path)
+
+    def shutdown(self) -> None:
+        """Let started writes finish (never cut a file off mid-write)."""
+        self._pool.shutdown(wait=True, cancel_futures=True)
+
+
 class ItemLog:
     """Appends one TSV row per item ``beet lyrics``, or an import, handles.
 
@@ -2810,6 +2872,10 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
     #: Longest a threaded ``beet lyrics`` keeps a batch of stores
     #: uncommitted while results keep coming (see :class:`CommitBatch`).
     COMMIT_INTERVAL: ClassVar[float] = 1.0
+    #: A threaded ``beet lyrics`` loads items this many at a time.
+    LOAD_CHUNK: ClassVar[int] = 500
+    #: Threads a threaded ``beet lyrics -w`` writes tags to files on.
+    WRITE_THREADS: ClassVar[int] = 4
     item_types: ClassVar[dict[str, types.Type]] = {
         "lyrics_url": types.STRING,
         "lyrics_instrumental": types.BOOLEAN,
@@ -3194,25 +3260,32 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 new_lyrics: Lyrics | None,
                 label,
                 problems: list[str],
-            ) -> bool:
-                """Store a fetched result and emit skip/print/rest output."""
+                writer=None,
+            ) -> Callable[[], bool]:
+                """Store a fetched result; return the step that emits its
+                log/skip/print/rest output, which ``writer``'s caller runs
+                once the tag write it was handed is done."""
                 # Source problems only matter when nothing was found; a tag
                 # write problem (added below) matters either way.
                 problems = [] if new_lyrics else list(problems)
                 had_lyrics, kept = self._apply_lyrics(
-                    item, new_lyrics, write, label, problems
+                    item, new_lyrics, write, label, problems, writer
                 )
-                status, detail = result_status(new_lyrics, problems, kept)
-                log_item(item, status, new_lyrics, detail)
-                # Only a confirmed miss is skipped next run: a failed item
-                # may have lyrics a source could not return.
-                if status == "not_found" and not had_lyrics and skip_fh:
-                    skip_fh.write(f"{item.id}\n")
-                if had_lyrics and opts.print:
-                    ui.print_(item.lyrics)
-                if opts.rest_directory and had_lyrics:
-                    rest_items.append(item)
-                return had_lyrics
+
+                def finish() -> bool:
+                    status, detail = result_status(new_lyrics, problems, kept)
+                    log_item(item, status, new_lyrics, detail)
+                    # Only a confirmed miss is skipped next run: a failed
+                    # item may have lyrics a source could not return.
+                    if status == "not_found" and not had_lyrics and skip_fh:
+                        skip_fh.write(f"{item.id}\n")
+                    if had_lyrics and opts.print:
+                        ui.print_(item.lyrics)
+                    if opts.rest_directory and had_lyrics:
+                        rest_items.append(item)
+                    return had_lyrics
+
+                return finish
 
             def settled(item: Item) -> bool:
                 """Handle an item that needs no fetch; True if it was one."""
@@ -3220,7 +3293,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                     write
                     and not force
                     and item.lyrics
-                    and item.get("lyrics_write_failed")
+                    and item.get("lyrics_write_failed", with_album=False)
                 ):
                     problems: list[str] = []
                     self._retry_tag_write(item, problems)
@@ -3265,7 +3338,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                             )
                             if new_lyrics:
                                 total_found += 1
-                            handle_result(item, new_lyrics, item, problems)
+                            handle_result(item, new_lyrics, item, problems)()
                         except Exception as exc:
                             item_error(item, exc, new_lyrics)
                         progress(total_processed, total_found)
@@ -3300,11 +3373,39 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                             problems = [*problems, f"error: {exc}"]
                         return item_id, None, item_str, problems
 
+                    #: Items loaded for the work in flight, by id, so the
+                    #: result is applied without loading the item again.
+                    held: dict[int, Item] = {}
+
+                    # ``str(item)`` renders ``format_item`` through a mapping
+                    # that lists the album's keys first: a query per item,
+                    # 54% of the main thread (measured 2026-10-06). Under
+                    # beets' default format only the item's own fields are
+                    # read (they win over the album's outside paths).
+                    if (beets.config["format_item"].get(str)
+                            == "$artist - $album - $title"):
+                        def label(item: Item) -> str:
+                            return f"{item.artist} - {item.album} - {item.title}"
+                    else:
+                        label = str
+
+                    def load_items():
+                        """``(id, item or None)`` in ``item_ids`` order, one
+                        query per ``LOAD_CHUNK`` ids instead of one each."""
+                        step = self.LOAD_CHUNK
+                        for start in range(0, len(item_ids), step):
+                            chunk = item_ids[start:start + step]
+                            loaded = {
+                                i.id: i
+                                for i in lib.items(InQuery("id", chunk))
+                            }
+                            for item_id in chunk:
+                                yield item_id, loaded.pop(item_id, None)
+
                     def iter_work():
                         """Yield work tuples, skipping items already done."""
                         nonlocal total_processed
-                        for item_id in item_ids:
-                            item = lib.get_item(item_id)
+                        for item_id, item in load_items():
                             if item is None:
                                 total_processed += 1
                                 continue
@@ -3322,18 +3423,43 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                                     ),
                                     item.album,
                                     round(item.length),
-                                    str(item),
+                                    label(item),
                                 )
                             except Exception as exc:
                                 item_error(item, exc)
                                 total_processed += 1
                                 del item
                                 continue
+                            held[item_id] = item
                             del item
                             yield work
 
+                    def current(item: Item) -> Item | None:
+                        """``item`` as the library has it now, or None if
+                        it is gone. It was loaded before its fetch, and
+                        another process may have changed it since: its tags
+                        are about to be written. Only then is it loaded
+                        again; the check is one primary-key read."""
+                        with lib.transaction() as tx:
+                            rows = tx.query(
+                                "SELECT mtime FROM items WHERE id = ?",
+                                (item.id,),
+                            )
+                        if not rows:
+                            return None
+                        if rows[0][0] != item.mtime:
+                            return lib.get_item(item.id)
+                        return item
+
                     work_iter = iter_work()
                     executor = ThreadPoolExecutor(max_workers=num_threads)
+                    tag_writer = (
+                        TagWriter(self.WRITE_THREADS) if write else None
+                    )
+                    max_writes = self.WRITE_THREADS * 4
+                    #: Tag writes in flight: future -> (item, found lyrics,
+                    #: its problems, the step that finishes its result).
+                    writes: dict[Future, tuple] = {}
                     batch = CommitBatch(lib, self.COMMIT_INTERVAL)
                     try:
                         inflight = {
@@ -3342,33 +3468,82 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                                 work_iter, max_inflight
                             )
                         }
-                        while inflight:
-                            if not any(f.done() for f in inflight):
+                        while inflight or writes:
+                            # Take no more results while the writers are a
+                            # full queue behind: held items pile up.
+                            waiting = (
+                                set(writes)
+                                if len(writes) >= max_writes or not inflight
+                                else inflight | set(writes)
+                            )
+                            if not any(f.done() for f in waiting):
                                 # Never hold the database while waiting.
                                 batch.commit()
-                            done, inflight = wait(
-                                inflight, return_when=FIRST_COMPLETED
+                            done, _ = wait(
+                                waiting, return_when=FIRST_COMPLETED
                             )
                             for future in done:
                                 batch.begin()
+                                if future in writes:
+                                    item, new_lyrics, problems, finish = (
+                                        writes.pop(future)
+                                    )
+                                    try:
+                                        try:
+                                            TagWriter.finish(item, future)
+                                        except Exception as exc:
+                                            self._write_failed(
+                                                item, exc, problems
+                                            )
+                                        else:
+                                            self._write_done(item)
+                                        finish()
+                                    except Exception as exc:
+                                        item_error(item, exc, new_lyrics)
+                                    batch.tick()
+                                    continue
+
+                                inflight.discard(future)
                                 item_id, new_lyrics, item_str, problems = (
                                     future.result()
                                 )
                                 total_processed += 1
                                 if new_lyrics:
                                     total_found += 1
-                                item = lib.get_item(item_id)
+                                item = held.pop(item_id, None)
+                                if item is not None:
+                                    item = current(item)
                                 if item is None:
                                     self.warn(
                                         "Item {} disappeared from library",
                                         item_id,
                                     )
                                 else:
+                                    handed: list[tuple] = []
+
+                                    def writer(item, sylt, problems):
+                                        handed.append((item, problems,
+                                                       tag_writer.submit(
+                                                           item,
+                                                           {"synced_lyrics":
+                                                            sylt})))
+
                                     try:
-                                        handle_result(
+                                        finish = handle_result(
                                             item, new_lyrics, item_str,
                                             problems,
+                                            writer if tag_writer else None,
                                         )
+                                        if handed:
+                                            (w_item, w_problems, w_future), = (
+                                                handed
+                                            )
+                                            writes[w_future] = (
+                                                w_item, new_lyrics,
+                                                w_problems, finish,
+                                            )
+                                        else:
+                                            finish()
                                     except Exception as exc:
                                         item_error(item, exc, new_lyrics)
 
@@ -3388,6 +3563,11 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                         # wait for the whole queued backlog (up to
                         # ``max_inflight`` items) to be fetched first.
                         executor.shutdown(wait=True, cancel_futures=True)
+                        # Writes still queued are cancelled; their items
+                        # stay stored owing the write (lyrics_write_failed),
+                        # so the next -w run writes them.
+                        if tag_writer:
+                            tag_writer.shutdown()
             finally:
                 if skip_fh:
                     skip_fh.close()
@@ -3456,20 +3636,29 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         try:
             item.write(tags={"synced_lyrics": sylt_data})
         except Exception as exc:
-            path = displayable_path(item.path)
-            self.warn("Failed to write tags for {}: {}", path, exc)
-            if problems is not None:
-                problems.append(f"tag write: {exc}")
-            if getattr(self, "_write_error_fh", None):
-                self._write_error_fh.write(f"{path}\t{exc}\n")
-                self._write_error_fh.flush()
-            if not item.get("lyrics_write_failed"):
-                item["lyrics_write_failed"] = True
-                item.store()
+            self._write_failed(item, exc, problems)
         else:
-            if "lyrics_write_failed" in item:
-                del item["lyrics_write_failed"]
-                item.store()
+            self._write_done(item)
+    def _write_failed(
+        self, item: Item, exc: Exception, problems: list[str] | None
+    ) -> None:
+        """A tag write failed: log it, and leave the item owing the write."""
+        path = displayable_path(item.path)
+        self.warn("Failed to write tags for {}: {}", path, exc)
+        if problems is not None:
+            problems.append(f"tag write: {exc}")
+        if getattr(self, "_write_error_fh", None):
+            self._write_error_fh.write(f"{path}\t{exc}\n")
+            self._write_error_fh.flush()
+        if not item.get("lyrics_write_failed", with_album=False):
+            item["lyrics_write_failed"] = True
+            item.store()
+    @staticmethod
+    def _write_done(item: Item) -> None:
+        """A tag write succeeded: the item owes its file nothing."""
+        if "lyrics_write_failed" in item.keys(with_album=False):
+            del item["lyrics_write_failed"]
+            item.store()
     def _retry_tag_write(self, item: Item, problems: list[str]) -> None:
         """Write the item's stored lyrics to its file again, no fetching."""
         stored = Lyrics.from_item(item)
@@ -3512,6 +3701,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         write: bool,
         label: object,
         problems: list[str] | None = None,
+        writer: Callable[[Item, Any, list[str] | None], None] | None = None,
     ) -> tuple[bool, bool]:
         """Store ``new_lyrics`` (or the configured fallback) on ``item``.
 
@@ -3520,6 +3710,11 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         ``label`` is only used for logging. Returns whether the item has
         lyrics afterwards, and whether found lyrics were NOT stored because
         they are unsynced and the item's are synced (``synced: yes``).
+
+        With ``writer``, the write is handed to it (with the SYLT data and
+        ``problems``) instead of done here, and the item is stored owing it
+        (``lyrics_write_failed``) until the caller's write succeeds: if the
+        run dies first, the next ``-w`` run writes the stored lyrics.
 
         Nothing found while ``problems`` names a source that could not
         answer leaves the item alone: the fallback would replace lyrics it
@@ -3553,7 +3748,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 # older cores it reads as None and the flag is simply cleared.
                 if (value := getattr(new_lyrics, key, None)) is not None:
                     item[item_key] = value
-                elif item_key in item:
+                elif item_key in item.keys(with_album=False):
                     del item[item_key]
             # Keep the canonical LRC text (with timestamps) in both the
             # database and USLT so that Lyrics.from_item() can still detect
@@ -3576,15 +3771,23 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             lyrics_text = self.config["fallback"].get()
             sylt_data = None
         changed = lyrics_text not in {None, item.lyrics}
-        if changed:
-            item.lyrics = lyrics_text
-            item.store()
         # A refetch that returns the same text still owes the file a write
         # if the last one failed.
-        if write and (
-            changed or (new_lyrics and item.get("lyrics_write_failed"))
-        ):
-            self._try_write_item(item, sylt_data, problems)
+        owes_write = write and (
+            changed or bool(new_lyrics and item.get("lyrics_write_failed", with_album=False))
+        )
+        if writer and owes_write and not item.get("lyrics_write_failed", with_album=False):
+            item["lyrics_write_failed"] = True
+            changed = True
+        if changed:
+            if lyrics_text is not None:
+                item.lyrics = lyrics_text
+            item.store()
+        if owes_write:
+            if writer:
+                writer(item, sylt_data, problems)
+            else:
+                self._try_write_item(item, sylt_data, problems)
         return bool(item.lyrics), False
 
     def add_item_lyrics(

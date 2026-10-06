@@ -35,6 +35,7 @@ import os
 import select
 import shutil
 import socket
+import sqlite3
 import ssl
 import sys
 import threading
@@ -731,6 +732,228 @@ class TestLogFile:
         rows = self.rows(log)
         assert len(rows) == 2 and len(rows[1]) == 7
         assert rows[1][4].endswith("odd name .flac")
+
+
+class TestThreadedApply:
+    """``beet lyrics -t N`` (N > 1) applies every result on the main thread,
+    which capped a bulk run at 6.5 tracks/s on the music server (2026-10-06:
+    88% busy, half of it writing tags, a quarter in one ``lib.get_item`` per
+    item, twice). So items load in chunks, and tags are written on a pool.
+    """
+
+    @pytest.fixture
+    def media(self, lyrics, monkeypatch):
+        """The pooled file writes, recorded instead of touching files."""
+        calls = []
+
+        def write_media(path, tags, id3v23):
+            calls.append((path, dict(tags), threading.current_thread()))
+
+        monkeypatch.setattr(lyrics, "write_media", write_media)
+        # Items here have no files; a written file's mtime is read back.
+        monkeypatch.setattr(Item, "current_mtime", lambda self: 7.0)
+        return calls
+
+    def test_items_load_in_chunks_not_one_by_one(
+            self, lib, lyrics, lrclib, monkeypatch):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry())
+        monkeypatch.setattr(lyrics.LyricsPlugin, "LOAD_CHUNK", 2)
+        items = [add_item(lib) for _ in range(5)]
+        gets = []
+        real = Library.get_item
+        monkeypatch.setattr(Library, "get_item",
+                            lambda self, i: gets.append(i) or real(self, i))
+
+        run_lyrics(lyrics, lib, "-t", "2")
+        assert gets == []
+        for item in items:
+            item.load()
+            assert item.lyrics == "plain"
+
+    @pytest.mark.parametrize("fmt, label", [
+        (None, "artist - album - title"),          # beets' default
+        ("$title by $artist", "title by artist"),  # a custom one still works
+    ])
+    def test_item_labels_skip_the_album_lookup(
+            self, lib, lyrics, lrclib, monkeypatch, fmt, label):
+        """``str(item)`` builds the album's keys, a query per item: 54% of
+        the main thread once loads and tag writes were fixed (2026-10-06)."""
+        config["lyrics"]["sources"] = ["lrclib"]
+        if fmt:
+            config["format_item"] = fmt
+        lrclib(lrclib_entry())
+        lib.add_album([add_item(lib, album="album")])
+        albums, said = [], []
+        real = Library.get_album
+        monkeypatch.setattr(Library, "get_album",
+                            lambda self, i: albums.append(i) or real(self, i))
+        monkeypatch.setattr(lyrics.LyricsPlugin, "info",
+                            lambda self, msg, *a: said.append(msg.format(*a)))
+
+        run_lyrics(lyrics, lib, "-t", "2")
+        assert f"🟢 Found lyrics (lrclib): {label}" in said
+        if fmt is None:
+            assert albums == []
+
+    def test_an_item_changed_during_its_fetch_is_reloaded(
+            self, lib, lyrics, lrclib, media, monkeypatch):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry())
+        item = add_item(lib, path=b"/music/a.mp3")
+        real = lyrics.LyricsPlugin.get_lyrics
+
+        def get_lyrics(self, *args):
+            # Another process (an import, `beet modify`) changes the item
+            # and its file while this run is fetching for it.
+            with sqlite3.connect(os.fsdecode(lib.path)) as conn:
+                conn.execute("UPDATE items SET title = 'renamed', mtime = 9"
+                             " WHERE id = ?", (item.id,))
+            return real(self, *args)
+
+        monkeypatch.setattr(lyrics.LyricsPlugin, "get_lyrics", get_lyrics)
+
+        run_lyrics(lyrics, lib, "-t", "2", "-w")
+        # The file gets the current tags, not the ones loaded before.
+        (_, tags, _), = media
+        assert (tags["title"], tags["lyrics"]) == ("renamed", "plain")
+        item.load()
+        assert (item.title, item.lyrics) == ("renamed", "plain")
+
+    def test_tags_are_written_off_the_main_thread(
+            self, lib, lyrics, lrclib, media):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry())
+        items = [add_item(lib, path=f"/music/{n}.mp3".encode())
+                 for n in range(3)]
+
+        run_lyrics(lyrics, lib, "-t", "2", "-w")
+        # The same tags Item.write would write.
+        item = lib.get_item(items[0].id)
+        expected = {k: v for k, v in dict(item).items()
+                    if k in item._media_fields}
+        (tags,) = [t for p, t, _ in media if p == item.path]
+        assert tags == {**expected, "synced_lyrics": None}
+        for item in items:
+            item.load()   # the path as beets normalised it
+        assert sorted(path for path, _, _ in media) == sorted(
+            i.path for i in items)
+        assert all(tags["lyrics"] == "plain" for _, tags, _ in media)
+        assert all(thread is not threading.main_thread()
+                   for _, _, thread in media)
+        for item in items:
+            item.load()
+            # Written, so nothing is owed, and the file's new mtime is kept.
+            assert "lyrics_write_failed" not in item
+            assert item.lyrics == "plain"
+
+    def test_the_write_event_still_reaches_plugins(
+            self, lib, lyrics, lrclib, media):
+        """``zero`` and friends edit the tags in the ``write`` event."""
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry())
+        add_item(lib, path=b"/music/a.mp3", comments="secret")
+        seen = []
+
+        def on_write(item, path, tags):
+            tags["comments"] = None
+            seen.append("write")
+
+        plugin = lyrics.LyricsPlugin
+        real_init = plugin.__init__
+
+        def init(self, *a, **k):
+            real_init(self, *a, **k)
+            self.register_listener("write", on_write)
+            self.register_listener(
+                "after_write", lambda item, path: seen.append("after_write"))
+
+        try:
+            plugin.__init__ = init
+            run_lyrics(lyrics, lib, "-t", "2", "-w")
+        finally:
+            plugin.__init__ = real_init
+        (_, tags, _), = media
+        assert tags["comments"] is None
+        assert seen == ["write", "after_write"]
+
+    def test_a_failed_pooled_write_fails_that_item_only(
+            self, lib, lyrics, lrclib, media, monkeypatch, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry())
+        bad = add_item(lib, path=b"/music/bad.mp3")
+        good = add_item(lib, path=b"/music/good.mp3")
+        recorded = lyrics.write_media
+
+        def write_media(path, tags, id3v23):
+            if path.endswith(b"bad.mp3"):
+                raise OSError("disk full")
+            recorded(path, tags, id3v23)
+
+        monkeypatch.setattr(lyrics, "write_media", write_media)
+        log, errors, skips = (tmp_path / n for n in ("l.tsv", "e.log", "s"))
+
+        run_lyrics(lyrics, lib, "-t", "2", "-w", "--log-file", str(log),
+                   "-e", str(errors), "--skip-file", str(skips))
+        by_id = {r[3]: r for r in TestLogFile.rows(log)[1:]}
+        assert by_id[str(bad.id)][1:3] == ["failed", "lrclib"]
+        assert by_id[str(bad.id)][6] == (
+            "matched artist - title (950s); tag write: disk full")
+        assert by_id[str(good.id)][1] == "found"
+        (error,) = errors.read_text(encoding="utf-8").splitlines()
+        assert error.split("\t")[0].endswith("bad.mp3")
+        assert skips.read_text(encoding="utf-8") == ""
+        bad.load()
+        good.load()
+        assert bad.get("lyrics_write_failed") is True
+        assert "lyrics_write_failed" not in good
+        assert bad.lyrics == good.lyrics == "plain"
+
+    def test_a_missing_file_fails_through_the_real_writer(
+            self, lib, lyrics, lrclib, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry())
+        item = add_item(lib, path=str(tmp_path / "missing.mp3").encode())
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "-t", "2", "-w", "--log-file", str(log))
+        row = TestLogFile.rows(log)[1]
+        assert row[1:3] == ["failed", "lrclib"]
+        assert row[6].startswith("matched artist - title (950s); tag write: ")
+        item.load()
+        assert item.get("lyrics_write_failed") is True
+
+    def test_stored_lyrics_always_carry_the_owed_write(
+            self, lib, lyrics, lrclib, monkeypatch):
+        """A crash between the store and the file write must leave the item
+        for the next ``-w`` run: it has lyrics, so only the flag picks it."""
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry())
+        monkeypatch.setattr(lyrics.LyricsPlugin, "COMMIT_INTERVAL", 0.0)
+        monkeypatch.setattr(Item, "current_mtime", lambda self: 7.0)
+        items = [add_item(lib, path=f"/music/{n}.mp3".encode())
+                 for n in range(3)]
+        committed = []
+
+        def write_media(path, tags, id3v23):
+            time.sleep(0.3)   # the main thread commits meanwhile
+            with sqlite3.connect(os.fsdecode(lib.path)) as conn:
+                committed.extend(conn.execute(
+                    "SELECT i.lyrics, a.value FROM items i"
+                    " LEFT JOIN item_attributes a ON a.entity_id = i.id"
+                    " AND a.key = 'lyrics_write_failed'"
+                    # beets stores the raw path, normalising it on load.
+                    " WHERE CAST(i.path AS TEXT) LIKE '%' || ?",
+                    (os.path.basename(os.fsdecode(path)),)))
+
+        monkeypatch.setattr(lyrics, "write_media", write_media)
+
+        run_lyrics(lyrics, lib, "-t", "2", "-w")
+        assert any(text == "plain" for text, _ in committed)
+        assert all(flag is not None for text, flag in committed if text)
+        for item in items:
+            item.load()
+            assert "lyrics_write_failed" not in item
 
 
 class _ImportTask:
