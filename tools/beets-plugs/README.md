@@ -21,6 +21,8 @@ Every beets plugin in the repo lives here, for two deploy targets:
   per-item
   log (`--log-file`, or `lyrics.log_file`: one TSV row per item with time,
   status, source, item id, path, URL, detail; appended, header written once.
+  Imports log there too, each row's detail starting `at import`; the skip file
+  and error log stay `beet lyrics`-only.
   Status is `found`, `instrumental`, `not_found` (every source answered
   "none"), `failed` (not found while a source errored, ran out of time, was
   cooling down or could not be asked: Genius pausing itself, no usable key;

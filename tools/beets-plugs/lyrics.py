@@ -2701,6 +2701,23 @@ def log_detail(text: str) -> str:
     if len(text) > LOG_DETAIL_MAX:
         text = text[: LOG_DETAIL_MAX - 1] + "…"
     return text
+def result_status(
+    found: Lyrics | None, problems: list[str], kept: bool
+) -> tuple[str, list[str]]:
+    """The log status and detail of a fetch ``_apply_lyrics`` handled.
+
+    ``problems`` is what it was given, plus any tag write failure; ``kept``
+    its second result.
+    """
+    if problems:
+        return "failed", problems
+    if kept:
+        return "kept_synced", ["found unsynced lyrics; kept the synced ones"]
+    if not found:
+        return "not_found", []
+    if getattr(found, "instrumental", False):
+        return "instrumental", []
+    return "found", []
 class CommitBatch:
     """One SQLite transaction across several items' stores, so a busy run
     commits about once per ``interval`` seconds instead of once per item.
@@ -2745,12 +2762,14 @@ class CommitBatch:
 
 
 class ItemLog:
-    """Appends one TSV row per item ``beet lyrics`` handles.
+    """Appends one TSV row per item ``beet lyrics``, or an import, handles.
 
     Written from the command's main thread only, so threaded runs need no
     lock. Line-buffered, so a crash loses at most the row being written.
+    ``lead`` starts every row's detail, e.g. "at import".
     """
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, lead: Iterable[str] = ()) -> None:
+        self._lead = list(lead)
         self._fh = open(path, "a", encoding="utf-8", buffering=1)
         if self._fh.tell() == 0:
             self._fh.write("\t".join(LOG_FILE_COLUMNS) + "\n")
@@ -2763,6 +2782,7 @@ class ItemLog:
     ) -> None:
         if match := getattr(lyrics, "match", ""):
             detail = [f"matched {match}", *detail]
+        detail = [*self._lead, *detail]
         fields = [
             datetime.now().astimezone().isoformat(timespec="seconds"),
             status,
@@ -2884,8 +2904,8 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 "rest_directory": None,
                 "synced": False,
                 # Defaults for `beet lyrics --threads` / `--skip-file` /
-                # `--log-file` / `--error-log`. They do not affect fetching
-                # at import, which is per item.
+                # `--log-file` / `--error-log`. Of them only `log_file`
+                # affects fetching at import, which is per item.
                 "threads": 1,
                 "skip_file": None,
                 "log_file": None,
@@ -3182,21 +3202,12 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 had_lyrics, kept = self._apply_lyrics(
                     item, new_lyrics, write, label, problems
                 )
-                if problems:
-                    log_item(item, "failed", new_lyrics, problems)
-                elif kept:
-                    log_item(item, "kept_synced", new_lyrics,
-                             ["found unsynced lyrics; kept the synced ones"])
-                elif not new_lyrics:
-                    log_item(item, "not_found")
-                    # Only a confirmed miss is skipped next run: a failed
-                    # item may have lyrics a source could not return.
-                    if not had_lyrics and skip_fh:
-                        skip_fh.write(f"{item.id}\n")
-                elif getattr(new_lyrics, "instrumental", False):
-                    log_item(item, "instrumental", new_lyrics)
-                else:
-                    log_item(item, "found", new_lyrics)
+                status, detail = result_status(new_lyrics, problems, kept)
+                log_item(item, status, new_lyrics, detail)
+                # Only a confirmed miss is skipped next run: a failed item
+                # may have lyrics a source could not return.
+                if status == "not_found" and not had_lyrics and skip_fh:
+                    skip_fh.write(f"{item.id}\n")
                 if had_lyrics and opts.print:
                     ui.print_(item.lyrics)
                 if opts.rest_directory and had_lyrics:
@@ -3393,14 +3404,29 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         cmd.func = func
         return [cmd]
     def imported(self, _, task: ImportTask) -> None:
-        """Import hook for fetching lyrics automatically."""
+        """Import hook for fetching lyrics automatically.
+
+        Logs each track to ``lyrics.log_file``, when set, as ``beet lyrics``
+        does, its detail starting "at import". The skip file and error log
+        stay ``beet lyrics``'s: an import writes no tags here.
+        """
         if query_str := self.config["auto_ignore"].get():
             query, _ = parse_query_string(query_str, Item)
         else:
             # matches nothing, so all items proceed normally
             query = FalseQuery()
-        for item in filterfalse(query.match, task.imported_items()):
-            self.add_item_lyrics(item, False)
+        items = list(filterfalse(query.match, task.imported_items()))
+        log_path = self.config["log_file"].get(Optional(str))
+        item_log = (
+            ItemLog(Path(log_path).expanduser(), lead=["at import"])
+            if log_path and items else None
+        )
+        try:
+            for item in items:
+                self.add_item_lyrics(item, False, item_log)
+        finally:
+            if item_log:
+                item_log.close()
     def find_lyrics(self, item: Item) -> Lyrics | None:
         """Return the first lyrics match from the configured source search."""
         return self.find_lyrics_noting(item)[0]
@@ -3561,24 +3587,39 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             self._try_write_item(item, sylt_data, problems)
         return bool(item.lyrics), False
 
-    def add_item_lyrics(self, item: Item, write: bool) -> None:
-        """Fetch and store lyrics for a single item. If ``write``, then the
-        lyrics will also be written to the file itself.
+    def add_item_lyrics(
+        self, item: Item, write: bool, item_log: ItemLog | None = None
+    ) -> None:
+        """Fetch and store lyrics for a single item at import. If ``write``,
+        then the lyrics will also be written to the file itself. Logs the
+        item to ``item_log``, when given.
         """
+        def log(status: str, lyrics=None, detail=()) -> None:
+            if item_log:
+                item_log.write(item, status, lyrics, detail)
+
         if self.config["local"]:
             return
         if not self.config["force"] and item.lyrics:
             self.info("🔵 Lyrics already present: {}", item)
+            log("present")
             return
         if self.config["keep_synced"].get(bool) and has_synced_text(
             item.lyrics
         ):
             self.info("🔵 Keeping synced lyrics: {}", item)
+            log("kept_synced")
             return
-        found, problems = self.find_lyrics_noting(item)
-        self._apply_lyrics(
-            item, found, write, item, [] if found else problems
-        )
+        found = None
+        try:
+            found, problems = self.find_lyrics_noting(item)
+            problems = [] if found else problems
+            _, kept = self._apply_lyrics(item, found, write, item, problems)
+        except Exception as exc:
+            log("failed", found, [f"error: {exc}"])
+            raise
+        status, detail = result_status(found, problems, kept)
+        log(status, found, detail)
     def _backend_on_cooldown(self, name: str) -> bool:
         """Return whether the backend is currently paused by the breaker."""
         with self._health_lock:

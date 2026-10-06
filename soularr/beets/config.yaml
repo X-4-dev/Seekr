@@ -157,7 +157,7 @@ lyrics:
     # Other options of the fork, at their defaults:
     # threads: 1                       # `beet lyrics` only; the flag still wins
     # skip_file:                       # `beet lyrics` only; confirmed misses go here, skipped next run
-    # log_file:                        # `beet lyrics` only; one TSV line per item: status, source, path, what matched / why failed
+    # log_file:                        # `beet lyrics` and imports ("at import" in detail); one TSV line per item: status, source, path, what matched / why failed
     # error_log:                       # `beet lyrics` only; files whose tag write failed
     # lrclib:
     #     url: https://lrclib.net/api  # or a local mirror, http://<host>:3300/api

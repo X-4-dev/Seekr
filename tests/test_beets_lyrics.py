@@ -733,6 +733,118 @@ class TestLogFile:
         assert rows[1][4].endswith("odd name .flac")
 
 
+class _ImportTask:
+    def __init__(self, items):
+        self.items = items
+
+    def imported_items(self):
+        return self.items
+
+
+def run_import_stage(lyrics, *items):
+    """The plugin's import stage over one task, as `beet import` runs it."""
+    plugin = register(lyrics.LyricsPlugin())
+    (stage,) = plugin.import_stages
+    stage(None, _ImportTask(list(items)))
+
+
+class TestImportLog:
+    """``lyrics.log_file`` also gets a row per track fetched at import, the
+    same columns, its detail starting "at import"."""
+
+    rows = staticmethod(TestLogFile.rows)
+
+    def test_found_and_not_found(self, lib, lyrics, requests_mock, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        log = tmp_path / "lyrics.tsv"
+        config["lyrics"]["log_file"] = str(log)
+        requests_mock.get(lyrics.LRCLib.GET_URL,
+                          status_code=HTTPStatus.NOT_FOUND)
+        requests_mock.get(lyrics.LRCLib.SEARCH_URL, json=[])
+        requests_mock.get(lyrics.LRCLib.SEARCH_URL
+                          + "?artist_name=artist&track_name=hit",
+                          json=[lrclib_entry(id=7, trackName="hit")])
+        hit = add_item(lib, title="hit", path=b"/music/a/01 hit.flac")
+        miss = add_item(lib, title="miss", path=b"/music/a/02 miss.flac")
+
+        run_import_stage(lyrics, hit, miss)
+        header, *body = self.rows(log)
+        assert header == lyrics.LOG_FILE_COLUMNS
+        by_id = {row[3]: row for row in body}
+        assert len(body) == 2
+        _, status, source, _, path, url, detail = by_id[str(hit.id)]
+        assert (status, source, path) == ("found", "lrclib",
+                                          displayable_path(hit.path))
+        assert url.endswith("/get/7")
+        assert detail == "at import; matched artist - hit (950s)"
+        assert by_id[str(miss.id)][1:3] == ["not_found", ""]
+        assert by_id[str(miss.id)][6] == "at import"
+
+    def test_appends_to_a_bulk_runs_log(self, lib, lyrics, lrclib, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        log = tmp_path / "lyrics.tsv"
+        config["lyrics"]["log_file"] = str(log)
+        lrclib()
+        add_item(lib, title="old")
+
+        run_lyrics(lyrics, lib)
+        run_import_stage(lyrics, add_item(lib, title="new"))
+        assert [(r[1], r[6]) for r in self.rows(log)] == [
+            ("status", "detail"), ("not_found", ""),
+            ("not_found", "at import")]
+
+    def test_a_source_error_is_failed(self, lib, lyrics, monkeypatch,
+                                      tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        log = tmp_path / "lyrics.tsv"
+        config["lyrics"]["log_file"] = str(log)
+
+        def broken(*_):
+            raise ValueError("bad JSON")
+
+        monkeypatch.setattr(lyrics.LRCLib, "fetch", broken)
+        run_import_stage(lyrics, add_item(lib))
+        row = self.rows(log)[1]
+        assert row[1:3] == ["failed", ""]
+        assert row[6] == "at import; lrclib: bad JSON"
+
+    def test_tracks_left_alone_are_logged_too(self, lib, lyrics, lrclib,
+                                              tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        log = tmp_path / "lyrics.tsv"
+        config["lyrics"]["log_file"] = str(log)
+        lrclib(lrclib_entry())
+        tagged = add_item(lib, lyrics="from the file's tags")
+
+        run_import_stage(lyrics, tagged)
+        assert self.rows(log)[1][1] == "present"
+        assert lrclib.searches() == []
+
+    def test_an_unexpected_error_is_logged_and_still_raised(
+            self, lib, lyrics, monkeypatch, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        log = tmp_path / "lyrics.tsv"
+        config["lyrics"]["log_file"] = str(log)
+
+        def boom(*_):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(lyrics.LyricsPlugin, "get_lyrics", boom)
+        with pytest.raises(RuntimeError):
+            run_import_stage(lyrics, add_item(lib))
+        row = self.rows(log)[1]
+        assert row[1] == "failed"
+        assert row[6] == "at import; error: boom"
+
+    def test_no_log_file_writes_nothing(self, lib, lyrics, lrclib, tmp_path,
+                                        monkeypatch):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib()
+        monkeypatch.chdir(tmp_path)
+        run_import_stage(lyrics, add_item(lib))
+        assert list(tmp_path.glob("*.tsv")) == []
+
+
 @pytest.mark.parametrize("threads", ["1", "2"])
 class TestLRCLibURL:
     """``lrclib.url`` points the backend at another LRCLIB, e.g. a local
