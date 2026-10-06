@@ -18,6 +18,10 @@ AUTOTAG_MAX_WAIT_H=24
 #AUTOTAG_STAMP_FILE=/var/lib/autotag/last-run
 #AUTOTAG_HOLD_FILE=/var/lib/autotag/hold
 
+# Artist folders imported but not yet scanned by Seekr, one per line. A failed
+# Seekr scan leaves them here and the next run retries them.
+#AUTOTAG_SEEKR_PENDING_FILE=/var/lib/autotag/seekr-pending-dirs
+
 # autotag.sh leaves an Artist/Album folder for the next run while it holds a
 # WinSCP .filepart or a file that arrived less than this many minutes ago -
 # the guard for a ship that could not use its .pn-ship+ temp. Whole minutes;

@@ -220,9 +220,56 @@ class ScanCommandTest(unittest.TestCase):
                      if isinstance(n, ast.ClassDef) and n.name == "ScanRequest")
         fields = {n.target.id for n in model.body
                   if isinstance(n, ast.AnnAssign)}
-        with _api(payloads=[{"started": True}]) as (a, api):
-            a.main(["scan", "--no-wait"])
+        # --dir: `artist_dirs` is only sent on a targeted scan, because
+        # sending it at all is what makes the run targeted.
+        with _api(payloads=[{"started": True, "artist_dirs": 1}]) as (a, api):
+            a.main(["scan", "--no-wait", "--dir", "x"])
         self.assertEqual(set(api.calls[0]["json"]), fields)
+
+    def test_a_plain_scan_sends_no_artist_dirs(self):
+        """Leaving the field out is what asks for the whole collection."""
+        with _api(payloads=[{"started": True, "artist_dirs": None}]) as (a, api):
+            a.main(["scan", "--no-wait"])
+        self.assertNotIn("artist_dirs", api.calls[0]["json"])
+
+    def test_dir_and_dirs_from_reach_the_body(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            listing = Path(tmp) / "dirs"
+            listing.write_text("AC_DC\n\nDom & Roland _\n", encoding="utf-8")
+            with _api(payloads=[{"started": True, "artist_dirs": 3}]) as (a, api):
+                code = a.main(["scan", "--no-wait", "--dir", "Radiohead",
+                               "--dirs-from", str(listing)])
+        self.assertEqual(code, 0)
+        self.assertEqual(api.calls[0]["json"]["artist_dirs"],
+                         ["Radiohead", "AC_DC", "Dom & Roland _"])
+
+    def test_dirs_from_dash_reads_stdin(self):
+        import io
+        with _api(payloads=[{"started": True, "artist_dirs": 1}]) as (a, api):
+            with patch.object(sys, "stdin", io.StringIO("Radiohead\n")):
+                a.main(["scan", "--no-wait", "--dirs-from", "-"])
+        self.assertEqual(api.calls[0]["json"]["artist_dirs"], ["Radiohead"])
+
+    def test_an_empty_dirs_file_is_sent_empty_not_left_out(self):
+        """Left out, it would start the full walk the caller was avoiding;
+        sent empty, the server refuses it."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            listing = Path(tmp) / "dirs"
+            listing.write_text("", encoding="utf-8")
+            with _api(payloads=[{"started": True, "artist_dirs": 0}]) as (a, api):
+                a.main(["scan", "--no-wait", "--dirs-from", str(listing)])
+        self.assertEqual(api.calls[0]["json"]["artist_dirs"], [])
+
+    def test_a_server_that_ignored_the_list_has_its_full_scan_cancelled(self):
+        """An older Seekr drops the unknown field and walks everything."""
+        with _api(payloads=[{"started": True}, {"status": "cancelling"}]) as (a, api):
+            code = a.main(["scan", "--dir", "Radiohead"])
+        self.assertNotEqual(code, 0)
+        self.assertEqual([(c["method"], api.path(i))
+                          for i, c in enumerate(api.calls)],
+                         [("POST", "/scan"), ("POST", "/scan/cancel")])
 
     def test_it_polls_until_the_run_ends(self):
         with _api(payloads=[
@@ -343,7 +390,8 @@ class ItHoldsNoLogicTest(unittest.TestCase):
         """A soft ceiling with a hard purpose: the CLI reached 7,314 lines one
         reasonable addition at a time. Raising this is allowed; doing it
         without noticing is not."""
-        self.assertLess(len(self.source.splitlines()), 450)
+        # 450 -> 480 on 2026-10-06 for targeted scans (--dir/--dirs-from).
+        self.assertLess(len(self.source.splitlines()), 480)
 
     def test_every_command_makes_exactly_one_request(self):
         """`scan` is the sole exception, and it is exempted by name so a

@@ -1023,6 +1023,66 @@ class RunScanTest(unittest.TestCase):
         second = self._run(changed, incremental=True)
         self.assertNotEqual(second["stats"].get("albums_skipped_unchanged"), 1)
 
+    # --- targeted (artist_dirs) --------------------------------------------
+    #
+    # autotag.sh names the folders beets just imported into, so a post-import
+    # scan reads those instead of walking every artist folder.
+
+    def test_a_targeted_run_never_lists_the_collection(self):
+        backend = _FakeStorage({"Radiohead": [("Kid A", {})]})
+        backend.raise_on_list = AssertionError("listed the collection")
+        self._run(backend, artist_dirs=["Radiohead"])
+        self.assertEqual(backend.inventory_calls, ["Radiohead"])
+
+    def test_a_targeted_run_visits_only_the_listed_folders_once_each(self):
+        backend = _FakeStorage({"A": [("x", {})], "B": [("y", {})],
+                                "C": [("z", {})]})
+        summary = self._run(backend, artist_dirs=["C", "A", "C"])
+        self.assertEqual(sorted(backend.inventory_calls), ["A", "C"])
+        self.assertEqual(summary["artist_dirs"], 2)
+
+    def test_a_targeted_run_owns_what_it_finds(self):
+        aid = self._artist("Radiohead")
+        alb = self._album(aid, "Kid A", 2000)
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}),
+                  artist_dirs=["Radiohead"], incremental=True)
+        album = self.db.get_album(alb)
+        self.assertTrue(album["owned"])
+        self.assertEqual(album["path"], "Radiohead/Kid A")
+
+    def test_a_targeted_run_leaves_other_folders_signatures_alone(self):
+        a = self._artist("Radiohead")
+        self._album(a, "Kid A", 2000)
+        b = self._artist("Portishead", source_id="2")
+        self._album(b, "Dummy", 1994)
+        tree = {"Radiohead": [("Kid A", {"year": 2000})],
+                "Portishead": [("Dummy", {"year": 1994})]}
+        self._run(_FakeStorage(tree))
+        before = self.db.get_scan_signatures("default")
+        self.assertIn("Portishead/Dummy", before)
+        changed = {"Radiohead": [("Kid A", {"year": 2000,
+                                            "signature": (2, 20, 200)})],
+                   "Portishead": tree["Portishead"]}
+        self._run(_FakeStorage(changed), incremental=True,
+                  artist_dirs=["Radiohead"])
+        after = self.db.get_scan_signatures("default")
+        self.assertEqual(after["Portishead/Dummy"],
+                         before["Portishead/Dummy"])
+        self.assertNotEqual(after["Radiohead/Kid A"],
+                            before["Radiohead/Kid A"])
+
+    def test_a_listed_folder_that_is_gone_fails_and_is_not_cached(self):
+        class _Strict(_FakeStorage):
+            def inventory(self, artist_reldir, **kw):
+                if artist_reldir not in self.tree:
+                    self.inventory_calls.append(artist_reldir)
+                    raise OSError(f"not an artist directory: {artist_reldir}")
+                return super().inventory(artist_reldir, **kw)
+
+        summary = self._run(_Strict({}), artist_dirs=["Gone"])
+        self.assertEqual(summary["degraded"]["inventory_failed"], ["Gone"])
+        self.assertEqual(self.db.get_scan_signatures("default"), {})
+
     # --- stubs from the agent ----------------------------------------------
     #
     # An album still at its known signature arrives as a stub: signature and

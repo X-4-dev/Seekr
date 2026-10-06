@@ -2401,6 +2401,7 @@ def run_scan(
     progress: Optional[Callable] = None,
     should_stop: Optional[Callable[[], bool]] = None,
     merge_guard: Optional[Callable] = None,
+    artist_dirs: Optional[list] = None,
 ) -> dict:
     """Walk the collection through the storage seam and reconcile ownership.
 
@@ -2477,6 +2478,17 @@ def run_scan(
     merge pass after the walk runs under it, and merges nothing when it
     yields False. The web and API doors pass `web.artist_rewrite_guard`.
     None means no locking, which is right only where nothing else writes.
+
+    `artist_dirs` makes the run TARGETED: those artist folders instead of
+    the collection listing, and nothing else changes. autotag.sh passes the
+    folders beets just imported into, so a post-import scan costs one
+    inventory call per folder instead of a walk of all ~35k. Safe by the same
+    properties that make a cancelled run safe: ownership only goes one way,
+    and signatures are only upserted for folders that were read, so the
+    folders left out keep theirs. A name that is not there comes back from
+    the backend as OSError and lands in `inventory_failed`, uncached. It
+    cannot see anything outside the list, so a periodic full run is still
+    needed for out-of-band edits.
     """
     if root_key is None:
         root_key = db_module.DEFAULT_SCAN_ROOT_KEY
@@ -2492,41 +2504,48 @@ def run_scan(
     report = _ScanReport()
     stats = report.stats
 
-    try:
-        # Retried, because a scan that dies in its first second to a blip is
-        # the most expensive possible failure: nothing is written, so the
-        # whole run has to start over.
-        artist_dirs = _with_agent_retry(
-            storage_backend.list_artist_dirs,
-            what="listing the collection",
-            should_stop=should_stop,
-        )
-    except (CollectionUnavailable, CollectionReadTimeout) as exc:
-        # A slow listing is not retried (see CollectionReadTimeout) but it
-        # aborts the run just the same: there is nothing to scan without it.
-        #
-        # The listing can now wait minutes before failing, which is exactly
-        # when an operator watching a stalled panel presses Cancel. Reporting
-        # that as ScanAborted would put "check the collection agent or the
-        # music mount" in front of someone whose agent is merely slow, for a
-        # run they stopped on purpose. Nothing was scanned either way; the
-        # difference is entirely in what the operator is told to go and do.
-        if should_stop is not None and should_stop():
-            log.warning(
-                "scan cancelled while waiting for the collection to answer; "
-                "nothing was scanned and nothing was changed: %s", exc,
+    if artist_dirs is not None:
+        artist_dirs = sorted(set(artist_dirs))
+    else:
+        try:
+            # Retried, because a scan that dies in its first second to a blip
+            # is the most expensive possible failure: nothing is written, so
+            # the whole run has to start over.
+            artist_dirs = _with_agent_retry(
+                storage_backend.list_artist_dirs,
+                what="listing the collection",
+                should_stop=should_stop,
             )
-            return _summary(report.stats, report.degraded, report.unmatched,
-                            report.fallback, 0, dry_run=dry_run,
-                            lookups_available=lookups is not None,
-                            cancelled=True)
-        raise ScanAborted(
-            f"could not read the collection, so nothing was scanned: {exc}"
-        ) from exc
-    except OSError as exc:
-        raise ScanAborted(
-            f"could not read the collection, so nothing was scanned: {exc}"
-        ) from exc
+        except (CollectionUnavailable, CollectionReadTimeout) as exc:
+            # A slow listing is not retried (see CollectionReadTimeout) but
+            # it aborts the run just the same: there is nothing to scan
+            # without it.
+            #
+            # The listing can now wait minutes before failing, which is
+            # exactly when an operator watching a stalled panel presses
+            # Cancel. Reporting that as ScanAborted would put "check the
+            # collection agent or the music mount" in front of someone whose
+            # agent is merely slow, for a run they stopped on purpose. Nothing
+            # was scanned either way; the difference is entirely in what the
+            # operator is told to go and do.
+            if should_stop is not None and should_stop():
+                log.warning(
+                    "scan cancelled while waiting for the collection to "
+                    "answer; nothing was scanned and nothing was changed: %s",
+                    exc,
+                )
+                return _summary(report.stats, report.degraded,
+                                report.unmatched, report.fallback, 0,
+                                dry_run=dry_run,
+                                lookups_available=lookups is not None,
+                                cancelled=True)
+            raise ScanAborted(
+                f"could not read the collection, so nothing was scanned: {exc}"
+            ) from exc
+        except OSError as exc:
+            raise ScanAborted(
+                f"could not read the collection, so nothing was scanned: {exc}"
+            ) from exc
 
     # ONE memo per run, shared by every worker. Both tiers are dominated by
     # repeated lookups of the same ids -- a release group appears once per album

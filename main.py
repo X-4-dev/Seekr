@@ -29,7 +29,7 @@ from fastapi import (
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import AfterValidator, BaseModel, Field, StringConstraints
 from starlette.middleware.sessions import SessionMiddleware
 
 import downloader
@@ -3114,6 +3114,25 @@ MAX_SCAN_WORKERS = collectionscan.MAX_SCAN_WORKERS
 SCAN_RUN = collectionscan.SCAN_RUN
 
 
+#: Ceiling on a targeted scan's folder list. autotag.sh sends what one import
+#: run touched, typically a handful; the cap only stops a runaway list from
+#: becoming a request body the size of the collection.
+MAX_SCAN_ARTIST_DIRS = 10_000
+
+
+def _validate_artist_dir(name: str) -> str:
+    """One artist folder name, as the collection listing would return it:
+    a single path component, never a dotfile (the listing skips those, so a
+    targeted scan must not reach one either), no separators, no NUL."""
+    if (not name or name in (".", "..") or name.startswith(".")
+            or "/" in name or "\\" in name or "\x00" in name):
+        raise ValueError(f"not an artist folder name: {name!r}")
+    return name
+
+
+ArtistDirName = Annotated[str, AfterValidator(_validate_artist_dir)]
+
+
 class ScanRequest(BaseModel):
     """Reconcile the collection on disk against the library.
 
@@ -3170,6 +3189,18 @@ class ScanRequest(BaseModel):
             "read `upstream_reachable_tag_id` before turning it on."
         ),
     )
+    artist_dirs: Optional[list[ArtistDirName]] = Field(
+        None,
+        min_length=1,
+        max_length=MAX_SCAN_ARTIST_DIRS,
+        description=(
+            "Scan only these top-level artist folders instead of listing the "
+            "whole collection. For a post-import scan: the caller knows which "
+            "folders it wrote. It cannot see changes outside the list, so a "
+            "full run is still needed after out-of-band edits. A name that "
+            "is not there is reported under `inventory_failed`."
+        ),
+    )
     # `index_tracks` is retired: every scan maintains the track index, and
     # under `incremental` only changed albums are re-read. An older agent
     # CLI still sends the field; pydantic ignores unknown fields, which is
@@ -3205,6 +3236,7 @@ def _run_scan_job(options: ScanRequest) -> None:
             progress=_progress,
             merge_guard=lambda: artist_rewrite_guard(app.state),
             should_stop=SCAN_RUN.cancelled.is_set,
+            artist_dirs=options.artist_dirs,
         )
         SCAN_RUN.state = {"progress": None, "summary": summary,
                           "error": None}
@@ -3245,7 +3277,12 @@ def start_scan(body: ScanRequest, background_tasks: BackgroundTasks):
         raise HTTPException(409, "A scan is already running")
     SCAN_RUN.state = {"progress": None, "summary": None, "error": None}
     background_tasks.add_task(_run_scan_job, body)
-    return {"started": True}
+    # `artist_dirs` is echoed so a client can tell a server that honoured its
+    # list from an older one that ignored the unknown field and started a
+    # full walk (seekr-agent cancels that one rather than wait it out).
+    return {"started": True,
+            "artist_dirs": (len(set(body.artist_dirs))
+                            if body.artist_dirs is not None else None)}
 
 
 @app.post("/scan/cancel", status_code=202)

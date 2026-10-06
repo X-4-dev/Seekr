@@ -187,21 +187,50 @@ def cmd_scan(ns):
     printed "failed" while the work carried on, losing the summary. Polling a
     job cannot do that.
     """
-    status_code, body = call("POST", "/scan", body={
+    request = {
         "dry_run": ns.dry_run, "incremental": ns.incremental,
         "add_artists": not ns.no_add_artists, "tag_first": ns.tag_first,
         "diagnose": ns.diagnose, "monitor_mode": ns.monitor_mode,
         "album_id_tier": ns.album_id_tier, "workers": ns.workers,
-    })
+    }
+    targeted = ns.dir is not None or ns.dirs_from is not None
+    if targeted:
+        # Sent even when it came out empty: the server refuses an empty
+        # list, where leaving the field out would start a FULL walk.
+        request["artist_dirs"] = (ns.dir or []) + _read_dirs(ns.dirs_from)
+    status_code, body = call("POST", "/scan", body=request)
     if status_code == 409:
         print("A scan is already running.", file=sys.stderr)
         return 1
     if status_code >= 400:
         return emit(status_code, body)
+    if targeted and (not isinstance(body, dict)
+                     or body.get("artist_dirs") is None):
+        # A server older than `artist_dirs` ignores the unknown field and
+        # walks the whole collection. Stop that walk at once rather than
+        # report it as the targeted scan that was asked for.
+        call("POST", "/scan/cancel")
+        print("This server does not support targeted scans (--dir / "
+              "--dirs-from) and started a full scan; it was cancelled. "
+              "Upgrade Seekr first.", file=sys.stderr)
+        return 1
     if ns.no_wait:
         print("Scan started.")
         return 0
     return _tail_scan()
+
+
+def _read_dirs(source) -> list:
+    """Folder names from --dirs-from, one per line, blank lines skipped;
+    `-` reads stdin. No checking beyond that: the server validates."""
+    if source is None:
+        return []
+    if source == "-":
+        text = sys.stdin.read()
+    else:
+        with open(source, encoding="utf-8") as fh:
+            text = fh.read()
+    return [line for line in text.splitlines() if line.strip()]
 
 
 def cmd_scan_watch(ns):
@@ -403,6 +432,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--no-wait", action="store_true",
                    help="start the scan and return without tailing it")
+    p.add_argument("--dir", action="append", metavar="NAME",
+                   help="scan only this top-level artist folder (repeatable)")
+    p.add_argument("--dirs-from", metavar="FILE",
+                   help="scan only the artist folders listed in FILE, one "
+                        "per line; - reads stdin")
 
     add("scan-cancel",
         help="stop the running scan at the next artist folder")

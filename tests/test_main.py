@@ -1726,6 +1726,49 @@ class ScanEndpointTest(unittest.TestCase):
         self.assertEqual(kwargs["workers"], 3)
         self.assertTrue(kwargs["diagnose"])
         self.assertTrue(kwargs["tag_first"])
+        self.assertIsNone(kwargs["artist_dirs"])
+
+    # --- targeted (artist_dirs) ---------------------------------------------
+
+    def test_artist_dirs_reach_the_runner_and_are_echoed(self):
+        with patch.object(main.collectionscan, "run_scan",
+                          return_value={"stats": {}}) as run:
+            r = self._post(artist_dirs=["Radiohead", "AC_DC", "Radiohead"])
+        self.assertEqual(r.status_code, 202)
+        # Echoed so a client can tell this server from one that ignored the
+        # field and started a full walk.
+        self.assertEqual(r.json()["artist_dirs"], 2)
+        self.assertEqual(run.call_args.kwargs["artist_dirs"],
+                         ["Radiohead", "AC_DC", "Radiohead"])
+
+    def test_a_full_scan_echoes_no_artist_dirs(self):
+        with patch.object(main.collectionscan, "run_scan",
+                          return_value={"stats": {}}):
+            r = self._post()
+        self.assertIsNone(r.json()["artist_dirs"])
+
+    def test_a_bad_artist_dir_is_refused_not_dropped(self):
+        for bad in ("", ".", "..", ".hidden", "A/B", "A\\B", "A\x00B"):
+            with self.subTest(bad=bad), \
+                    patch.object(main.collectionscan, "run_scan") as run:
+                r = self._post(artist_dirs=["Fine", bad])
+                self.assertEqual(r.status_code, 422)
+                self.assertFalse(run.called)
+
+    def test_an_empty_artist_dirs_list_is_refused(self):
+        """Not read as "scan everything": a caller that computed no folders
+        must not trigger the walk it was trying to avoid."""
+        with patch.object(main.collectionscan, "run_scan") as run:
+            r = self._post(artist_dirs=[])
+        self.assertEqual(r.status_code, 422)
+        self.assertFalse(run.called)
+
+    def test_artist_dirs_are_capped(self):
+        with patch.object(main.collectionscan, "run_scan") as run:
+            r = self._post(artist_dirs=[f"a{i}" for i in range(
+                main.MAX_SCAN_ARTIST_DIRS + 1)])
+        self.assertEqual(r.status_code, 422)
+        self.assertFalse(run.called)
 
     def test_the_retired_index_tracks_field_is_accepted_and_ignored(self):
         """Every scan indexes now. The collection agent's CLI deploys

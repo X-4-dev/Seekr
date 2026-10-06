@@ -666,6 +666,42 @@ directory for the next run while it holds a WinSCP `.filepart` or any file that
 arrived in the last `AUTOTAG_SETTLE_MIN` minutes (default 10). A multi-disc
 album waits whole. The run log lists what it left, under "still being uploaded".
 
+### Telling Seekr what was imported
+
+After the import, `autotag.sh` reads back from the beets library which
+top-level artist folders the new items went into. It does this by item id
+(plus `added`), never by rebuilding names from `$albumartist`, because beets
+sanitises those. It then has Seekr scan **only those folders**:
+
+    seekr-agent scan --incremental --workers 8 --dirs-from -
+
+That takes seconds, where the old full walk of all ~35k artist folders took
+about 30 minutes. It is still a real scan: matching, file list, genres, track
+index, signatures, and adding artists Seekr does not have yet.
+
+The folders wait in `/var/lib/autotag/seekr-pending-dirs`
+(`AUTOTAG_SEEKR_PENDING_FILE`) until a scan succeeds:
+- A failed scan keeps all of them for the next run, empty inbox or not. Examples:
+  another scan already running (409), Seekr down, or the collection-agent
+  container stopped.
+- A folder the scan could not read stays in the file.
+- A folder that is gone from the library is dropped with a warning.
+
+If beets cannot be read, the run falls back to the old full
+`--incremental` walk.
+
+**A targeted scan cannot see edits made outside `autotag.sh`.** That covers
+genre retags, `beet modify`/`move`/`mbsync`, PN rewrites and deleted albums.
+After those, run a full scan by hand:
+
+    sudo docker exec collection-agent seekr-agent scan --incremental --workers 8
+
+**Deploy order:** Seekr first, then the collection-agent image, then
+`autotag.sh`. An agent CLI older than `--dirs-from` makes every scan fail,
+and the folders pile up in the pending file until the agent is updated. A
+Seekr older than targeted scans would silently walk the whole collection;
+`seekr-agent` detects that, cancels the walk and fails.
+
 ### Installing
 
 The scripts live in `/home/debian/import_tracks/scripts/` on the music server

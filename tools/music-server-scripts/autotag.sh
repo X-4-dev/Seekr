@@ -44,6 +44,12 @@ STAMP_FILE="${AUTOTAG_STAMP_FILE:-/var/lib/autotag/last-run}"
 # script only reports it at the end, so a stop issued mid-run shows in the log.
 HOLD_FILE="${AUTOTAG_HOLD_FILE:-/var/lib/autotag/hold}"
 
+# Artist folders (top level of the beets library) that this or an earlier run
+# imported into and Seekr has not scanned yet, one per line. Seekr scans only
+# these instead of walking the whole collection. A run whose scan fails (a
+# scan already running, Seekr down) leaves them here for the next run.
+SEEKR_PENDING_FILE="${AUTOTAG_SEEKR_PENDING_FILE:-/var/lib/autotag/seekr-pending-dirs}"
+
 # Local upload directory to pull new music from before tagging. Set
 # UPLOAD_DIR to "" to skip the move and only process whatever is already
 # sitting in $INBOX. rclone deletes each source file only after verifying
@@ -427,6 +433,161 @@ if "discard_weak" in plugins and get("enabled", False):
 PY
 }
 
+# beets_max_item_id - the highest item id in the beets library (0 when it is
+# empty). Read straight from the database, read-only.
+beets_max_item_id() {
+    as_music_user "$PYTHON" - <<'PY'
+import pathlib
+import sqlite3
+import beets
+
+db = beets.config["library"].as_filename()
+con = sqlite3.connect(pathlib.Path(db).as_uri() + "?mode=ro", uri=True)
+print(con.execute("SELECT COALESCE(MAX(id), 0) FROM items").fetchone()[0])
+PY
+}
+
+# beets_library_dir - the beets `directory`: the root Seekr's agent scans.
+beets_library_dir() {
+    as_music_user "$PYTHON" - <<'PY'
+import os
+import beets
+
+print(os.path.abspath(beets.config["directory"].as_filename()))
+PY
+}
+
+# beets_new_artist_dirs <max id before> <epoch before> - the top-level library
+# folder of every item beets added since, one per line, sorted. Read back from
+# beets rather than rebuilt from $albumartist, because beets sanitises names
+# (`/` -> `_` and so on). Each new or re-imported track gets a new item row,
+# so this sees new albums, tracks added to an existing one and replaced
+# duplicates. `added` covers the one gap in the id window: items has no
+# AUTOINCREMENT, so a replace that deletes the newest row frees its id for
+# reuse.
+beets_new_artist_dirs() {
+    as_music_user "$PYTHON" - "$1" "$2" <<'PY'
+import os
+import pathlib
+import sqlite3
+import sys
+import beets
+
+since_id, since = int(sys.argv[1]), float(sys.argv[2])
+c = beets.config
+root = os.path.abspath(c["directory"].as_filename())
+con = sqlite3.connect(
+    pathlib.Path(c["library"].as_filename()).as_uri() + "?mode=ro", uri=True)
+dirs = set()
+for (path,) in con.execute(
+        "SELECT path FROM items WHERE id > ? OR added >= ?", (since_id, since)):
+    if isinstance(path, bytes):
+        path = os.fsdecode(path)
+    rel = os.path.relpath(os.path.abspath(path), root)
+    top = rel.split(os.sep, 1)[0]
+    if top in ("", os.curdir, os.pardir) or os.path.isabs(rel) or "\n" in top:
+        print("not under %s, not scanned: %s" % (root, path), file=sys.stderr)
+        continue
+    dirs.add(top)
+for d in sorted(dirs):
+    print(d)
+PY
+}
+
+# pending_after_scan <scan output> - the pending folders to keep after a scan
+# that exited 0: the ones it could not read. All of them when the output is
+# not a summary, the run stopped early, or the summary's lists were cut short.
+pending_after_scan() {
+    "$PYTHON" - "$1" "$SEEKR_PENDING_FILE" <<'PY'
+import json
+import sys
+
+with open(sys.argv[2], encoding="utf-8") as fh:
+    pending = [line for line in fh.read().splitlines() if line]
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        summary = json.load(fh)
+except (OSError, ValueError):
+    summary = None
+keep = None
+if (isinstance(summary, dict) and not summary.get("cancelled")
+        and not summary.get("agent_lost") and not summary.get("dry_run")):
+    keep = set()
+    degraded = summary.get("degraded") or {}
+    counts = summary.get("degraded_counts") or {}
+    for key in ("inventory_failed", "agent_unreachable"):
+        listed = degraded.get(key) or []
+        if counts.get(key, len(listed)) > len(listed):
+            keep = None
+            break
+        keep.update(listed)
+for d in pending:
+    if keep is None or d in keep:
+        print(d)
+PY
+}
+
+# seekr_scan_pending - scan the artist folders in $SEEKR_PENDING_FILE, and
+# only those. Cleared on success apart from folders the scan could not read;
+# kept whole on any failure, so the next run retries them.
+seekr_scan_pending() {
+    [[ -s "$SEEKR_PENDING_FILE" ]] || return 0
+    local name lib_dir kept=() gone=0
+    # A folder renamed or deleted since it was queued would fail on every
+    # run; one the server would refuse (a dotfile) would fail the whole scan.
+    if lib_dir="$(beets_library_dir)" && [[ -d "$lib_dir" ]]; then
+        while IFS= read -r name; do
+            [[ -n "$name" ]] || continue
+            if [[ "$name" == .* || ! -d "$lib_dir/$name" ]]; then
+                warn "dropping '$name' from the Seekr scan list - no such folder in $lib_dir"
+                gone=$(( gone + 1 ))
+                continue
+            fi
+            kept+=("$name")
+        done < "$SEEKR_PENDING_FILE"
+        if (( gone )) && (( ! DRY_RUN )); then
+            if (( ${#kept[@]} )); then
+                printf '%s\n' "${kept[@]}" > "$SEEKR_PENDING_FILE"
+            else
+                rm -f -- "$SEEKR_PENDING_FILE"
+                return 0
+            fi
+        fi
+    else
+        warn "could not read the beets library directory - not checking the Seekr scan list"
+        mapfile -t kept < <(sed '/^$/d' "$SEEKR_PENDING_FILE")
+    fi
+    if (( DRY_RUN )); then
+        log "[dry run] would have Seekr scan ${#kept[@]} artist folder(s): ${kept[*]}"
+        return 0
+    fi
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$SEEKR_CONTAINER" 2>/dev/null || true)" != "true" ]]; then
+        warn "container '$SEEKR_CONTAINER' is not running - ${#kept[@]} folder(s) left for the next run's Seekr scan"
+        return 0
+    fi
+    local t0=$SECONDS rc=0 out
+    out="$(mktemp)"
+    log "Scanning ${#kept[@]} artist folder(s) in Seekr:"
+    for name in "${kept[@]}"; do log "  $name"; done
+    docker exec -i "$SEEKR_CONTAINER" seekr-agent scan --incremental --workers 8 \
+        --dirs-from - < "$SEEKR_PENDING_FILE" > "$out" || rc=$?
+    cat -- "$out"
+    took "$SEEKR_CONTAINER scan" "$t0"
+    if (( rc )); then
+        warn "$SEEKR_CONTAINER scan failed (exit $rc) - its folders stay in $SEEKR_PENDING_FILE for the next run"
+    else
+        local left
+        left="$(pending_after_scan "$out")" || left="$(cat -- "$SEEKR_PENDING_FILE")"
+        if [[ -n "$left" ]]; then
+            printf '%s\n' "$left" > "$SEEKR_PENDING_FILE"
+            warn "Seekr could not read $(wc -l <<< "$left") folder(s) - kept in $SEEKR_PENDING_FILE for the next run"
+        else
+            rm -f -- "$SEEKR_PENDING_FILE"
+        fi
+    fi
+    rm -f -- "$out"
+}
+
 scan() {
     local container="$1"; shift
     if (( DRY_RUN )); then
@@ -461,6 +622,8 @@ metric "moved in" \
 
 if (( before == 0 )); then
     log "Nothing to do - no audio files in $INBOX"
+    # Folders an earlier run could not get scanned still are.
+    seekr_scan_pending
     exit 0
 fi
 metric "processed" "$before" "$before_albums" "$before_bytes"
@@ -509,6 +672,16 @@ if [[ -n "$discard_log" ]]; then
     read -r dest_tracks _ dest_bytes < <(survey "$discard_dest")
     log "discard_weak is on - log $discard_log, dest ${discard_dest:-(none: deletes outright)}"
 fi
+
+# Where the import's new items start, so Seekr is told exactly which artist
+# folders they landed in. Empty when beets cannot be read: then the scan
+# falls back to walking the whole collection, as it always used to.
+import_epoch="$(date +%s)"
+beets_max_id="$(beets_max_item_id)" || beets_max_id=""
+[[ "$beets_max_id" =~ ^[0-9]+$ ]] || {
+    warn "could not read the beets library's item ids - Seekr will scan the whole collection"
+    beets_max_id=""
+}
 
 log "Importing into beets ..."
 t0=$SECONDS
@@ -584,11 +757,37 @@ if (( PRUNE_EMPTY_DIRS && !DRY_RUN )); then
     find "$INBOX" -mindepth 1 -type d -empty -delete
 fi
 
-if (( imported > 0 || DRY_RUN )); then
+# Seekr scans only the artist folders this import wrote, plus any an earlier
+# run could not get scanned. It cannot see edits made outside autotag
+# (retags, beet modify/move, deletions): run a full
+# `seekr-agent scan --incremental` by hand after those.
+full_seekr_scan=0
+if [[ -n "$beets_max_id" ]]; then
+    if new_dirs="$(beets_new_artist_dirs "$beets_max_id" "$import_epoch")"; then
+        if [[ -n "$new_dirs" ]] && (( ! DRY_RUN )); then
+            install -d -m 0755 "$(dirname -- "$SEEKR_PENDING_FILE")"
+            { [[ -f "$SEEKR_PENDING_FILE" ]] && cat -- "$SEEKR_PENDING_FILE"
+              printf '%s\n' "$new_dirs"; } | sed '/^$/d' | sort -u > "$SEEKR_PENDING_FILE.new"
+            mv -f -- "$SEEKR_PENDING_FILE.new" "$SEEKR_PENDING_FILE"
+        fi
+    else
+        warn "could not read what beets imported - Seekr will scan the whole collection"
+        full_seekr_scan=1
+    fi
+else
+    full_seekr_scan=1
+fi
+
+if (( full_seekr_scan && (imported > 0 || DRY_RUN) )); then
     scan "$SEEKR_CONTAINER" seekr-agent scan --incremental --workers 8
+else
+    seekr_scan_pending
+fi
+
+if (( imported > 0 || DRY_RUN )); then
     scan "$NAVIDROME_CONTAINER" navidrome scan
 else
-    log "Nothing new landed in the library - skipping both scans"
+    log "Nothing new landed in the library - skipping the Navidrome scan"
 fi
 
 find "$LOG_DIR" -maxdepth 1 -type f -name 'run-*.log' \
