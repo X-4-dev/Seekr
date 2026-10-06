@@ -28,6 +28,7 @@ import sqlite3
 import textwrap
 import threading
 import time
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
@@ -3469,6 +3470,9 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                     #: its problems, the step that finishes its result).
                     writes: dict[Future, tuple] = {}
                     batch = CommitBatch(lib, self.COMMIT_INTERVAL)
+                    #: Work taken from ``work_iter`` but not yet submitted.
+                    ready: deque = deque()
+                    drained = False
                     try:
                         inflight = {
                             executor.submit(fetch_worker, w)
@@ -3555,13 +3559,22 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                                     except Exception as exc:
                                         item_error(item, exc, new_lyrics)
 
-                                # Keep the pool topped up.
-                                if (
-                                    nxt := next(work_iter, None)
-                                ) is not None:
-                                    inflight.add(
-                                        executor.submit(fetch_worker, nxt)
-                                    )
+                                # Keep the pool topped up. Taking work
+                                # loads items and handles the ones already
+                                # done, seconds on a big library, so it
+                                # happens outside a batch: one held the
+                                # write lock past a concurrent import's
+                                # busy timeout.
+                                if not ready and not drained:
+                                    batch.commit()
+                                    ready.extend(itertools.islice(
+                                        work_iter, max_inflight
+                                    ))
+                                    drained = not ready
+                                if ready:
+                                    inflight.add(executor.submit(
+                                        fetch_worker, ready.popleft()
+                                    ))
 
                                 progress(total_processed, total_found)
                                 batch.tick()

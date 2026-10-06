@@ -3069,6 +3069,39 @@ def test_ctrl_c_keeps_what_was_done(lib, lyrics, lrclib, monkeypatch,
         assert bool(item.lyrics) == (item.title == "hit")
 
 
+def test_a_threaded_run_loads_items_without_holding_the_write_lock(
+        lib, lyrics, lrclib, monkeypatch):
+    """Loading the next items (a chunk query, then items already done) can
+    take seconds on the music server's library. Inside an open batch that
+    held the write lock past beets' 5s busy timeout, and a concurrent
+    ``beet import`` failed with "database is locked" (2026-10-06)."""
+    import sqlite3
+
+    config["lyrics"]["sources"] = ["lrclib"]
+    lrclib(lrclib_entry())
+    monkeypatch.setattr(lyrics.LyricsPlugin, "LOAD_CHUNK", 2)
+    monkeypatch.setattr(lyrics.LyricsPlugin, "COMMIT_INTERVAL", 60.0)
+    for n in range(30):
+        add_item(lib, lyrics="present" if n % 3 == 0 else "")
+    locked = []
+    real = Library.items
+
+    def items(self, *args, **kwargs):
+        other = sqlite3.connect(os.fsdecode(lib.path), timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
+        except sqlite3.OperationalError:
+            locked.append(True)
+        finally:
+            other.close()
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Library, "items", items)
+    run_lyrics(lyrics, lib, "-t", "2")
+    assert locked == []
+
+
 def test_a_threaded_run_leaves_the_database_unlocked(lib, lyrics, lrclib):
     import sqlite3
 
