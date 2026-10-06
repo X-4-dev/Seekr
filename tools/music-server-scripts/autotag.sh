@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # autotag.sh - move new music in from the upload directory, genre-tag it,
-#              import it into beets, then refresh Seekr and Navidrome.
+#              import it into beets, fetch the new tracks' lyrics, then
+#              refresh Seekr and Navidrome.
 #
 # Usage: sudo ./autotag.sh [-n] [-q] [-w N] [-h]
 #
@@ -49,6 +50,15 @@ HOLD_FILE="${AUTOTAG_HOLD_FILE:-/var/lib/autotag/hold}"
 # these instead of walking the whole collection. A run whose scan fails (a
 # scan already running, Seekr down) leaves them here for the next run.
 SEEKR_PENDING_FILE="${AUTOTAG_SEEKR_PENDING_FILE:-/var/lib/autotag/seekr-pending-dirs}"
+
+# The post-import lyrics step's state (see "Lyrics" below). The window is the
+# highest item id and the time, taken just before the import; once the import
+# is over, the ids of every item it added are read through it and appended to
+# the pending list, and the window goes. The pending list empties only when a
+# lyrics step passes. While either file exists, lyrics are owed: the next run
+# fetches them first and imports nothing new until they pass.
+LYRICS_WINDOW_FILE="${AUTOTAG_LYRICS_WINDOW_FILE:-/var/lib/autotag/lyrics-window}"
+LYRICS_PENDING_FILE="${AUTOTAG_LYRICS_PENDING_FILE:-/var/lib/autotag/lyrics-pending-ids}"
 
 # Local upload directory to pull new music from before tagging. Set
 # UPLOAD_DIR to "" to skip the move and only process whatever is already
@@ -104,6 +114,23 @@ GENRE_LIMIT=5
 # sitecustomize.py. A run that blows through these is stuck, not slow.
 WLG_TIMEOUT=12h
 IMPORT_TIMEOUT=36h
+
+# Lyrics. The import itself fetches none (lyrics.auto: no in the beets
+# config): `beet lyrics` fetches them afterwards on LYRICS_THREADS threads,
+# for exactly the items the import added. A failed step stops the run before
+# Seekr and Navidrome are refreshed, and blocks every later import until a
+# run gets the owed items through (lyrics-gate.py says what counts as failed).
+# LYRICS_STEP=0 turns all of it off; set lyrics.auto back to yes then.
+LYRICS_STEP=1
+LYRICS_THREADS=16
+LYRICS_TIMEOUT=6h
+LYRICS_GATE="$SCRIPT_DIR/lyrics-gate.py"
+# Its own skip file, so the items no source had at import stay eligible for
+# later passes (an lrcmux or Genius run) that use lyrics.skip_file.
+LYRICS_SKIP_FILE="$BEETS_DIR/skips-lyrics-import.txt"
+LYRICS_MAX_FAILED_PCT=20    # fail when more than this % of fetched items fail...
+LYRICS_MIN_ITEMS=10         # ...judged once at least this many were fetched
+LYRICS_MAX_SOURCE_STREAK=5  # fail when one source fails this many items in a row
 
 
 # The discard_weak beets plugin (README.md, "Deploying discard_weak") moves
@@ -254,6 +281,11 @@ command -v timeout >/dev/null || die "timeout is not in PATH (coreutils)"
     die "AUTOTAG_SETTLE_MIN must be whole minutes, got '$SETTLE_MIN'"
 [[ "$SCRUB_WORKERS" =~ ^[1-9][0-9]*$ ]] ||
     die "scrub workers (-w / AUTOTAG_SCRUB_WORKERS) must be at least 1, got '$SCRUB_WORKERS'"
+if (( LYRICS_STEP )); then
+    [[ -r "$LYRICS_GATE" ]] || die "missing or not readable: $LYRICS_GATE"
+    [[ "$LYRICS_THREADS" =~ ^[1-9][0-9]*$ ]] ||
+        die "LYRICS_THREADS must be at least 1, got '$LYRICS_THREADS'"
+fi
 
 # One run at a time - two concurrent beets imports will fight over the db.
 # Taken before anything below touches a file: a second start used to create
@@ -494,6 +526,94 @@ for d in sorted(dirs):
 PY
 }
 
+# beets_new_item_ids <max id before> <epoch before> - the id of every item
+# beets added since, one per line: the same window as beets_new_artist_dirs.
+beets_new_item_ids() {
+    as_music_user "$PYTHON" - "$1" "$2" <<'PY'
+import pathlib
+import sqlite3
+import sys
+import beets
+
+since_id, since = int(sys.argv[1]), float(sys.argv[2])
+con = sqlite3.connect(
+    pathlib.Path(beets.config["library"].as_filename()).as_uri() + "?mode=ro",
+    uri=True)
+for (item_id,) in con.execute(
+        "SELECT id FROM items WHERE id > ? OR added >= ? ORDER BY id",
+        (since_id, since)):
+    print(item_id)
+PY
+}
+
+# --- Lyrics ---------------------------------------------------------------
+lyrics_owed() { [[ -s "$LYRICS_PENDING_FILE" || -e "$LYRICS_WINDOW_FILE" ]]; }
+
+# lyrics_collect_window - turn a window left by an import into item ids on
+# the pending list, then drop the window. Dies when beets cannot be read, so
+# the window stays for the next run and no item is lost.
+lyrics_collect_window() {
+    [[ -e "$LYRICS_WINDOW_FILE" ]] || return 0
+    local since_id since ids
+    read -r since_id since < "$LYRICS_WINDOW_FILE" || true
+    [[ "$since_id" =~ ^[0-9]+$ && "$since" =~ ^[0-9]+$ ]] ||
+        die "unreadable lyrics window in $LYRICS_WINDOW_FILE ('$since_id' '$since') - fix or delete it by hand; imports are blocked until then"
+    ids="$(beets_new_item_ids "$since_id" "$since")" ||
+        die "could not read what beets imported - the lyrics window stays in $LYRICS_WINDOW_FILE and imports are blocked until a run can read it"
+    { [[ -f "$LYRICS_PENDING_FILE" ]] && cat -- "$LYRICS_PENDING_FILE"
+      printf '%s\n' "$ids"; } | sed '/^$/d' | sort -nu > "$LYRICS_PENDING_FILE.new"
+    mv -f -- "$LYRICS_PENDING_FILE.new" "$LYRICS_PENDING_FILE"
+    rm -f -- "$LYRICS_WINDOW_FILE"
+}
+
+# lyrics_fetch <label> - fetch lyrics for every item on the pending list and
+# write them to the files' tags. Returns 1 when the step failed: beet lyrics
+# exited non-zero or hit its ceiling, or lyrics-gate.py judged its log a
+# failure (too many failed items, or a source failing items in a row). The
+# list is emptied only on success. <label> names the step's log,
+# $LOG_DIR/lyrics-<run>-<label>.tsv.
+lyrics_fetch() {
+    [[ -s "$LYRICS_PENDING_FILE" ]] || return 0
+    local count rc=0 t0=$SECONDS query=() item_log
+    count="$(grep -c . -- "$LYRICS_PENDING_FILE" || true)"
+    if (( DRY_RUN )); then
+        log "[dry run] would fetch lyrics for $count item(s) in $LYRICS_PENDING_FILE"
+        return 0
+    fi
+    mapfile -t query < <("$PYTHON" "$LYRICS_GATE" query "$LYRICS_PENDING_FILE")
+    if (( ! ${#query[@]} )); then
+        warn "no item ids in $LYRICS_PENDING_FILE - nothing to fetch"
+        rm -f -- "$LYRICS_PENDING_FILE"
+        return 0
+    fi
+    item_log="$LOG_DIR/lyrics-$RUN_STAMP-$1.tsv"
+    install -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0644 /dev/null "$item_log"
+    log "Fetching lyrics for $count item(s) ($LYRICS_THREADS threads), log $item_log ..."
+    as_music_user timeout -k 30 "$LYRICS_TIMEOUT" "$BEET" lyrics -w \
+        -t "$LYRICS_THREADS" --skip-file "$LYRICS_SKIP_FILE" \
+        --log-file "$item_log" "${query[@]}" < /dev/null || rc=$?
+    took "lyrics ($1)" "$t0"
+    if (( rc )); then
+        ceiling_warning "$rc" "beet lyrics" "$LYRICS_TIMEOUT" ||
+            warn "beet lyrics exited $rc"
+        return 1
+    fi
+    rc=0
+    "$PYTHON" "$LYRICS_GATE" check \
+        --max-failed-pct "$LYRICS_MAX_FAILED_PCT" \
+        --min-items "$LYRICS_MIN_ITEMS" \
+        --max-source-streak "$LYRICS_MAX_SOURCE_STREAK" \
+        "$item_log" || rc=$?
+    (( rc == 0 )) || return 1
+    rm -f -- "$LYRICS_PENDING_FILE"
+}
+
+# lyrics_blocked <what> - die: the lyrics step failed, so <what> did not
+# happen, and the owed items block every import until a run gets them through.
+lyrics_blocked() {
+    die "lyrics step failed - $1. $(grep -c . -- "$LYRICS_PENDING_FILE" 2>/dev/null || true) item(s) stay in $LYRICS_PENDING_FILE and imports are BLOCKED until a run fetches them; fix the source and rerun, or delete that file to give up on them"
+}
+
 # pending_after_scan <scan output> - the pending folders to keep after a scan
 # that exited 0: the ones it could not read. All of them when the output is
 # not a summary, the run stopped early, or the summary's lists were cut short.
@@ -632,6 +752,17 @@ scan() {
 (( DRY_RUN )) && log "DRY RUN - no files or libraries will be modified"
 log "Run started at $START_TIME"
 
+# Lyrics an earlier run still owes come first: until they pass, nothing new
+# is imported. A run that gets them through still owes Navidrome its scan.
+navidrome_owed=0
+if (( LYRICS_STEP )) && lyrics_owed; then
+    log "Lyrics are owed from an earlier run - fetching them before anything new is imported"
+    (( DRY_RUN )) || lyrics_collect_window
+    lyrics_fetch catchup ||
+        lyrics_blocked "nothing new was imported, Seekr and Navidrome were not refreshed"
+    (( DRY_RUN )) || navidrome_owed=1
+fi
+
 # Snapshot 1: what was already sitting in the inbox before we moved anything.
 read -r pre_tracks pre_albums pre_bytes < <(survey)
 
@@ -648,6 +779,7 @@ if (( before == 0 )); then
     log "Nothing to do - no audio files in $INBOX"
     # Folders an earlier run could not get scanned still are.
     seekr_scan_pending
+    (( navidrome_owed )) && scan "$NAVIDROME_CONTAINER" navidrome scan
     exit 0
 fi
 metric "processed" "$before" "$before_albums" "$before_bytes"
@@ -703,9 +835,18 @@ fi
 import_epoch="$(date +%s)"
 beets_max_id="$(beets_max_item_id)" || beets_max_id=""
 [[ "$beets_max_id" =~ ^[0-9]+$ ]] || {
+    (( LYRICS_STEP )) &&
+        die "could not read the beets library's item ids - nothing imported, since the new items' lyrics could not be tracked"
     warn "could not read the beets library's item ids - Seekr will scan the whole collection"
     beets_max_id=""
 }
+# Recorded before the import starts, so an import that is killed, or a run
+# that dies before its lyrics step, still leaves the items it added owed.
+if (( LYRICS_STEP && ! DRY_RUN )); then
+    install -d -m 0755 "$(dirname -- "$LYRICS_WINDOW_FILE")"
+    printf '%s %s\n' "$beets_max_id" "$import_epoch" > "$LYRICS_WINDOW_FILE.new"
+    mv -f -- "$LYRICS_WINDOW_FILE.new" "$LYRICS_WINDOW_FILE"
+fi
 
 log "Importing into beets ..."
 t0=$SECONDS
@@ -802,19 +943,29 @@ else
     full_seekr_scan=1
 fi
 
+# Lyrics for what this import added, before Seekr and Navidrome read the
+# files: they then see the lyrics tags on their first read. A failure stops
+# the run here; the Seekr folders above stay queued for the run that passes.
+if (( LYRICS_STEP )); then
+    (( DRY_RUN )) && log "[dry run] would fetch lyrics for the items this import added"
+    (( DRY_RUN )) || lyrics_collect_window
+    lyrics_fetch import ||
+        lyrics_blocked "Seekr and Navidrome were not refreshed"
+fi
+
 if (( full_seekr_scan && (imported > 0 || DRY_RUN) )); then
     scan "$SEEKR_CONTAINER" seekr-agent scan --incremental --workers 8
 else
     seekr_scan_pending
 fi
 
-if (( imported > 0 || DRY_RUN )); then
+if (( imported > 0 || DRY_RUN || navidrome_owed )); then
     scan "$NAVIDROME_CONTAINER" navidrome scan
 else
     log "Nothing new landed in the library - skipping the Navidrome scan"
 fi
 
-find "$LOG_DIR" -maxdepth 1 -type f -name 'run-*.log' \
+find "$LOG_DIR" -maxdepth 1 -type f \( -name 'run-*.log' -o -name 'lyrics-*.tsv' \) \
     -mtime "+$KEEP_LOGS_DAYS" -delete
 
 if (( import_ok )); then

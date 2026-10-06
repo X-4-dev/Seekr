@@ -26,6 +26,8 @@ fi
 HOLD_FILE="${AUTOTAG_HOLD_FILE:-/var/lib/autotag/hold}"
 LOCK_FILE="${AUTOTAG_LOCK_FILE:-/run/lock/autotag.lock}"
 STAMP_FILE="${AUTOTAG_STAMP_FILE:-/var/lib/autotag/last-run}"
+LYRICS_WINDOW_FILE="${AUTOTAG_LYRICS_WINDOW_FILE:-/var/lib/autotag/lyrics-window}"
+LYRICS_PENDING_FILE="${AUTOTAG_LYRICS_PENDING_FILE:-/var/lib/autotag/lyrics-pending-ids}"
 UNIT="autotag"
 
 usage() { sed -n '3,16p' "$0" | sed 's/^# \?//'; }
@@ -65,6 +67,13 @@ case "${1:-}" in
             echo "stopped:   no"
         fi
         if running; then echo "run:       in progress"; else echo "run:       none"; fi
+        if [[ -s "$LYRICS_PENDING_FILE" || -e "$LYRICS_WINDOW_FILE" ]]; then
+            owed=$(grep -c . -- "$LYRICS_PENDING_FILE" 2>/dev/null || true)
+            [[ -e "$LYRICS_WINDOW_FILE" ]] && owed="${owed:-0} + an import's window"
+            echo "lyrics:    OWED (${owed:-0} item(s)) - imports blocked until a run fetches them"
+        else
+            echo "lyrics:    nothing owed"
+        fi
         if [[ -e "$STAMP_FILE" ]]; then
             echo "last run:  started $(when "$STAMP_FILE")"
         else

@@ -79,7 +79,7 @@ match:
         medium: 0.2
 
 lyrics:
-    auto: yes
+    auto: no    # autotag.sh fetches lyrics after the import (`beet lyrics`)
     fallback: ''
     dist_thresh: 0.20
     sources: [lrclib, lrcmux]   # genius removed 2026-10-06 (separate Genius run later)

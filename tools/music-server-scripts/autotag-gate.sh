@@ -19,6 +19,11 @@
 #   AUTOTAG_STAMP_FILE     run and the stop command always agree on them
 #   AUTOTAG_HOLD_FILE      while this file exists every tick skips;
 #                          autotag-ctl.sh stop / start manage it
+#   AUTOTAG_LYRICS_RETRY_MIN  while a failed lyrics step blocks imports,
+#                          retry once no run has started for this many
+#                          minutes, upload or not                     (60)
+#   AUTOTAG_LYRICS_WINDOW_FILE, AUTOTAG_LYRICS_PENDING_FILE
+#                          autotag.sh's record of the lyrics it owes
 
 set -uo pipefail
 
@@ -28,9 +33,12 @@ UPLOAD_DIR="${AUTOTAG_UPLOAD_DIR:-/mnt/upload/pnpipeline/uploads}"
 LOCK_FILE="${AUTOTAG_LOCK_FILE:-/run/lock/autotag.lock}"
 STAMP_FILE="${AUTOTAG_STAMP_FILE:-/var/lib/autotag/last-run}"
 HOLD_FILE="${AUTOTAG_HOLD_FILE:-/var/lib/autotag/hold}"
+LYRICS_RETRY_MIN="${AUTOTAG_LYRICS_RETRY_MIN:-60}"
+LYRICS_WINDOW_FILE="${AUTOTAG_LYRICS_WINDOW_FILE:-/var/lib/autotag/lyrics-window}"
+LYRICS_PENDING_FILE="${AUTOTAG_LYRICS_PENDING_FILE:-/var/lib/autotag/lyrics-pending-ids}"
 
 case "${1:-}" in
-    -h|--help) sed -n '3,22p' "$0" | sed 's/^# \?//'; exit 0 ;;
+    -h|--help) sed -n '3,27p' "$0" | sed 's/^# \?//'; exit 0 ;;
     '') ;;
     *) echo "unknown argument: $1" >&2; exit 255 ;;
 esac
@@ -46,6 +54,9 @@ skip() { say "$* - skip"; exit 1; }
     fail "AUTOTAG_MAX_WAIT_H must be whole hours, got '$MAX_WAIT_H'"
 # Base 10: bash reads a leading zero as octal, so 08 is an error and 010 is 8.
 MAX_WAIT_H=$(( 10#$MAX_WAIT_H ))
+[[ "$LYRICS_RETRY_MIN" =~ ^[0-9]+$ ]] ||
+    fail "AUTOTAG_LYRICS_RETRY_MIN must be whole minutes, got '$LYRICS_RETRY_MIN'"
+LYRICS_RETRY_MIN=$(( 10#$LYRICS_RETRY_MIN ))
 [[ -d "$UPLOAD_DIR" ]] || fail "upload directory does not exist: $UPLOAD_DIR"
 
 # First, so a stop reads as the reason even while a run is still going.
@@ -91,6 +102,16 @@ age_h=$(( files ? (now - oldest) / 3600 : 0 ))
 state="$(gib "$bytes") GiB in $files file(s) waiting"
 (( left )) && state+=" ($(gib "$left") GiB of it left by the last run)"
 state+=", oldest ${age_h}h (threshold $THRESHOLD_GB GiB, max wait ${MAX_WAIT_H}h)"
+
+# A failed lyrics step blocks every import until a run gets its items
+# through, and only a run can find out whether the source is back. So while
+# lyrics are owed, a run starts once none has for LYRICS_RETRY_MIN minutes,
+# whatever is waiting; it fetches the owed lyrics first and imports only if
+# they pass.
+if [[ -s "$LYRICS_PENDING_FILE" || -e "$LYRICS_WINDOW_FILE" ]] &&
+        (( now - last >= LYRICS_RETRY_MIN * 60 )); then
+    go "lyrics owed by an earlier run (imports blocked); $state"
+fi
 
 (( files )) || skip "$state"
 
