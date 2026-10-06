@@ -956,6 +956,26 @@ class TestThreadedApply:
             assert "lyrics_write_failed" not in item
 
 
+@pytest.mark.parametrize("journal, expect", [
+    ("wal", (1, 10000)),        # synchronous=NORMAL, a 40 MB checkpoint
+    ("delete", (2, 1000)),      # untouched: NORMAL can corrupt a rollback DB
+])
+def test_commits_skip_the_fsync_in_wal_mode(lib, lyrics, lrclib, journal,
+                                            expect):
+    """Commits were half of a bulk run's main thread on the server's HDDs
+    (2026-10-06); in WAL mode each one fsynced and every 4 MB checkpointed
+    random pages."""
+    config["lyrics"]["sources"] = ["lrclib"]
+    lrclib(lrclib_entry())
+    add_item(lib)
+    lib._connection().execute(f"PRAGMA journal_mode={journal}")
+
+    run_lyrics(lyrics, lib, "-t", "2")
+    conn = lib._connection()
+    assert (conn.execute("PRAGMA synchronous").fetchone()[0],
+            conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]) == expect
+
+
 class _ImportTask:
     def __init__(self, items):
         self.items = items

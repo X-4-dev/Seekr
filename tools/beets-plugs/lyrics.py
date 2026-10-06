@@ -2876,6 +2876,9 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
     LOAD_CHUNK: ClassVar[int] = 500
     #: Threads a threaded ``beet lyrics -w`` writes tags to files on.
     WRITE_THREADS: ClassVar[int] = 4
+    #: Pages of WAL a ``beet lyrics`` run lets grow before checkpointing
+    #: (see :meth:`_relax_commit_sync`).
+    WAL_AUTOCHECKPOINT: ClassVar[int] = 10000
     item_types: ClassVar[dict[str, types.Type]] = {
         "lyrics_url": types.STRING,
         "lyrics_instrumental": types.BOOLEAN,
@@ -3131,6 +3134,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                     ).write(local_items)
                 return
 
+            self._relax_commit_sync(lib)
             if not self.backends:
                 # Every item would be "not_found" and go to the skip file.
                 raise ui.UserError(
@@ -3665,6 +3669,27 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         self._try_write_item(
             item, stored.sylt if stored.synced else None, problems
         )
+    def _relax_commit_sync(self, lib: Library) -> None:
+        """Commit without an fsync, for this command's connection only.
+
+        Every store happens on the main thread's connection, and on the
+        music server's HDD RAID0 its commits were half of a bulk run's main
+        thread (measured 2026-10-06): in WAL mode each commit fsynced, and
+        every 1,000 pages (4 MB) one checkpointed random pages across the
+        3 GB file. With ``synchronous=NORMAL`` a commit only appends to the
+        WAL, and a 10,000-page checkpoint merges repeated page writes; on a
+        copy of that library, 150 run-shaped commits took 2.3s instead of
+        22.7s, and one checkpoint ~2s (inside beets' 5s busy timeout).
+
+        Safe in WAL mode: a power cut can lose the last commits, never
+        corrupt the file, and lost lyrics are fetched again next run. In
+        rollback-journal mode it is not, so that is left alone.
+        """
+        conn = lib._connection()
+        if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+            return
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute(f"PRAGMA wal_autocheckpoint = {self.WAL_AUTOCHECKPOINT}")
     def _warm_backends(self) -> None:
         """Initialise backends (and Genius clients) on the main thread.
 
