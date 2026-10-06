@@ -3124,7 +3124,8 @@ def _validate_artist_dir(name: str) -> str:
     """One artist folder name, as the collection listing would return it:
     a single path component, never a dotfile (the listing skips those, so a
     targeted scan must not reach one either), no separators, no NUL."""
-    if (not name or name in (".", "..") or name.startswith(".")
+    # startswith(".") also covers "." and "..".
+    if (not name or name.startswith(".")
             or "/" in name or "\\" in name or "\x00" in name):
         raise ValueError(f"not an artist folder name: {name!r}")
     return name

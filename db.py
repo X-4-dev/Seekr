@@ -5924,7 +5924,8 @@ class Database:
     # Scan signature cache (m040)
     # ---------------------------------------------------------------------
 
-    def get_scan_signatures(self, root_key: str) -> dict:
+    def get_scan_signatures(self, root_key: str,
+                            artist_dirs: Optional[list] = None) -> dict:
         """Every cached album signature for one collection, by album relpath.
 
         Values come back as TUPLES, matching what collectioninv.album_signature
@@ -5932,16 +5933,35 @@ class Database:
         an album changed. A list would never compare equal and --incremental
         would silently stop skipping anything -- no error, just a full scan
         every run, for ever.
+
+        `artist_dirs` limits it to the albums under those top-level folders,
+        for a targeted scan that would otherwise load the whole table (~70k
+        rows) to use a handful. Each folder is a primary-key range: every
+        relpath under `A/` sorts between `A/` and `A0` ('0' follows '/').
         """
         with self._ro() as conn:
-            rows = conn.execute(
-                """
-                SELECT album_relpath, file_count, total_size, newest_mtime
-                FROM album_scan_signatures
-                WHERE root_key = ?
-                """,
-                (root_key,),
-            ).fetchall()
+            if artist_dirs is None:
+                rows = conn.execute(
+                    """
+                    SELECT album_relpath, file_count, total_size, newest_mtime
+                    FROM album_scan_signatures
+                    WHERE root_key = ?
+                    """,
+                    (root_key,),
+                ).fetchall()
+            else:
+                rows = []
+                for artist in artist_dirs:
+                    rows.extend(conn.execute(
+                        """
+                        SELECT album_relpath, file_count, total_size,
+                               newest_mtime
+                        FROM album_scan_signatures
+                        WHERE root_key = ?
+                          AND album_relpath >= ? AND album_relpath < ?
+                        """,
+                        (root_key, artist + "/", artist + "0"),
+                    ).fetchall())
         return {
             r["album_relpath"]:
                 (r["file_count"], r["total_size"], r["newest_mtime"])

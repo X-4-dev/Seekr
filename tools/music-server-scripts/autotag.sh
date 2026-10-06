@@ -515,17 +515,31 @@ if (isinstance(summary, dict) and not summary.get("cancelled")
     keep = set()
     degraded = summary.get("degraded") or {}
     counts = summary.get("degraded_counts") or {}
-    for key in ("inventory_failed", "agent_unreachable"):
+    # stub_refused lists ALBUM folders whose cached signature the scan
+    # dropped; their artist folder has to be read again to re-record it.
+    for key in ("inventory_failed", "agent_unreachable", "stub_refused"):
         listed = degraded.get(key) or []
         if counts.get(key, len(listed)) > len(listed):
             keep = None
             break
-        keep.update(listed)
+        keep.update(rel.split("/", 1)[0] for rel in listed)
 for d in pending:
     if keep is None or d in keep:
         print(d)
 PY
 }
+
+# write_pending <lines> - replace $SEEKR_PENDING_FILE whole, through a temp
+# file and a rename, so a run killed mid-write cannot truncate the queue.
+write_pending() {
+    printf '%s\n' "$@" > "$SEEKR_PENDING_FILE.new"
+    mv -f -- "$SEEKR_PENDING_FILE.new" "$SEEKR_PENDING_FILE"
+}
+
+# Seekr's ceiling on one targeted scan's list (main.MAX_SCAN_ARTIST_DIRS).
+# A queue past it would be refused on every run and never drain, so it is
+# replaced by one full walk instead.
+SEEKR_MAX_TARGETED_DIRS=10000
 
 # seekr_scan_pending - scan the artist folders in $SEEKR_PENDING_FILE, and
 # only those. Cleared on success apart from folders the scan could not read;
@@ -534,11 +548,16 @@ seekr_scan_pending() {
     [[ -s "$SEEKR_PENDING_FILE" ]] || return 0
     local name lib_dir kept=() gone=0
     # A folder renamed or deleted since it was queued would fail on every
-    # run; one the server would refuse (a dotfile) would fail the whole scan.
-    if lib_dir="$(beets_library_dir)" && [[ -d "$lib_dir" ]]; then
+    # run; one the server would refuse (a dotfile, a separator) would fail the
+    # whole scan. An EMPTY library directory is an unmounted volume, not a
+    # library whose every folder was deleted: checking against it would drop
+    # the whole queue.
+    if lib_dir="$(beets_library_dir)" && [[ -d "$lib_dir" ]] &&
+            [[ -n "$(find "$lib_dir" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
         while IFS= read -r name; do
             [[ -n "$name" ]] || continue
-            if [[ "$name" == .* || ! -d "$lib_dir/$name" ]]; then
+            if [[ "$name" == .* || "$name" == */* || "$name" == *\\* ||
+                  ! -d "$lib_dir/$name" ]]; then
                 warn "dropping '$name' from the Seekr scan list - no such folder in $lib_dir"
                 gone=$(( gone + 1 ))
                 continue
@@ -547,7 +566,7 @@ seekr_scan_pending() {
         done < "$SEEKR_PENDING_FILE"
         if (( gone )) && (( ! DRY_RUN )); then
             if (( ${#kept[@]} )); then
-                printf '%s\n' "${kept[@]}" > "$SEEKR_PENDING_FILE"
+                write_pending "${kept[@]}"
             else
                 rm -f -- "$SEEKR_PENDING_FILE"
                 return 0
@@ -565,12 +584,17 @@ seekr_scan_pending() {
         warn "container '$SEEKR_CONTAINER' is not running - ${#kept[@]} folder(s) left for the next run's Seekr scan"
         return 0
     fi
-    local t0=$SECONDS rc=0 out
+    local t0=$SECONDS rc=0 out targeted=(--dirs-from -)
     out="$(mktemp)"
-    log "Scanning ${#kept[@]} artist folder(s) in Seekr:"
-    for name in "${kept[@]}"; do log "  $name"; done
+    if (( ${#kept[@]} > SEEKR_MAX_TARGETED_DIRS )); then
+        warn "${#kept[@]} folders queued, over Seekr's $SEEKR_MAX_TARGETED_DIRS per targeted scan - walking the whole collection instead"
+        targeted=()
+    else
+        log "Scanning ${#kept[@]} artist folder(s) in Seekr:"
+        for name in "${kept[@]}"; do log "  $name"; done
+    fi
     docker exec -i "$SEEKR_CONTAINER" seekr-agent scan --incremental --workers 8 \
-        --dirs-from - < "$SEEKR_PENDING_FILE" > "$out" || rc=$?
+        "${targeted[@]}" < "$SEEKR_PENDING_FILE" > "$out" || rc=$?
     cat -- "$out"
     took "$SEEKR_CONTAINER scan" "$t0"
     if (( rc )); then
@@ -579,7 +603,7 @@ seekr_scan_pending() {
         local left
         left="$(pending_after_scan "$out")" || left="$(cat -- "$SEEKR_PENDING_FILE")"
         if [[ -n "$left" ]]; then
-            printf '%s\n' "$left" > "$SEEKR_PENDING_FILE"
+            write_pending "$left"
             warn "Seekr could not read $(wc -l <<< "$left") folder(s) - kept in $SEEKR_PENDING_FILE for the next run"
         else
             rm -f -- "$SEEKR_PENDING_FILE"

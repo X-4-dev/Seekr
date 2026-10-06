@@ -2504,7 +2504,8 @@ def run_scan(
     report = _ScanReport()
     stats = report.stats
 
-    if artist_dirs is not None:
+    targeted = artist_dirs is not None
+    if targeted:
         artist_dirs = sorted(set(artist_dirs))
     else:
         try:
@@ -2583,7 +2584,14 @@ def run_scan(
     # name another already admitted.
     blocks = blocklist_snapshot(db)
 
-    cached = db.get_scan_signatures(root_key) if incremental else {}
+    if not incremental:
+        cached = {}
+    elif targeted:
+        # Only the listed folders' albums: a post-import scan of three
+        # folders must not load and group every signature in the collection.
+        cached = db.get_scan_signatures(root_key, artist_dirs=artist_dirs)
+    else:
+        cached = db.get_scan_signatures(root_key)
     total = len(artist_dirs)
     if progress is not None:
         progress(0, total)

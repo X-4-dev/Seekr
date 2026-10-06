@@ -685,7 +685,10 @@ The folders wait in `/var/lib/autotag/seekr-pending-dirs`
   another scan already running (409), Seekr down, or the collection-agent
   container stopped.
 - A folder the scan could not read stays in the file.
-- A folder that is gone from the library is dropped with a warning.
+- A folder that is gone from the library is dropped with a warning. If the
+  library directory is empty (not mounted), nothing is dropped.
+- A queue of more than 10,000 folders (Seekr's limit for one targeted scan)
+  gets one full `--incremental` walk instead.
 
 If beets cannot be read, the run falls back to the old full
 `--incremental` walk.

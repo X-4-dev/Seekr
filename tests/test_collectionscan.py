@@ -1071,6 +1071,21 @@ class RunScanTest(unittest.TestCase):
         self.assertNotEqual(after["Radiohead/Kid A"],
                             before["Radiohead/Kid A"])
 
+    def test_a_targeted_incremental_run_still_skips_unchanged_albums(self):
+        """It loads only its folders' signatures; those must still reach the
+        backend, or every post-import scan re-parses whole folders."""
+        aid = self._artist("Radiohead")
+        self._album(aid, "Kid A", 2000)
+        tree = {"Radiohead": [("Kid A", {"year": 2000})],
+                "Other": [("x", {})]}
+        self._run(_FakeStorage(tree))
+        backend = _FakeStorage(tree)
+        second = self._run(backend, incremental=True,
+                           artist_dirs=["Radiohead"])
+        self.assertEqual(second["stats"].get("albums_skipped_unchanged"), 1)
+        self.assertEqual(backend.known_calls,
+                         [("Radiohead", {"Radiohead/Kid A": (1, 10, 100)})])
+
     def test_a_listed_folder_that_is_gone_fails_and_is_not_cached(self):
         class _Strict(_FakeStorage):
             def inventory(self, artist_reldir, **kw):

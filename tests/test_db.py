@@ -2840,6 +2840,21 @@ class ScanSignatureTest(unittest.TestCase):
         self.assertEqual(self.db.get_scan_signatures("one"), {})
         self.assertEqual(len(self.db.get_scan_signatures("two")), 1)
 
+    def test_artist_dirs_limits_to_those_folders_exactly(self):
+        """A targeted scan loads only its folders. `A` must not pick up its
+        neighbours `A B`, `A.x`, `AB` or `A0` (all sort near `A/`), nor
+        another root's rows."""
+        self.db.set_scan_signatures("default", [
+            ("A/one", (1, 1, 1)), ("A/two", (2, 2, 2)),
+            ("A B/x", (3, 3, 3)), ("A.x/x", (4, 4, 4)), ("AB/x", (5, 5, 5)),
+            ("A0/x", (6, 6, 6)), ("Z/x", (7, 7, 7))])
+        self.db.set_scan_signatures("other", [("A/one", (9, 9, 9))])
+        self.assertEqual(
+            self.db.get_scan_signatures("default", artist_dirs=["A", "Z"]),
+            {"A/one": (1, 1, 1), "A/two": (2, 2, 2), "Z/x": (7, 7, 7)})
+        self.assertEqual(
+            self.db.get_scan_signatures("default", artist_dirs=["Gone"]), {})
+
     def test_an_empty_write_is_not_an_error(self):
         self.db.set_scan_signatures("default", [])
         self.assertEqual(self.db.get_scan_signatures("default"), {})
