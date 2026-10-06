@@ -47,7 +47,9 @@ if args[0] == "lyrics":
         if fh.tell() == 0:
             fh.write("time\tstatus\tsource\titem_id\tpath\turl\tdetail\n")
         for n, i in enumerate(ids):
-            if lm == "down" and n % 2:
+            if lm == "alldown":
+                fh.write(f"t\tfailed\t\t{i}\tp\t\tlrclib: ConnectionError\n")
+            elif lm == "down" and n % 2:
                 fh.write(f"t\tfailed\t\t{i}\tp\t\tlrcmux: ConnectionError\n")
             else:
                 fh.write(f"t\tfound\tlrclib\t{i}\tp\tu\tmatched x\n")

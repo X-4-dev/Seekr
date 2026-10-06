@@ -60,6 +60,10 @@ check "gate runs after 60 min, upload dir empty" '[[ $grc == 0 && "$out" == *"ly
 touch /var/lib/autotag/last-run
 $A/autotag-gate.sh > /dev/null; grc=$?
 check "gate skips inside 60 min" '[[ $grc == 1 ]]'
+head -c 2048 /dev/zero > /mnt/upload/pnpipeline/uploads/big.mp3
+AUTOTAG_THRESHOLD_GB=0 $A/autotag-gate.sh > /dev/null; grc=$?
+check "gate skips inside 60 min, upload over the threshold" '[[ $grc == 1 ]]'
+rm -f /mnt/upload/pnpipeline/uploads/big.mp3
 
 echo "== 5. source back: catch-up, then import"
 echo "lyrics=ok" > /ctl/mode
@@ -86,6 +90,7 @@ run
 check "exit 0" '[[ $(rc) == 0 ]]'
 check "Delta ids fetched in catch-up" 'grep -q "catchup.tsv id:128..130$" /ctl/calls'
 check "navidrome owed and scanned" '[[ $(calls "navidrome scan") == 1 ]]'
+check "killed import's folder queued and scanned in Seekr" '[[ $(calls "seekr-agent scan") == 1 ]]'
 check "nothing owed" '[[ ! -e $P && ! -e $W ]]'
 
 echo "== 7. dry run with lyrics owed changes nothing"
@@ -95,6 +100,46 @@ drop Eps 2
 check "pending untouched" '[[ "$(cat $P)" == 999 ]]'
 check "no lyrics call" '[[ $(calls "^lyrics") == 0 ]]'
 rm -f $P
+rm -rf /mnt/data/uploaded_music/Eps
+
+echo "== 8. query helper crashes: the owed ids stay"
+printf '\xff\n131\n' > $P
+run
+check "exit 1" '[[ $(rc) == 1 ]]'
+check "ids kept" 'grep -qx 131 $P'
+check "says the ids stay owed" 'grep -q "the ids stay owed" /ctl/out'
+rm -f $P
+
+echo "== 9. small import, one source failing every track: blocked"
+echo "lyrics=alldown" > /ctl/mode
+drop Zeta 3
+run
+check "exit 1" '[[ $(rc) == 1 ]]'
+check "says every one failed on lrclib" 'grep -q "every one of the 3 item(s) failed, all on lrclib" /ctl/out'
+check "3 ids owed" '[[ $(grep -c . $P) == 3 ]]'
+check "navidrome scan owed" '[[ -e /var/lib/autotag/navidrome-pending ]]'
+
+echo "== 10. catch-up passes, then the scrub fails: Navidrome still owed"
+printf 'lyrics=ok\nscrub=fail\n' > /ctl/mode
+drop Eta 2
+run
+check "exit 1" '[[ $(rc) == 1 ]]'
+check "lyrics no longer owed" '[[ ! -e $P ]]'
+check "navidrome not scanned, still owed" '[[ $(calls "navidrome scan") == 0 && -e /var/lib/autotag/navidrome-pending ]]'
+st=$($A/autotag-ctl.sh status 2>/dev/null)
+check "ctl status shows the navidrome debt" '[[ "$st" == *"navidrome: scan owed"* ]]'
+echo "lyrics=ok" > /ctl/mode
+run
+check "next run: exit 0" '[[ $(rc) == 0 ]]'
+check "next run scans navidrome, debt cleared" '[[ $(calls "navidrome scan") == 1 && ! -e /var/lib/autotag/navidrome-pending ]]'
+
+echo "== 11. more id ranges than one query may hold: batched calls"
+seq 1001 2 3003 > $P    # 1002 ids, no two adjacent = 1002 ranges
+run
+check "exit 0" '[[ $(rc) == 0 ]]'
+check "3 beet lyrics calls" '[[ $(calls "^lyrics") == 3 ]]'
+check "every id asked once" '[[ $(grep "^lyrics" /ctl/calls | grep -o "id:[0-9]*" | sort -u | wc -l) == 1002 ]]'
+check "nothing owed" '[[ ! -e $P ]]'
 
 echo
 [[ $fail == 0 ]] && echo "ALL PASS" || echo "SOME FAILED"

@@ -107,10 +107,14 @@ state+=", oldest ${age_h}h (threshold $THRESHOLD_GB GiB, max wait ${MAX_WAIT_H}h
 # through, and only a run can find out whether the source is back. So while
 # lyrics are owed, a run starts once none has for LYRICS_RETRY_MIN minutes,
 # whatever is waiting; it fetches the owed lyrics first and imports only if
-# they pass.
-if [[ -s "$LYRICS_PENDING_FILE" || -e "$LYRICS_WINDOW_FILE" ]] &&
-        (( now - last >= LYRICS_RETRY_MIN * 60 )); then
-    go "lyrics owed by an earlier run (imports blocked); $state"
+# they pass. Until then no other rule may start one: a run can do nothing but
+# retry the lyrics, and the uploads that pile up while imports are blocked
+# (with no bytes recorded as left, since a blocked run stops before the move)
+# would pass the threshold and retry on every tick.
+if [[ -s "$LYRICS_PENDING_FILE" || -e "$LYRICS_WINDOW_FILE" ]]; then
+    (( now - last >= LYRICS_RETRY_MIN * 60 )) &&
+        go "lyrics owed by an earlier run (imports blocked); $state"
+    skip "lyrics owed by an earlier run (imports blocked), retried once no run has started for ${LYRICS_RETRY_MIN} min; $state"
 fi
 
 (( files )) || skip "$state"

@@ -60,6 +60,12 @@ SEEKR_PENDING_FILE="${AUTOTAG_SEEKR_PENDING_FILE:-/var/lib/autotag/seekr-pending
 LYRICS_WINDOW_FILE="${AUTOTAG_LYRICS_WINDOW_FILE:-/var/lib/autotag/lyrics-window}"
 LYRICS_PENDING_FILE="${AUTOTAG_LYRICS_PENDING_FILE:-/var/lib/autotag/lyrics-pending-ids}"
 
+# Exists while Navidrome owes a scan: set when an import adds tracks or a
+# lyrics catch-up writes to files, removed once a Navidrome scan succeeds. A
+# run that stops before its scan (a failed lyrics step, a failed scrub or
+# whatlastgenre after a catch-up) leaves it for the next run.
+NAVIDROME_PENDING_FILE="${AUTOTAG_NAVIDROME_PENDING_FILE:-/var/lib/autotag/navidrome-pending}"
+
 # Local upload directory to pull new music from before tagging. Set
 # UPLOAD_DIR to "" to skip the move and only process whatever is already
 # sitting in $INBOX. rclone deletes each source file only after verifying
@@ -546,23 +552,40 @@ for (item_id,) in con.execute(
 PY
 }
 
+# merge_lines <file> <sort option> <lines> - add <lines> to <file>, one per
+# line, sorted and deduplicated by `sort <option>`, through a temp file and a
+# rename, so a run killed mid-write cannot truncate it.
+merge_lines() {
+    install -d -m 0755 "$(dirname -- "$1")"
+    { [[ -f "$1" ]] && cat -- "$1"
+      printf '%s\n' "$3"; } | sed '/^$/d' | sort "$2" > "$1.new"
+    mv -f -- "$1.new" "$1"
+}
+
 # --- Lyrics ---------------------------------------------------------------
 lyrics_owed() { [[ -s "$LYRICS_PENDING_FILE" || -e "$LYRICS_WINDOW_FILE" ]]; }
 
-# lyrics_collect_window - turn a window left by an import into item ids on
-# the pending list, then drop the window. Dies when beets cannot be read, so
-# the window stays for the next run and no item is lost.
+# lyrics_collect_window [seekr] - turn a window left by an import into item
+# ids on the pending list, then drop the window. Dies when beets cannot be
+# read, so the window stays for the next run and no item is lost. With
+# `seekr`, also queue the artist folders the window's items landed in for
+# Seekr: a run killed during its import never got as far as queueing them.
 lyrics_collect_window() {
     [[ -e "$LYRICS_WINDOW_FILE" ]] || return 0
-    local since_id since ids
+    local since_id since ids dirs
     read -r since_id since < "$LYRICS_WINDOW_FILE" || true
     [[ "$since_id" =~ ^[0-9]+$ && "$since" =~ ^[0-9]+$ ]] ||
         die "unreadable lyrics window in $LYRICS_WINDOW_FILE ('$since_id' '$since') - fix or delete it by hand; imports are blocked until then"
     ids="$(beets_new_item_ids "$since_id" "$since")" ||
         die "could not read what beets imported - the lyrics window stays in $LYRICS_WINDOW_FILE and imports are blocked until a run can read it"
-    { [[ -f "$LYRICS_PENDING_FILE" ]] && cat -- "$LYRICS_PENDING_FILE"
-      printf '%s\n' "$ids"; } | sed '/^$/d' | sort -nu > "$LYRICS_PENDING_FILE.new"
-    mv -f -- "$LYRICS_PENDING_FILE.new" "$LYRICS_PENDING_FILE"
+    if [[ "${1:-}" == seekr ]]; then
+        if dirs="$(beets_new_artist_dirs "$since_id" "$since")"; then
+            [[ -z "$dirs" ]] || merge_lines "$SEEKR_PENDING_FILE" -u "$dirs"
+        else
+            warn "could not read which artist folders that import wrote - run a full Seekr scan by hand"
+        fi
+    fi
+    merge_lines "$LYRICS_PENDING_FILE" -nu "$ids"
     rm -f -- "$LYRICS_WINDOW_FILE"
 }
 
@@ -574,30 +597,48 @@ lyrics_collect_window() {
 # $LOG_DIR/lyrics-<run>-<label>.tsv.
 lyrics_fetch() {
     [[ -s "$LYRICS_PENDING_FILE" ]] || return 0
-    local count rc=0 t0=$SECONDS query=() item_log
+    local count rc=0 t0=$SECONDS query=() terms item_log batches batch
     count="$(grep -c . -- "$LYRICS_PENDING_FILE" || true)"
     if (( DRY_RUN )); then
         log "[dry run] would fetch lyrics for $count item(s) in $LYRICS_PENDING_FILE"
         return 0
     fi
-    mapfile -t query < <("$PYTHON" "$LYRICS_GATE" query "$LYRICS_PENDING_FILE")
-    if (( ! ${#query[@]} )); then
+    # Decided here, not from the helper's output: a helper that crashed
+    # prints nothing too, and must not cost the owed ids.
+    if ! grep -Eq '^[[:space:]]*[0-9]+[[:space:]]*$' -- "$LYRICS_PENDING_FILE"; then
         warn "no item ids in $LYRICS_PENDING_FILE - nothing to fetch"
         rm -f -- "$LYRICS_PENDING_FILE"
         return 0
     fi
-    item_log="$LOG_DIR/lyrics-$RUN_STAMP-$1.tsv"
-    install -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0644 /dev/null "$item_log"
-    log "Fetching lyrics for $count item(s) ($LYRICS_THREADS threads), log $item_log ..."
-    as_music_user timeout -k 30 "$LYRICS_TIMEOUT" "$BEET" lyrics -w \
-        -t "$LYRICS_THREADS" --skip-file "$LYRICS_SKIP_FILE" \
-        --log-file "$item_log" "${query[@]}" < /dev/null || rc=$?
-    took "lyrics ($1)" "$t0"
-    if (( rc )); then
-        ceiling_warning "$rc" "beet lyrics" "$LYRICS_TIMEOUT" ||
-            warn "beet lyrics exited $rc"
+    # One `beet lyrics` per batch of id ranges (lyrics-gate.py MAX_RANGES):
+    # beets turns the query's ORs into one SQL expression, and SQLite
+    # refuses one nested deeper than 1000. Usually a single batch.
+    if ! batches="$("$PYTHON" "$LYRICS_GATE" batches "$LYRICS_PENDING_FILE")" ||
+            ! [[ "$batches" =~ ^[1-9][0-9]*$ ]]; then
+        warn "lyrics-gate.py could not read $LYRICS_PENDING_FILE - the ids stay owed"
         return 1
     fi
+    item_log="$LOG_DIR/lyrics-$RUN_STAMP-$1.tsv"
+    install -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0644 /dev/null "$item_log"
+    log "Fetching lyrics for $count item(s) ($LYRICS_THREADS threads, $batches call(s)), log $item_log ..."
+    for (( batch = 0; batch < batches; batch++ )); do
+        if ! terms="$("$PYTHON" "$LYRICS_GATE" query --batch "$batch" "$LYRICS_PENDING_FILE")" ||
+                [[ -z "$terms" ]]; then
+            warn "lyrics-gate.py could not build the query from $LYRICS_PENDING_FILE - the ids stay owed"
+            return 1
+        fi
+        mapfile -t query <<< "$terms"
+        as_music_user timeout -k 30 "$LYRICS_TIMEOUT" "$BEET" lyrics -w \
+            -t "$LYRICS_THREADS" --skip-file "$LYRICS_SKIP_FILE" \
+            --log-file "$item_log" "${query[@]}" < /dev/null || rc=$?
+        if (( rc )); then
+            took "lyrics ($1)" "$t0"
+            ceiling_warning "$rc" "beet lyrics" "$LYRICS_TIMEOUT" ||
+                warn "beet lyrics exited $rc"
+            return 1
+        fi
+    done
+    took "lyrics ($1)" "$t0"
     rc=0
     "$PYTHON" "$LYRICS_GATE" check \
         --max-failed-pct "$LYRICS_MAX_FAILED_PCT" \
@@ -732,6 +773,38 @@ seekr_scan_pending() {
     rm -f -- "$out"
 }
 
+# navidrome_owe - record that Navidrome owes a scan (not in a dry run).
+navidrome_owe() {
+    (( DRY_RUN )) && return 0
+    install -d -m 0755 "$(dirname -- "$NAVIDROME_PENDING_FILE")"
+    : > "$NAVIDROME_PENDING_FILE"
+}
+
+# navidrome_scan_pending - scan Navidrome if it owes a scan, and clear the
+# debt only when the scan succeeds.
+navidrome_scan_pending() {
+    if (( DRY_RUN )); then
+        log "[dry run] would run: docker exec $NAVIDROME_CONTAINER navidrome scan"
+        return 0
+    fi
+    if [[ ! -e "$NAVIDROME_PENDING_FILE" ]]; then
+        log "Nothing new landed in the library - skipping the Navidrome scan"
+        return 0
+    fi
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$NAVIDROME_CONTAINER" 2>/dev/null || true)" != "true" ]]; then
+        warn "container '$NAVIDROME_CONTAINER' is not running - its scan is left for the next run"
+        return 0
+    fi
+    local t0=$SECONDS
+    log "Scanning $NAVIDROME_CONTAINER ..."
+    if docker exec "$NAVIDROME_CONTAINER" navidrome scan; then
+        rm -f -- "$NAVIDROME_PENDING_FILE"
+    else
+        warn "$NAVIDROME_CONTAINER scan failed - left for the next run"
+    fi
+    took "$NAVIDROME_CONTAINER scan" "$t0"
+}
+
 scan() {
     local container="$1"; shift
     if (( DRY_RUN )); then
@@ -753,14 +826,14 @@ scan() {
 log "Run started at $START_TIME"
 
 # Lyrics an earlier run still owes come first: until they pass, nothing new
-# is imported. A run that gets them through still owes Navidrome its scan.
-navidrome_owed=0
+# is imported. Their tracks were imported and never shown to Navidrome (the
+# run that imported them stopped before its scan), so Navidrome owes a scan.
 if (( LYRICS_STEP )) && lyrics_owed; then
     log "Lyrics are owed from an earlier run - fetching them before anything new is imported"
-    (( DRY_RUN )) || lyrics_collect_window
+    navidrome_owe
+    (( DRY_RUN )) || lyrics_collect_window seekr
     lyrics_fetch catchup ||
         lyrics_blocked "nothing new was imported, Seekr and Navidrome were not refreshed"
-    (( DRY_RUN )) || navidrome_owed=1
 fi
 
 # Snapshot 1: what was already sitting in the inbox before we moved anything.
@@ -779,7 +852,7 @@ if (( before == 0 )); then
     log "Nothing to do - no audio files in $INBOX"
     # Folders an earlier run could not get scanned still are.
     seekr_scan_pending
-    (( navidrome_owed )) && scan "$NAVIDROME_CONTAINER" navidrome scan
+    navidrome_scan_pending
     exit 0
 fi
 metric "processed" "$before" "$before_albums" "$before_bytes"
@@ -922,6 +995,12 @@ if (( PRUNE_EMPTY_DIRS && !DRY_RUN )); then
     find "$INBOX" -mindepth 1 -type d -empty -delete
 fi
 
+# Recorded now, before the lyrics step can stop the run, so a later run
+# still scans Navidrome for this import.
+if (( imported > 0 )); then
+    navidrome_owe
+fi
+
 # Seekr scans only the artist folders this import wrote, plus any an earlier
 # run could not get scanned. It cannot see edits made outside autotag
 # (retags, beet modify/move, deletions): run a full
@@ -930,10 +1009,7 @@ full_seekr_scan=0
 if [[ -n "$beets_max_id" ]]; then
     if new_dirs="$(beets_new_artist_dirs "$beets_max_id" "$import_epoch")"; then
         if [[ -n "$new_dirs" ]] && (( ! DRY_RUN )); then
-            install -d -m 0755 "$(dirname -- "$SEEKR_PENDING_FILE")"
-            { [[ -f "$SEEKR_PENDING_FILE" ]] && cat -- "$SEEKR_PENDING_FILE"
-              printf '%s\n' "$new_dirs"; } | sed '/^$/d' | sort -u > "$SEEKR_PENDING_FILE.new"
-            mv -f -- "$SEEKR_PENDING_FILE.new" "$SEEKR_PENDING_FILE"
+            merge_lines "$SEEKR_PENDING_FILE" -u "$new_dirs"
         fi
     else
         warn "could not read what beets imported - Seekr will scan the whole collection"
@@ -959,11 +1035,7 @@ else
     seekr_scan_pending
 fi
 
-if (( imported > 0 || DRY_RUN || navidrome_owed )); then
-    scan "$NAVIDROME_CONTAINER" navidrome scan
-else
-    log "Nothing new landed in the library - skipping the Navidrome scan"
-fi
+navidrome_scan_pending
 
 find "$LOG_DIR" -maxdepth 1 -type f \( -name 'run-*.log' -o -name 'lyrics-*.tsv' \) \
     -mtime "+$KEEP_LOGS_DAYS" -delete

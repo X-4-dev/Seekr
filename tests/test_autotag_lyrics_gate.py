@@ -31,12 +31,32 @@ def judge(rows, pct=20.0, min_items=10, streak=5):
 # --- query -----------------------------------------------------------------
 
 def test_query_packs_consecutive_ids_into_ranges():
-    assert gate.query_terms([3, 4, 5, 9, 11, 12]) == [
+    assert gate.query_terms(gate.id_ranges([3, 4, 5, 9, 11, 12])) == [
         "id:3..5", ",", "id:9", ",", "id:11..12"]
 
 
 def test_query_single_id():
-    assert gate.query_terms([7]) == ["id:7"]
+    assert gate.query_terms(gate.id_ranges([7])) == ["id:7"]
+
+
+def test_batches_cap_the_ranges_per_query():
+    # SQLite refuses an expression nested deeper than 1000, and beets turns
+    # the ORs into one: every batch stays at MAX_RANGES ranges or fewer.
+    ids = list(range(0, 2 * (2 * gate.MAX_RANGES + 1), 2))  # no two adjacent
+    found = gate.batches(ids)
+    assert [len(b) for b in found] == [gate.MAX_RANGES, gate.MAX_RANGES, 1]
+    assert [start for b in found for start, _ in b] == ids
+
+
+def test_batch_commands(tmp_path, capsys):
+    f = tmp_path / "ids"
+    f.write_text("\n".join(str(i) for i in range(0, 2 * 501, 2)),
+                 encoding="utf-8")
+    assert gate.main(["batches", str(f)]) == 0
+    assert capsys.readouterr().out.strip() == "2"
+    assert gate.main(["query", "--batch", "1", str(f)]) == 0
+    assert capsys.readouterr().out.splitlines() == ["id:1000"]
+    assert gate.main(["query", "--batch", "2", str(f)]) == 1
 
 
 def test_read_ids_dedupes_sorts_and_ignores_junk(tmp_path):
@@ -80,7 +100,7 @@ def test_failed_share_over_the_limit_fails():
             + [row("failed", detail="error: boom")] * 3)
     passed, report = judge(rows)
     assert not passed
-    assert any("3 of 10 fetched item(s) failed (30%" in line for line in report)
+    assert any("3 of 10 item(s) failed (30%" in line for line in report)
 
 
 def test_failed_share_at_exactly_the_limit_passes():
@@ -96,13 +116,42 @@ def test_share_not_judged_under_min_items():
     assert any("not judged" in line for line in report)
 
 
-def test_items_not_fetched_for_do_not_count():
-    # 2 failed of 10 fetched = 20%: passes. Counting the 20 `present` rows
-    # in or out must not change that, and they must not reach min_items.
-    rows = ([row("present")] * 20 + [row("found", "lrclib")] * 8
-            + [row("failed", detail="error: boom")] * 2)
-    assert judge(rows)[0]
-    assert judge([row("present")] * 20 + [row("failed", detail="error: x")])[0]
+def test_a_retry_counts_the_items_an_earlier_attempt_found():
+    # The first attempt found 75 and failed on 25. On the retry those 75 are
+    # `present`; 15 fail for good (a refused tag write), 10 now pass. 15 of
+    # 100 passes - judged on the 25 fetched alone it would be 60%, and the
+    # retry could never pass.
+    rows = ([row("present", "lrclib")] * 75 + [row("found", "lrclib")] * 10
+            + [row("failed", detail="tag write: denied")] * 15)
+    passed, report = judge(rows)
+    assert passed, report
+
+
+def test_small_run_with_one_source_failing_every_item_fails():
+    rows = [row("failed", detail="lrclib: ConnectionError")] * 4
+    passed, report = judge(rows)
+    assert not passed
+    assert any("every one of the 4 item(s) failed, all on lrclib" in line
+               for line in report)
+
+
+def test_small_run_failing_on_no_one_source_passes():
+    # One broken track is not a source being down.
+    assert judge([row("failed", detail="error: boom")])[0]
+    assert judge([row("failed", detail="lrclib: 500"),
+                  row("found", "lrclib")])[0]
+
+
+def test_present_rows_do_not_break_a_run():
+    # `present` names the source of lyrics stored earlier: no news about it.
+    rows = []
+    for _ in range(5):
+        rows += [row("failed", detail="lrclib: timeout"),
+                 row("present", "lrclib")]
+    passed, report = judge(rows, pct=100)
+    assert not passed
+    assert any("lrclib failed on 5 item(s) in a row" in line
+               for line in report)
 
 
 def test_consecutive_source_failures_fail_even_in_a_small_run():
@@ -167,7 +216,8 @@ def test_check_command_passes_and_fails(tmp_path):
     bad = write_log(tmp_path, [
         f"t\tfailed\t\t{i}\t/m/a.mp3\t\tlrcmux: timeout\n" for i in range(5)])
     assert gate.main(["check", str(bad)]) == 1
-    assert gate.main(["check", "--max-source-streak", "6", str(bad)]) == 0
+    assert gate.main(["check", "--max-source-streak", "6", "--min-items", "5",
+                      "--max-failed-pct", "100", str(bad)]) == 0
 
 
 def test_check_command_reads_quotes_in_fields(tmp_path):

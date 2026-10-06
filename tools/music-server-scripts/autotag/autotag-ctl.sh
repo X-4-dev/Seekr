@@ -29,6 +29,7 @@ LOCK_FILE="${AUTOTAG_LOCK_FILE:-/run/lock/autotag.lock}"
 STAMP_FILE="${AUTOTAG_STAMP_FILE:-/var/lib/autotag/last-run}"
 LYRICS_WINDOW_FILE="${AUTOTAG_LYRICS_WINDOW_FILE:-/var/lib/autotag/lyrics-window}"
 LYRICS_PENDING_FILE="${AUTOTAG_LYRICS_PENDING_FILE:-/var/lib/autotag/lyrics-pending-ids}"
+NAVIDROME_PENDING_FILE="${AUTOTAG_NAVIDROME_PENDING_FILE:-/var/lib/autotag/navidrome-pending}"
 UNIT="autotag"
 
 usage() { sed -n '3,17p' "$0" | sed 's/^# \?//'; }
@@ -70,10 +71,14 @@ case "${1:-}" in
         if running; then echo "run:       in progress"; else echo "run:       none"; fi
         if [[ -s "$LYRICS_PENDING_FILE" || -e "$LYRICS_WINDOW_FILE" ]]; then
             owed=$(grep -c . -- "$LYRICS_PENDING_FILE" 2>/dev/null || true)
-            [[ -e "$LYRICS_WINDOW_FILE" ]] && owed="${owed:-0} + an import's window"
-            echo "lyrics:    OWED (${owed:-0} item(s)) - imports blocked until a run fetches them"
+            owed="${owed:-0} item(s)"
+            [[ -e "$LYRICS_WINDOW_FILE" ]] && owed+=" + what an unfinished import added"
+            echo "lyrics:    OWED ($owed) - imports blocked until a run fetches them"
         else
             echo "lyrics:    nothing owed"
+        fi
+        if [[ -e "$NAVIDROME_PENDING_FILE" ]]; then
+            echo "navidrome: scan owed since $(when "$NAVIDROME_PENDING_FILE") - the next run that gets that far scans it"
         fi
         if [[ -e "$STAMP_FILE" ]]; then
             echo "last run:  started $(when "$STAMP_FILE")"

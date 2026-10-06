@@ -64,9 +64,9 @@ summary at the end, on every exit path (including errors).
    An rclone failure only warns; the run carries on with what is in the inbox.
    The bytes left in the upload directory are written into the last-run stamp, so
    the gate does not count them again.
-4. **Nothing to do?** With no audio in the inbox, the run only retries the Seekr
-   scan of folders an earlier run could not get scanned (and the Navidrome scan, if
-   step 2 fetched lyrics), then exits 0.
+4. **Nothing to do?** With no audio in the inbox, the run only retries the scans
+   an earlier run did not get to (Seekr's queued folders, and Navidrome if it owes
+   a scan), then exits 0.
 5. **chown** the inbox to the music user (`debian`).
 6. **Scrub** with `scrub-pn-tag.py` (4 workers by default, `-w N`, 2h ceiling). A
    failure stops the run with the files left in the inbox
@@ -80,7 +80,10 @@ summary at the end, on every exit path (including errors).
    run then exits 1.
 9. **Count.** Imported = what left the inbox, minus what `discard_weak` moved out
    (read from its log and its `dest`, both taken from the beets config). Its
-   verdicts are listed per run. Empty folders are pruned from the inbox.
+   verdicts are listed per run. Empty folders are pruned from the inbox. If
+   anything was imported, Navidrome now owes a scan
+   (`/var/lib/autotag/navidrome-pending`), recorded before the lyrics step can
+   stop the run.
 10. **Queue the Seekr scan.** The top-level artist folders of every item the import
     added are read back from the beets library (by item id, plus `added`), and
     appended to `/var/lib/autotag/seekr-pending-dirs`.
@@ -88,7 +91,10 @@ summary at the end, on every exit path (including errors).
     and Navidrome are not refreshed, and later runs import nothing new until the
     lyrics are fetched ([The lyrics step](#the-lyrics-step)).
 12. **Seekr scan** of the queued folders only ([Seekr's scan](#seekrs-scan)).
-13. **Navidrome scan**, when anything was imported (or step 2 fetched lyrics).
+13. **Navidrome scan**, when Navidrome owes one: this run or an earlier one imported
+    something, or step 2 fetched lyrics, and no scan has succeeded since. The debt
+    is cleared only by a scan that succeeds; a run that stops earlier, or a
+    Navidrome that is down, leaves it for the next run.
 14. **Prune logs** older than 30 days (`run-*.log`, `lyrics-*.tsv`).
 
 Every long step runs under `timeout -k 30`: SIGTERM at its ceiling, SIGKILL 30
@@ -137,11 +143,15 @@ The lyrics step then runs:
     beet lyrics -w -t 16 --skip-file <skip file> --log-file <run log> id:a..b , id:c ...
 
 `lyrics-gate.py query` packs consecutive ids into `id:a..b` ranges, joined by `,`
-(beets' OR). The pending list is emptied **only when the step passes**.
+(beets' OR). beets turns those ORs into one SQL expression, and SQLite refuses one
+nested deeper than 1000, so a list of more than 500 ranges is split across several
+`beet lyrics` calls (500 ranges each, one log, the 6h ceiling applying to each
+call). The pending list is emptied **only when the step passes**.
 
 What this guarantees:
 - A run killed during the import leaves the window. The next run turns it into
-  ids before doing anything else.
+  ids before doing anything else, and queues the artist folders those items went
+  into for Seekr (the killed run never got that far).
 - A run whose lyrics step fails leaves the ids on the list.
 - If beets cannot be read before the import, the run stops without importing
   ("the new items' lyrics could not be tracked"). If it cannot be read after the
@@ -157,24 +167,32 @@ cannot say whether the step worked. The step fails when any of these happen:
 | Condition | Default | Setting in `autotag.sh` |
 |---|---|---|
 | `beet lyrics` exits non-zero, or hits its ceiling | 6h | `LYRICS_TIMEOUT` |
-| more than this share of the tracks it fetched for ended `failed` | 20% | `LYRICS_MAX_FAILED_PCT` |
-| ... judged only once it fetched for at least this many | 10 | `LYRICS_MIN_ITEMS` |
+| more than this share of the tracks it logged ended `failed` | 20% | `LYRICS_MAX_FAILED_PCT` |
+| ... judged once it logged at least this many | 10 | `LYRICS_MIN_ITEMS` |
+| under that many tracks: every one failed, and one source failed on each of them | | |
 | one source failed this many tracks in a row (the sign of a source that is down) | 5 | `LYRICS_MAX_SOURCE_STREAK` |
 | the run's log cannot be read | | |
 
 `lyrics-gate.py check` judges the per-track log the run wrote (`--log-file`):
 
-- Tracks logged `present`, `kept_synced` or `rewritten` were not fetched for, and
-  count towards neither figure.
+- Every logged track counts towards the failed share, `present` ones (lyrics
+  already stored) included. On a retry, the tracks an earlier attempt already
+  found are `present`; judging the retry on its remaining, hardest tracks alone
+  would let a few that can never pass block imports for good.
+- A small run is not judged on its share (one broken track in a 3-track import is
+  not a source being down), but it fails when every track failed on the same
+  source.
 - A `failed` row lists each problem as `<source>: <why>`: an error, a timeout,
   the source cooling down after repeated errors, or the source pausing itself.
   That is how a failure is put down to a source.
-- A source's run of failures is broken only by that source answering: a row it
-  found lyrics for, or a `not_found` row (every source answered, none had lyrics).
+- A source's run of failures is broken only by that source answering in this run:
+  a row it found lyrics for, or a `not_found` row (every source answered, none had
+  lyrics). A `present` row names the source of lyrics stored earlier, so it does
+  not count.
   Tracks it was never asked about leave the count as it was. When the local LRCLIB
   mirror finds a track, lrcmux is not asked, so lrcmux's count carries on through it.
 - `error: ...` (the track itself broke) and `out of time ... before <source>`
-  (never asked) count only towards the failed share.
+  (never asked) are put down to no source.
 
 The gate's report is printed in the run log, for example:
 
@@ -197,9 +215,11 @@ When the step fails:
   they pass.** New uploads wait in the upload directory and the inbox.
 
 It clears itself. While lyrics are owed, the gate starts a run once no run has
-started for `AUTOTAG_LYRICS_RETRY_MIN` minutes (default 60), whatever is waiting.
-A run whose catch-up passes goes on to a normal import of whatever is waiting,
-then also refreshes Navidrome.
+started for `AUTOTAG_LYRICS_RETRY_MIN` minutes (default 60), whatever is waiting,
+and starts none in between, however much upload piles up.
+A run whose catch-up passes goes on to a normal import of whatever is waiting.
+Navidrome owes a scan from the moment the catch-up starts, and gets it at the end
+of the first run that gets that far.
 
 To see the state:
 
@@ -269,8 +289,9 @@ becomes a run. In order:
 
 1. **skip** while stopped by `autotag-ctl.sh stop`;
 2. **skip** while a run (timer or by hand) holds the lock;
-3. **run** while lyrics are owed and no run has started for
-   `AUTOTAG_LYRICS_RETRY_MIN` minutes;
+3. while lyrics are owed: **run** once no run has started for
+   `AUTOTAG_LYRICS_RETRY_MIN` minutes, **skip** until then (the rules below
+   would only start runs that retry the lyrics on every tick);
 4. **skip** when the upload directory is empty;
 5. **run** once `AUTOTAG_THRESHOLD_GB` GiB (default 50) is waiting, not counting
    what the last run left there (folders still being uploaded, files rclone could
@@ -312,6 +333,7 @@ applies from the next tick without a daemon-reload. Keep it plain `KEY=value`.
 | `AUTOTAG_SEEKR_PENDING_FILE` | `/var/lib/autotag/seekr-pending-dirs` | autotag.sh | artist folders Seekr still has to scan |
 | `AUTOTAG_LYRICS_WINDOW_FILE` | `/var/lib/autotag/lyrics-window` | all | import window not yet turned into ids |
 | `AUTOTAG_LYRICS_PENDING_FILE` | `/var/lib/autotag/lyrics-pending-ids` | all | item ids whose lyrics are owed |
+| `AUTOTAG_NAVIDROME_PENDING_FILE` | `/var/lib/autotag/navidrome-pending` | autotag.sh, ctl | exists while Navidrome owes a scan |
 
 ### In `autotag.sh`
 
@@ -383,7 +405,7 @@ can still carry CRLF, which fails with `bad interpreter: /usr/bin/env bash^M`.
 ## Operating it
 
     D=/home/debian/import_tracks/scripts
-    $D/autotag-ctl.sh status                     # stopped? running? lyrics owed? last run, next check, last gate decision
+    $D/autotag-ctl.sh status                     # stopped? running? lyrics or a Navidrome scan owed? last run, next check, last gate decision
     systemctl list-timers autotag.timer          # next check
     journalctl -u autotag -o cat | grep gate     # every gate decision, with the numbers
     journalctl -u autotag -f                     # follow a run
@@ -425,6 +447,7 @@ starts importing then rather than at the next quarter hour. It is still gated.
 | "another run is already in progress" | A run (timer or manual) holds the lock. `status` shows it. |
 | Albums stay in the inbox | beets skipped them: `skipped.log`. `discard_weak`'s verdicts are in the run log. |
 | Seekr does not show new albums | `/var/lib/autotag/seekr-pending-dirs` still lists them: the scan failed or was skipped (container down, a scan already running). The next run retries. |
+| Navidrome does not show new albums | `status` shows `navidrome: scan owed`: a run stopped before its scan, or the scan failed. The next run that gets that far scans it; `sudo docker exec navidrome navidrome scan` does it now (then remove `/var/lib/autotag/navidrome-pending`). |
 | A run never starts | `autotag-ctl.sh status` (stopped?), then the last gate line: under the threshold and the max wait not reached is a normal skip. |
 
 ## Testing
@@ -442,9 +465,15 @@ is touched. It needs Docker:
 
 Scenarios: lyrics pass; a source down after the import (blocked, nothing scanned,
 status shows what is owed); the next run still down (nothing new imported); a
-`beet lyrics` crash; the gate's retry rule; recovery (catch-up, then the import);
-a run killed mid-import (the window survives and the next run fetches its items);
-a dry run with lyrics owed. It ends with `ALL PASS` or `SOME FAILED`.
+`beet lyrics` crash; the gate's retry rule (no run inside it, even over the
+threshold); recovery (catch-up, then the import); a run killed mid-import (the
+window survives and the next run fetches its items and has Seekr scan their
+folders); a dry run with lyrics owed; a crashing query helper (the owed ids stay);
+a small import whose tracks all fail on one source (blocked); a catch-up that
+passes followed by a failed scrub (Navidrome's scan stays owed, and the next run
+does it); more than 500 id ranges (split across several `beet lyrics` calls, each
+id asked).
+It ends with `ALL PASS` or `SOME FAILED`.
 
 What it cannot cover: real beets and real lyrics sources, systemd itself (the
 timer, `ExecCondition=`), and rclone. Those were last verified in a Debian bookworm

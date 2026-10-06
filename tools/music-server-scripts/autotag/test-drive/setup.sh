@@ -11,7 +11,8 @@ cp /drive/beet $B/venv/bin/beet
 printf 'import sys\nsys.exit(0)\n' > $B/whatlastgenre/whatlastgenre
 chmod +x $B/venv/bin/beet $B/whatlastgenre/whatlastgenre
 cp /src/*.sh /src/lyrics-gate.py /opt/autotag/
-printf 'import sys\nsys.exit(0)\n' > /opt/autotag/scrub-pn-tag.py
+# Fails while /ctl/mode says scrub=fail.
+printf 'import sys\nsys.exit("scrub=fail" in open("/ctl/mode").read())\n' > /opt/autotag/scrub-pn-tag.py
 chmod +x /opt/autotag/*.sh
 SP=$(python -c 'import site; print(site.getsitepackages()[0])')
 mkdir -p "$SP/beets"

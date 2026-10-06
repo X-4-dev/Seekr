@@ -30,6 +30,9 @@ AUTOTAG_MAX_WAIT_H=24
 #AUTOTAG_LYRICS_PENDING_FILE=/var/lib/autotag/lyrics-pending-ids
 #AUTOTAG_LYRICS_RETRY_MIN=60
 
+# Exists while Navidrome owes a scan that a run did not get to.
+#AUTOTAG_NAVIDROME_PENDING_FILE=/var/lib/autotag/navidrome-pending
+
 # autotag.sh leaves an Artist/Album folder for the next run while it holds a
 # WinSCP .filepart or a file that arrived less than this many minutes ago -
 # the guard for a ship that could not use its .pn-ship+ temp. Whole minutes;
