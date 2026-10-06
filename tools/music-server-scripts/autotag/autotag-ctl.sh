@@ -9,7 +9,8 @@
 #        sudo autotag-ctl.sh start
 #             undo `stop` and run the gate check straight away (still gated)
 #        autotag-ctl.sh status
-#             stopped, run in progress, last run, next check, last gate decision
+#             stopped, run in progress, lyrics owed, last run, next check,
+#             last gate decision
 #
 # The stop is a file (AUTOTAG_HOLD_FILE, default /var/lib/autotag/hold), so it
 # survives a reboot. It only stops the timer: a manual autotag.sh still runs,
@@ -30,7 +31,7 @@ LYRICS_WINDOW_FILE="${AUTOTAG_LYRICS_WINDOW_FILE:-/var/lib/autotag/lyrics-window
 LYRICS_PENDING_FILE="${AUTOTAG_LYRICS_PENDING_FILE:-/var/lib/autotag/lyrics-pending-ids}"
 UNIT="autotag"
 
-usage() { sed -n '3,16p' "$0" | sed 's/^# \?//'; }
+usage() { sed -n '3,17p' "$0" | sed 's/^# \?//'; }
 need_root() { (( EUID == 0 )) || { echo "needs root - run it with sudo" >&2; exit 1; }; }
 running() { [[ -e "$LOCK_FILE" ]] && ! flock -n "$LOCK_FILE" true 2>/dev/null; }
 when() { date -d "@$(stat -c %Y -- "$1")" '+%F %T'; }

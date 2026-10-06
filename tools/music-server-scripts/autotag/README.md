@@ -1,0 +1,452 @@
+# autotag: the music server's import pipeline
+
+`autotag.sh` takes the albums the Platinum Notes (PN) pipeline uploads to the music
+server and gets them into the library:
+
+1. moves them from the upload directory into the beets inbox;
+2. strips PN's own tag frame from them;
+3. genre-tags them (whatlastgenre);
+4. imports them into beets;
+5. fetches lyrics for the tracks the import added;
+6. has Seekr scan the artist folders the import wrote into;
+7. has Navidrome rescan.
+
+A systemd timer checks every 15 minutes whether enough is waiting to be worth a run.
+Everything here runs on the music server, as root, out of
+`/home/debian/import_tracks/scripts/`.
+
+## Contents
+
+| File | What it is |
+|---|---|
+| `autotag.sh` | The pipeline. One run = steps 1-7 above. |
+| `autotag-gate.sh` | Decides, on each timer tick, whether to start a run (the unit's `ExecCondition=`). |
+| `autotag-ctl.sh` | `stop` / `start` / `status` for the timer's runs. |
+| `lyrics-gate.py` | `autotag.sh`'s helper for the lyrics step: builds the beets query for the owed items, and decides whether a lyrics run passed. |
+| `scrub-pn-tag.py` | Strips the `GEOB:PlatinumNotes` frame from every MP3 in the inbox (step 2). |
+| `systemd/autotag.service` | Oneshot unit: runs the gate, then `autotag.sh`. |
+| `systemd/autotag.timer` | Starts the service every 15 minutes. |
+| `systemd/autotag.default` | Settings, installed as `/etc/default/autotag`. All three scripts read it. |
+| `test-drive/` | A container harness that drives the real scripts with stub `beet`/`docker`/`rclone` ([Testing](#testing)). |
+
+The unit tests for `lyrics-gate.py` are in `tests/test_autotag_lyrics_gate.py`. The
+beets plugins the import uses (`discard_weak`, `beettiming`, `indexedpaths`, the
+lyrics fork and others) and the beets config are documented in
+`tools/beets-plugs/README.md`. `tag-census.py` and `strip-census-tags.py` in the
+parent directory are separate, manual tools, not part of a run.
+
+## What a run does
+
+In order. Every step's duration and the track/album/byte counts are printed in a
+summary at the end, on every exit path (including errors).
+
+1. **Preflight.** Must run as root (for `runuser` and `docker`). Checks the
+   executables, the inbox and the tools it needs (`docker`, `flock`, `numfmt`,
+   `timeout`, `rclone`). Takes the lock (`/run/lock/autotag.lock`): one run at a
+   time, so a second start dies with "another run is already in progress". Stamps
+   `/var/lib/autotag/last-run`: its mtime is when this run started.
+2. **Owed lyrics first.** If an earlier run's lyrics step failed, or a run died
+   between its import and its lyrics step, those lyrics are owed. They are fetched
+   now, before anything new is imported. If that fails again, the run stops here
+   and **nothing new is imported** ([The lyrics step](#the-lyrics-step)).
+3. **Move uploads in.** `rclone move` from the upload directory
+   (`/mnt/upload/pnpipeline/uploads/`) into the inbox (`/mnt/data/uploaded_music`).
+   rclone deletes each source file only after verifying its copy. Left behind for
+   the next run:
+   - `.pn-ship+...` folders: albums the PN ship is still uploading. It uploads into
+     that hidden temp and renames it into place once verified.
+   - Any `Artist/Album` folder that holds a WinSCP `.filepart`, or a file whose
+     ctime is less than `AUTOTAG_SETTLE_MIN` minutes old (default 10). This guards
+     against a ship that could not use its temp and writes straight into the
+     final folder. ctime, not mtime: WinSCP keeps the source mtime. A multi-disc
+     album waits whole.
+
+   An rclone failure only warns; the run carries on with what is in the inbox.
+   The bytes left in the upload directory are written into the last-run stamp, so
+   the gate does not count them again.
+4. **Nothing to do?** With no audio in the inbox, the run only retries the Seekr
+   scan of folders an earlier run could not get scanned (and the Navidrome scan, if
+   step 2 fetched lyrics), then exits 0.
+5. **chown** the inbox to the music user (`debian`).
+6. **Scrub** with `scrub-pn-tag.py` (4 workers by default, `-w N`, 2h ceiling). A
+   failure stops the run with the files left in the inbox
+   (`ABORT_ON_SCRUB_FAILURE=1`).
+7. **Genre-tag** with whatlastgenre, at most 5 genres per album, 12h ceiling. A
+   failure stops the run with the files left in the inbox (`ABORT_ON_TAG_FAILURE=1`).
+8. **Import** with `beet import --quiet --log skipped.log` over the inbox, 36h
+   ceiling. Just before it, the run records the highest beets item id and the time
+   (the *window*, used by steps 10 and 11). A beets failure is reported, but the
+   run carries on so that what was imported still gets its lyrics and scans; the
+   run then exits 1.
+9. **Count.** Imported = what left the inbox, minus what `discard_weak` moved out
+   (read from its log and its `dest`, both taken from the beets config). Its
+   verdicts are listed per run. Empty folders are pruned from the inbox.
+10. **Queue the Seekr scan.** The top-level artist folders of every item the import
+    added are read back from the beets library (by item id, plus `added`), and
+    appended to `/var/lib/autotag/seekr-pending-dirs`.
+11. **Lyrics** for the items the import added. A failure stops the run here: Seekr
+    and Navidrome are not refreshed, and later runs import nothing new until the
+    lyrics are fetched ([The lyrics step](#the-lyrics-step)).
+12. **Seekr scan** of the queued folders only ([Seekr's scan](#seekrs-scan)).
+13. **Navidrome scan**, when anything was imported (or step 2 fetched lyrics).
+14. **Prune logs** older than 30 days (`run-*.log`, `lyrics-*.tsv`).
+
+Every long step runs under `timeout -k 30`: SIGTERM at its ceiling, SIGKILL 30
+seconds later. The ceilings are a backstop for a stuck step, not a schedule. stdin
+is `/dev/null`, so a hidden prompt fails at once instead of waiting out the ceiling.
+
+### Options
+
+    sudo ./autotag.sh [-n] [-q] [-w N] [-h]
+
+| Option | Effect |
+|---|---|
+| `-n` | Dry run: rclone `--dry-run`, scrub and whatlastgenre dry runs, `beet import --pretend`; no state files are written; the lyrics step and the container scans only say what they would do. |
+| `-q` | Quiet: warnings, errors and the end summary only. |
+| `-w N` | Scrubber worker count for this run. |
+
+## The lyrics step
+
+### Why lyrics run after the import
+
+The import used to fetch lyrics itself, inside beets' import pipeline. That stage
+handles one album at a time and fetches its tracks one after another, which held
+imports to about 107 albums an hour (measured 2026-10-01; without lyrics, about
+800). `beet lyrics -t 16` fetches 16 tracks at a time and writes tags on 4 threads.
+So the import now fetches no lyrics (`lyrics.auto: no` in the beets config), and
+`autotag.sh` runs `beet lyrics` afterwards for the tracks the import added.
+
+It runs before the Seekr and Navidrome scans, so they read each file once, with
+its lyrics already in the tags.
+
+### Which items it fetches for
+
+Tracked by beets item id, in two files:
+
+- **`/var/lib/autotag/lyrics-window`**: `<highest item id> <unix time>`, written
+  just before the import starts.
+- **`/var/lib/autotag/lyrics-pending-ids`**: one item id per line.
+
+After the import, every item with a higher id, or added at or after that time,
+goes onto the pending list, and the window file is removed. The `added` half
+catches a replaced duplicate that reused a freed id: beets' `items` table has no
+AUTOINCREMENT.
+
+The lyrics step then runs:
+
+    beet lyrics -w -t 16 --skip-file <skip file> --log-file <run log> id:a..b , id:c ...
+
+`lyrics-gate.py query` packs consecutive ids into `id:a..b` ranges, joined by `,`
+(beets' OR). The pending list is emptied **only when the step passes**.
+
+What this guarantees:
+- A run killed during the import leaves the window. The next run turns it into
+  ids before doing anything else.
+- A run whose lyrics step fails leaves the ids on the list.
+- If beets cannot be read before the import, the run stops without importing
+  ("the new items' lyrics could not be tracked"). If it cannot be read after the
+  import, the window stays for the next run.
+- A stale id is harmless: a deleted item matches nothing, and a reused id belongs
+  to a new item that needs lyrics anyway.
+
+### When the step fails
+
+`beet lyrics` exits 0 even when every track ends `failed`, so its exit code alone
+cannot say whether the step worked. The step fails when any of these happen:
+
+| Condition | Default | Setting in `autotag.sh` |
+|---|---|---|
+| `beet lyrics` exits non-zero, or hits its ceiling | 6h | `LYRICS_TIMEOUT` |
+| more than this share of the tracks it fetched for ended `failed` | 20% | `LYRICS_MAX_FAILED_PCT` |
+| ... judged only once it fetched for at least this many | 10 | `LYRICS_MIN_ITEMS` |
+| one source failed this many tracks in a row (the sign of a source that is down) | 5 | `LYRICS_MAX_SOURCE_STREAK` |
+| the run's log cannot be read | | |
+
+`lyrics-gate.py check` judges the per-track log the run wrote (`--log-file`):
+
+- Tracks logged `present`, `kept_synced` or `rewritten` were not fetched for, and
+  count towards neither figure.
+- A `failed` row lists each problem as `<source>: <why>`: an error, a timeout,
+  the source cooling down after repeated errors, or the source pausing itself.
+  That is how a failure is put down to a source.
+- A source's run of failures is broken only by that source answering: a row it
+  found lyrics for, or a `not_found` row (every source answered, none had lyrics).
+  Tracks it was never asked about leave the count as it was. When the local LRCLIB
+  mirror finds a track, lrcmux is not asked, so lrcmux's count carries on through it.
+- `error: ...` (the track itself broke) and `out of time ... before <source>`
+  (never asked) count only towards the failed share.
+
+The gate's report is printed in the run log, for example:
+
+    lyrics: 5 failed, 5 found
+    lyrics: lrcmux failed on 5 item(s), at most 5 in a row
+    lyrics: FAILED: lrcmux failed on 5 item(s) in a row (limit 5) - it looks down
+
+In a run that **passes**, the few tracks that ended `failed` drop off the pending
+list and stay without lyrics; they are in that run's log. Keeping them would retry
+permanently broken tracks on every run, and in time push the failed share over the
+limit. A later, wider `beet lyrics` pass is the place to retry them.
+
+### What a failure blocks, and how it clears
+
+When the step fails:
+- the run stops before the Seekr and Navidrome scans and exits 1. The Seekr folders
+  stay queued in `seekr-pending-dirs`, so nothing is lost;
+- the owed ids stay in `lyrics-pending-ids`;
+- **every later run fetches the owed lyrics first, and imports nothing new until
+  they pass.** New uploads wait in the upload directory and the inbox.
+
+It clears itself. While lyrics are owed, the gate starts a run once no run has
+started for `AUTOTAG_LYRICS_RETRY_MIN` minutes (default 60), whatever is waiting.
+A run whose catch-up passes goes on to a normal import of whatever is waiting,
+then also refreshes Navidrome.
+
+To see the state:
+
+    $D/autotag-ctl.sh status       # lyrics:    OWED (N item(s)) - imports blocked ...
+
+To act on it:
+- **Retry now:** `sudo $D/autotag.sh`.
+- **Give up on the owed tracks** (to unblock imports while a source stays broken):
+  `sudo rm /var/lib/autotag/lyrics-pending-ids /var/lib/autotag/lyrics-window`.
+  The tracks keep empty lyrics; a later `beet lyrics` pass can fetch them.
+- **Find out why:** the run log and its `lyrics-<run>-<label>.tsv` (the `detail`
+  column).
+
+### The skip file
+
+The import's lyrics step has its own skip file,
+`/home/debian/beets/skips-lyrics-import.txt` (`LYRICS_SKIP_FILE`). A track every
+source answered "no lyrics" for goes there, so later lyrics steps skip it. It is
+kept apart from the configured `lyrics.skip_file` on purpose: a later pass with
+other sources (lrcmux, Genius) that uses the configured one still tries those
+tracks. `failed` tracks never go into a skip file.
+
+### Turning it off
+
+`LYRICS_STEP=0` in `autotag.sh` turns off the step, the tracking and the blocking.
+Set `lyrics.auto: yes` in the beets config at the same time, or imported tracks get
+no lyrics at all.
+
+## Seekr's scan
+
+After the import, `autotag.sh` reads back from the beets library which top-level
+artist folders the new items went into: by item id plus `added`, never by
+rebuilding names from `$albumartist`, because beets sanitises those. It then has
+Seekr scan **only those folders**:
+
+    docker exec -i collection-agent seekr-agent scan --incremental --workers 8 --dirs-from -
+
+That takes seconds, where a full walk of all ~35k artist folders took about 30
+minutes. It is still a real scan: matching, file list, genres, track index,
+signatures, and adding artists Seekr does not have yet.
+
+The folders wait in `/var/lib/autotag/seekr-pending-dirs` until a scan succeeds:
+- A failed scan keeps all of them for the next run, empty inbox or not. Examples:
+  another scan already running (409), Seekr down, the collection-agent container
+  stopped.
+- A folder the scan could not read stays in the file.
+- A folder that is gone from the library is dropped with a warning. If the library
+  directory is empty (not mounted), nothing is dropped.
+- A queue of more than 10,000 folders (Seekr's limit for one targeted scan) gets
+  one full `--incremental` walk instead.
+
+If beets cannot be read after the import, the run falls back to a full
+`--incremental` walk. (With the lyrics step on, a beets that cannot be read before
+the import stops the run instead.)
+
+**A targeted scan cannot see edits made outside `autotag.sh`.** That covers genre
+retags, `beet modify`/`move`/`mbsync`, PN rewrites and deleted albums. After those,
+run a full scan by hand:
+
+    sudo docker exec collection-agent seekr-agent scan --incremental --workers 8
+
+## The timer and the gate
+
+`systemd/autotag.timer` starts `autotag.service` every 15 minutes. The service
+first runs `autotag-gate.sh` (its `ExecCondition=`), which decides whether the tick
+becomes a run. In order:
+
+1. **skip** while stopped by `autotag-ctl.sh stop`;
+2. **skip** while a run (timer or by hand) holds the lock;
+3. **run** while lyrics are owed and no run has started for
+   `AUTOTAG_LYRICS_RETRY_MIN` minutes;
+4. **skip** when the upload directory is empty;
+5. **run** once `AUTOTAG_THRESHOLD_GB` GiB (default 50) is waiting, not counting
+   what the last run left there (folders still being uploaded, files rclone could
+   not move, such as on a full disk or a permission error), which would otherwise
+   start a run on every tick;
+6. **run** once a file has waited `AUTOTAG_MAX_WAIT_H` hours (default 24, `0` = off)
+   *and* no run has started for as long, so a file rclone can never move does not
+   start a run on every tick;
+7. **skip** otherwise.
+
+A skip exits 1 and is not a failure. A malformed setting exits 255 and marks the
+unit failed. Every decision is logged as one `autotag-gate: ...` line with its
+numbers.
+
+Runs never overlap: ticks during a run queue a single extra start, which runs the
+gate as soon as that run ends. Only the upload directory is measured, not the
+inbox: albums beets skipped stay in the inbox for good (unless `discard_weak` moves
+them out) and would otherwise start runs over and over. `.pn-ship+...` folders are
+excluded from both the measurement and the move.
+
+## Settings
+
+### `/etc/default/autotag`
+
+Read by the service on every start, and sourced by all three scripts, so an edit
+applies from the next tick without a daemon-reload. Keep it plain `KEY=value`.
+
+| Setting | Default | Used by | Meaning |
+|---|---|---|---|
+| `AUTOTAG_THRESHOLD_GB` | 50 | gate | GiB waiting (beyond what the last run left) that starts a run |
+| `AUTOTAG_MAX_WAIT_H` | 24 | gate | run once a file has waited this long and no run has started for as long; 0 = off |
+| `AUTOTAG_LYRICS_RETRY_MIN` | 60 | gate | while lyrics are owed, retry once no run has started for this many minutes |
+| `AUTOTAG_UPLOAD_DIR` | `/mnt/upload/pnpipeline/uploads` | gate, autotag.sh | where PN uploads land |
+| `AUTOTAG_SETTLE_MIN` | 10 | autotag.sh | leave a folder with a file newer than this (ctime) for the next run |
+| `AUTOTAG_SCRUB_WORKERS` | 4 | autotag.sh | scrubber workers (`-w` overrides) |
+| `AUTOTAG_LOCK_FILE` | `/run/lock/autotag.lock` | all | the one-run-at-a-time lock |
+| `AUTOTAG_STAMP_FILE` | `/var/lib/autotag/last-run` | all | mtime = last run's start; content = bytes it left |
+| `AUTOTAG_HOLD_FILE` | `/var/lib/autotag/hold` | all | exists while stopped |
+| `AUTOTAG_SEEKR_PENDING_FILE` | `/var/lib/autotag/seekr-pending-dirs` | autotag.sh | artist folders Seekr still has to scan |
+| `AUTOTAG_LYRICS_WINDOW_FILE` | `/var/lib/autotag/lyrics-window` | all | import window not yet turned into ids |
+| `AUTOTAG_LYRICS_PENDING_FILE` | `/var/lib/autotag/lyrics-pending-ids` | all | item ids whose lyrics are owed |
+
+### In `autotag.sh`
+
+The `Configuration` block at the top of the script. These change rarely:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MUSIC_USER`, `MUSIC_HOME` | `debian`, `/home/debian` | who beets, whatlastgenre and rclone run as |
+| `BEETS_DIR` | `$MUSIC_HOME/beets` | beets venv (`venv/bin/python`, `venv/bin/beet`) and whatlastgenre |
+| `INBOX` | `/mnt/data/uploaded_music` | the beets inbox |
+| `SCRUB_TIMEOUT`, `ABORT_ON_SCRUB_FAILURE` | 2h, 1 | scrub ceiling; stop the run if it fails |
+| `GENRE_LIMIT` | 5 | genres per album |
+| `WLG_TIMEOUT`, `ABORT_ON_TAG_FAILURE` | 12h, 1 | whatlastgenre ceiling; stop the run if it fails |
+| `IMPORT_TIMEOUT` | 36h | beets import ceiling |
+| `LYRICS_STEP` | 1 | 0 = no lyrics step ([Turning it off](#turning-it-off)) |
+| `LYRICS_THREADS`, `LYRICS_TIMEOUT` | 16, 6h | `beet lyrics -t`, and its ceiling |
+| `LYRICS_SKIP_FILE` | `$BEETS_DIR/skips-lyrics-import.txt` | the import pass's own skip file |
+| `LYRICS_MAX_FAILED_PCT`, `LYRICS_MIN_ITEMS`, `LYRICS_MAX_SOURCE_STREAK` | 20, 10, 5 | when the lyrics step fails |
+| `SEEKR_CONTAINER`, `NAVIDROME_CONTAINER` | `collection-agent`, `navidrome` | containers to scan |
+| `KEEP_LOGS_DAYS` | 30 | prune run logs and lyrics logs after this |
+| `FIX_OWNERSHIP`, `PRUNE_EMPTY_DIRS` | 1, 1 | chown the inbox; delete its empty folders after the import |
+
+## Files a run leaves
+
+| Where | What |
+|---|---|
+| `<script dir>/run-<YYYYmmdd-HHMMSS>.log` | the whole run's output |
+| `<script dir>/skipped.log` | beets' skip log for the latest import (recreated per import) |
+| `<script dir>/lyrics-<run>-import.tsv`, `-catchup.tsv` | one row per track from each lyrics step: status, source, item id, path, detail |
+| `/var/lib/autotag/*` | the state files in the settings table |
+| `$BEETS_DIR/skips-lyrics-import.txt` | item ids no source had lyrics for at import |
+
+Logs go next to the script whatever directory it is started from.
+
+## Installing
+
+The scripts live in `/home/debian/import_tracks/scripts/` on the music server; the
+unit's `WorkingDirectory=`, `ExecCondition=` and `ExecStart=` point there. From a
+copy of this directory on the server:
+
+    D=/home/debian/import_tracks/scripts
+    sudo install -m 0755 autotag.sh autotag-gate.sh autotag-ctl.sh $D/
+    sudo install -m 0644 lyrics-gate.py scrub-pn-tag.py $D/
+    sudo install -m 0644 systemd/autotag.service systemd/autotag.timer /etc/systemd/system/
+    sudo install -m 0644 systemd/autotag.default /etc/default/autotag   # first install only
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now autotag.timer
+
+`/etc/default/autotag` holds the operator's settings: on an update, merge new keys
+into it rather than overwriting it. The two Python helpers are run through the beets
+venv's python, so they need no execute bit.
+
+**The lyrics step needs the beets config to match.** Deploy together:
+- `lyrics-gate.py` next to `autotag.sh` (the run refuses to start without it);
+- `lyrics.auto: no` in `/home/debian/.config/beets/config.yaml`. Without it the
+  import fetches lyrics too, and does the slow work twice.
+
+**Seekr deploy order:** Seekr first, then the collection-agent image, then
+`autotag.sh`. An agent CLI older than `--dirs-from` makes every scan fail, and the
+folders pile up in the pending file until the agent is updated. A Seekr older than
+targeted scans would silently walk the whole collection; `seekr-agent` detects that,
+cancels the walk and fails.
+
+Copy files to the server from a git checkout, or make sure they have LF line
+endings: the repo's `.gitattributes` forces LF for `*.sh`, the units and
+`autotag.default`, but a file copied from a Windows working tree in another way
+can still carry CRLF, which fails with `bad interpreter: /usr/bin/env bash^M`.
+
+## Operating it
+
+    D=/home/debian/import_tracks/scripts
+    $D/autotag-ctl.sh status                     # stopped? running? lyrics owed? last run, next check, last gate decision
+    systemctl list-timers autotag.timer          # next check
+    journalctl -u autotag -o cat | grep gate     # every gate decision, with the numbers
+    journalctl -u autotag -f                     # follow a run
+    sudo systemctl start --no-block autotag      # check now (still gated);
+                                                 # without --no-block it waits out the run
+    sudo $D/autotag.sh                           # run now, ungated
+    sudo $D/autotag.sh -n                        # dry run
+    sudo systemctl stop autotag                  # SIGTERM the run in progress
+    sudo systemctl disable --now autotag.timer   # back to manual only
+
+A manual `autotag.sh` takes the same lock, so it and the timer cannot run together,
+and it counts as the last run for every gate rule.
+
+### Pausing it for manual review
+
+Some albums beets will not import stay in the inbox for review. To review and clean
+up without a timer run starting underneath you:
+
+    sudo $D/autotag-ctl.sh stop <reason-optional>   # safe mid-run: the run finishes,
+                                                    # then no new run starts
+    sudo $D/autotag-ctl.sh start                    # resume, and check straight away
+
+The reason is free text that `status` and the gate's log line show, e.g.
+`stop reviewing skips`. Unlike `systemctl stop autotag`, `stop` never interrupts a
+run in progress.
+
+The stop is a file (`/var/lib/autotag/hold`), so it survives a reboot. Every tick
+while stopped logs `stopped since ... - skip`, and a run that ends while stopped
+says so on its last line. It only pauses the timer: a manual `autotag.sh` still
+runs. `start` runs a gate check at once, so a backlog that built up in the meantime
+starts importing then rather than at the next quarter hour. It is still gated.
+
+### When something goes wrong
+
+| Symptom | Where to look / what to do |
+|---|---|
+| Unit shows failed | `journalctl -u autotag`, or the newest `run-*.log`. An aborted run leaves its batch in the inbox; the next run that passes the gate picks it up. |
+| `status` says lyrics OWED | [What a failure blocks, and how it clears](#what-a-failure-blocks-and-how-it-clears). |
+| "another run is already in progress" | A run (timer or manual) holds the lock. `status` shows it. |
+| Albums stay in the inbox | beets skipped them: `skipped.log`. `discard_weak`'s verdicts are in the run log. |
+| Seekr does not show new albums | `/var/lib/autotag/seekr-pending-dirs` still lists them: the scan failed or was skipped (container down, a scan already running). The next run retries. |
+| A run never starts | `autotag-ctl.sh status` (stopped?), then the last gate line: under the threshold and the max wait not reached is a normal skip. |
+
+## Testing
+
+Unit tests for `lyrics-gate.py`, from the repo root:
+
+    .venv/Scripts/python.exe -m pytest -q tests/test_autotag_lyrics_gate.py
+
+The container drive runs the real `autotag.sh`, `autotag-gate.sh` and
+`autotag-ctl.sh` in a throwaway `python:3.14-slim` container. `beet`, `docker` and
+`rclone` are stubs, and `beets` is a fake module, so nothing outside the container
+is touched. It needs Docker:
+
+    bash tools/music-server-scripts/autotag/test-drive/run.sh
+
+Scenarios: lyrics pass; a source down after the import (blocked, nothing scanned,
+status shows what is owed); the next run still down (nothing new imported); a
+`beet lyrics` crash; the gate's retry rule; recovery (catch-up, then the import);
+a run killed mid-import (the window survives and the next run fetches its items);
+a dry run with lyrics owed. It ends with `ALL PASS` or `SOME FAILED`.
+
+What it cannot cover: real beets and real lyrics sources, systemd itself (the
+timer, `ExecCondition=`), and rclone. Those were last verified in a Debian bookworm
+systemd container with real rclone (2026-09-24), and need a check on the server
+after a deploy.

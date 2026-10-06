@@ -1,4 +1,4 @@
-"""tools/music-server-scripts/lyrics-gate.py: the post-import lyrics step's
+"""tools/music-server-scripts/autotag/lyrics-gate.py: the post-import lyrics step's
 id-list query and its pass/fail verdict, which blocks autotag.sh's imports.
 
 The script name has a hyphen, so it is loaded from its path.
@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 _PATH = (Path(__file__).resolve().parent.parent
-         / "tools" / "music-server-scripts" / "lyrics-gate.py")
+         / "tools" / "music-server-scripts" / "autotag" / "lyrics-gate.py")
 _spec = importlib.util.spec_from_file_location("lyrics_gate", _PATH)
 gate = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gate)

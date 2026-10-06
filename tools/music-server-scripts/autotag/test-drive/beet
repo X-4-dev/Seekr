@@ -1,0 +1,57 @@
+#!/usr/local/bin/python
+"""Stub beet. `import`: adds one library item per audio file in the inbox
+and deletes the file. `lyrics`: per /ctl/mode, writes a --log-file TSV for
+the queried ids (ok / down / crash), and records its argv in /ctl/calls."""
+import os
+import sqlite3
+import sys
+import time
+
+DB = "/home/debian/beets/library.db"
+mode = dict(l.strip().split("=", 1) for l in open("/ctl/mode") if "=" in l)
+args = sys.argv[1:]
+with open("/ctl/calls", "a") as fh:
+    fh.write(" ".join(args) + "\n")
+
+con = sqlite3.connect(DB)
+if args[0] == "import":
+    inbox = args[-1]
+    now = time.time()
+    for root, _, files in os.walk(inbox):
+        for f in sorted(files):
+            if f.endswith(".mp3"):
+                artist = os.path.basename(root)
+                con.execute(
+                    "INSERT INTO items (path, added, lyrics) VALUES (?,?,'')",
+                    (f"/mnt/data/music/{artist}/X/{f}", now))
+                os.remove(os.path.join(root, f))
+    con.commit()
+    os.makedirs("/mnt/data/music/" + artist, exist_ok=True)
+    if mode.get("import") == "hang":
+        open("/ctl/imported", "w").close()
+        time.sleep(60)
+    sys.exit(0)
+
+if args[0] == "lyrics":
+    log = args[args.index("--log-file") + 1]
+    terms = [a for a in args if a.startswith("id:")]
+    ids = []
+    for t in terms:
+        r = t[3:]
+        a, _, b = r.partition("..")
+        ids += range(int(a), int(b or a) + 1)
+    lm = mode.get("lyrics", "ok")
+    if lm == "crash":
+        sys.exit(1)
+    with open(log, "a") as fh:
+        if fh.tell() == 0:
+            fh.write("time\tstatus\tsource\titem_id\tpath\turl\tdetail\n")
+        for n, i in enumerate(ids):
+            if lm == "down" and n % 2:
+                fh.write(f"t\tfailed\t\t{i}\tp\t\tlrcmux: ConnectionError\n")
+            else:
+                fh.write(f"t\tfound\tlrclib\t{i}\tp\tu\tmatched x\n")
+                con.execute("UPDATE items SET lyrics='la' WHERE id=?", (i,))
+    con.commit()
+    sys.exit(0)
+sys.exit(2)

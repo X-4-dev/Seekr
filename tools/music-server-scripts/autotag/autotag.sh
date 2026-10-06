@@ -24,7 +24,7 @@ WLG="$BEETS_DIR/whatlastgenre/whatlastgenre"
 
 INBOX="/mnt/data/uploaded_music"
 
-# The timer's settings file (tools/music-server-scripts/systemd/autotag.default).
+# The timer's settings file (systemd/autotag.default next to this script).
 # UPLOAD_DIR, LOCK_FILE and STAMP_FILE come from it when it sets them, so a
 # manual run, a timer run and autotag-gate.sh can never disagree on them.
 DEFAULTS_FILE="/etc/default/autotag"
@@ -133,9 +133,9 @@ LYRICS_MIN_ITEMS=10         # ...judged once at least this many were fetched
 LYRICS_MAX_SOURCE_STREAK=5  # fail when one source fails this many items in a row
 
 
-# The discard_weak beets plugin (README.md, "Deploying discard_weak") moves
-# albums it gives up on out of the inbox, which the inbox survey alone would
-# count as imported. Nothing to set here: its `log` and `dest` are read from
+# The discard_weak beets plugin (tools/beets-plugs/README.md, "Deploying
+# discard_weak") moves albums it gives up on out of the inbox, which the inbox
+# survey alone would count as imported. Nothing to set here: its `log` and `dest` are read from
 # the beets config, so the two can never disagree.
 
 KEEP_LOGS_DAYS=30           # run logs older than this get deleted
@@ -149,7 +149,7 @@ AUDIO_EXT=(mp3 flac m4a aac ogg opus wma wav aiff aif ape wv mpc)
 DRY_RUN=0
 QUIET=0
 
-usage() { sed -n '3,12p' "$0" | sed 's/^# \?//'; }
+usage() { sed -n '3,13p' "$0" | sed 's/^# \?//'; }
 
 while getopts ':nqw:h' opt; do
     case "$opt" in

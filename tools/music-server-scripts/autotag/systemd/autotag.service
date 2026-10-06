@@ -1,6 +1,6 @@
 # Runs autotag.sh when autotag-gate.sh says enough upload is waiting.
 # Started by autotag.timer; `systemctl start autotag` runs the same check now.
-# Install notes: tools/beets-plugs/README.md, "Running autotag.sh automatically".
+# Install notes: tools/music-server-scripts/autotag/README.md, "Installing".
 [Unit]
 Description=Import PN uploads into beets (autotag.sh)
 After=network-online.target docker.service

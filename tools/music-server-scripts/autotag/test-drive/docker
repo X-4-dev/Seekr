@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stub docker: every container is running; exec calls are recorded.
+echo "docker $*" >> /ctl/calls
+case "$1" in
+    inspect) echo true ;;
+    exec) cat > /dev/null 2>&1; echo '{"cancelled": false}' ;;
+esac
+exit 0
