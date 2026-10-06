@@ -22,6 +22,17 @@ AUTOTAG_MAX_WAIT_H=24
 # Seekr scan leaves them here and the next run retries them.
 #AUTOTAG_SEEKR_PENDING_FILE=/var/lib/autotag/seekr-pending-dirs
 
+# The lyrics autotag.sh owes: a failed post-import lyrics step leaves them
+# here and blocks every import until a run fetches them. While they are owed,
+# the gate starts a run once none has started for AUTOTAG_LYRICS_RETRY_MIN
+# minutes (whole minutes), to retry them.
+#AUTOTAG_LYRICS_WINDOW_FILE=/var/lib/autotag/lyrics-window
+#AUTOTAG_LYRICS_PENDING_FILE=/var/lib/autotag/lyrics-pending-ids
+#AUTOTAG_LYRICS_RETRY_MIN=60
+
+# Exists while Navidrome owes a scan that a run did not get to.
+#AUTOTAG_NAVIDROME_PENDING_FILE=/var/lib/autotag/navidrome-pending
+
 # autotag.sh leaves an Artist/Album folder for the next run while it holds a
 # WinSCP .filepart or a file that arrived less than this many minutes ago -
 # the guard for a ship that could not use its .pn-ship+ temp. Whole minutes;

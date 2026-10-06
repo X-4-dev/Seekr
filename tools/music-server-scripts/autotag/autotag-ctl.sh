@@ -9,7 +9,8 @@
 #        sudo autotag-ctl.sh start
 #             undo `stop` and run the gate check straight away (still gated)
 #        autotag-ctl.sh status
-#             stopped, run in progress, last run, next check, last gate decision
+#             stopped, run in progress, lyrics owed, last run, next check,
+#             last gate decision
 #
 # The stop is a file (AUTOTAG_HOLD_FILE, default /var/lib/autotag/hold), so it
 # survives a reboot. It only stops the timer: a manual autotag.sh still runs,
@@ -26,9 +27,12 @@ fi
 HOLD_FILE="${AUTOTAG_HOLD_FILE:-/var/lib/autotag/hold}"
 LOCK_FILE="${AUTOTAG_LOCK_FILE:-/run/lock/autotag.lock}"
 STAMP_FILE="${AUTOTAG_STAMP_FILE:-/var/lib/autotag/last-run}"
+LYRICS_WINDOW_FILE="${AUTOTAG_LYRICS_WINDOW_FILE:-/var/lib/autotag/lyrics-window}"
+LYRICS_PENDING_FILE="${AUTOTAG_LYRICS_PENDING_FILE:-/var/lib/autotag/lyrics-pending-ids}"
+NAVIDROME_PENDING_FILE="${AUTOTAG_NAVIDROME_PENDING_FILE:-/var/lib/autotag/navidrome-pending}"
 UNIT="autotag"
 
-usage() { sed -n '3,16p' "$0" | sed 's/^# \?//'; }
+usage() { sed -n '3,17p' "$0" | sed 's/^# \?//'; }
 need_root() { (( EUID == 0 )) || { echo "needs root - run it with sudo" >&2; exit 1; }; }
 running() { [[ -e "$LOCK_FILE" ]] && ! flock -n "$LOCK_FILE" true 2>/dev/null; }
 when() { date -d "@$(stat -c %Y -- "$1")" '+%F %T'; }
@@ -65,6 +69,17 @@ case "${1:-}" in
             echo "stopped:   no"
         fi
         if running; then echo "run:       in progress"; else echo "run:       none"; fi
+        if [[ -s "$LYRICS_PENDING_FILE" || -e "$LYRICS_WINDOW_FILE" ]]; then
+            owed=$(grep -c . -- "$LYRICS_PENDING_FILE" 2>/dev/null || true)
+            owed="${owed:-0} item(s)"
+            [[ -e "$LYRICS_WINDOW_FILE" ]] && owed+=" + what an unfinished import added"
+            echo "lyrics:    OWED ($owed) - imports blocked until a run fetches them"
+        else
+            echo "lyrics:    nothing owed"
+        fi
+        if [[ -e "$NAVIDROME_PENDING_FILE" ]]; then
+            echo "navidrome: scan owed since $(when "$NAVIDROME_PENDING_FILE") - the next run that gets that far scans it"
+        fi
         if [[ -e "$STAMP_FILE" ]]; then
             echo "last run:  started $(when "$STAMP_FILE")"
         else
