@@ -1186,8 +1186,12 @@ class LRCLib(Backend):
         if album:
             get_params["album_name"] = album
         yield self.get_json(self.search_url, params=base_params)
-        with suppress(HTTPNotFoundError):
-            yield [self.get_json(self.get_url, params=get_params)]
+        # /get answers 400 for a duration outside 1-3600s, which no entry
+        # can match; asked anyway, each counts against the source, and a
+        # few in a row (an album of hour-long mixes) pause it for all.
+        if 1 <= length <= 3600:
+            with suppress(HTTPNotFoundError):
+                yield [self.get_json(self.get_url, params=get_params)]
     @classmethod
     def pick_best_match(cls, lyrics: Iterable[LRCLyrics]) -> LRCLyrics | None:
         """Return best matching lyrics item from the given list."""

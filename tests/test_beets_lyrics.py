@@ -223,6 +223,23 @@ class TestLRCLibBackend:
         assert (found.text, found.instrumental) == ("", True)
 
 
+@pytest.mark.parametrize("length", [0, 3708])
+def test_lrclib_get_is_not_asked_outside_its_duration_range(
+        lib, lyrics, lrclib, requests_mock, tmp_path, length):
+    """LRCLib answers /get 400 for a duration outside 1-3600s ("must be
+    between 1 and 3600"): a strike against the source each time, and three
+    pause it for every track (an album of hour-long DJ mixes did)."""
+    config["lyrics"]["sources"] = ["lrclib"]
+    lrclib()
+    add_item(lib, length=length)
+    log = tmp_path / "lyrics.tsv"
+
+    run_lyrics(lyrics, lib, "--log-file", str(log))
+    assert not [r for r in requests_mock.request_history
+                if r.url.startswith(lyrics.LRCLib.GET_URL)]
+    assert TestLogFile.rows(log)[1][1] == "not_found"
+
+
 def test_musixmatch_slug_replaces_apostrophes(lyrics):
     assert lyrics.MusiXmatch.encode("Don't Stop") == "Don-t-Stop"
     assert lyrics.MusiXmatch.encode("’Round Midnight") == "-Round-Midnight"
