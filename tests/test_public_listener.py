@@ -11,6 +11,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import main
 import web
@@ -42,6 +43,31 @@ class PublicPortFromEnvTest(unittest.TestCase):
         for bad in ("80a", "0", "65536", "-1", "8080.0"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 webauth.public_port_from_env({"SEEKR_PUBLIC_PORT": bad})
+
+
+class IsPublicListenerTest(unittest.TestCase):
+    @staticmethod
+    def _req(public_port, server):
+        return SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(public_port=public_port)),
+            scope={"server": server})
+
+    def test_decided_by_local_port(self):
+        self.assertTrue(webauth.is_public_listener(
+            self._req(8080, ("0.0.0.0", 8080))))
+        self.assertFalse(webauth.is_public_listener(
+            self._req(8080, ("0.0.0.0", 8000))))
+
+    def test_no_public_port_is_always_private(self):
+        self.assertFalse(webauth.is_public_listener(self._req(None, None)))
+
+    def test_unknown_server_address_fails_closed(self):
+        # scope["server"] is optional in ASGI; an unreported address must not
+        # earn the private listener's full surface.
+        for server in (None, ("/run/seekr.sock", None)):
+            with self.subTest(server=server):
+                self.assertTrue(webauth.is_public_listener(
+                    self._req(8080, server)))
 
 
 class AuthOutcomePublicTest(unittest.TestCase):
@@ -182,6 +208,13 @@ class PublicListenerRoutesTest(unittest.TestCase):
             self._login(PUBLIC, "admin", "wrong-password")
         self.client.cookies.clear()
         self.assertEqual(self._login(PRIVATE, "admin").status_code, 303)
+
+    def test_correct_admin_password_publicly_counts_as_a_failure(self):
+        # The refusal must cost the same throttle budget as a wrong password,
+        # or the 429/401 pattern would tell a guesser which one they hit.
+        web._public_login_throttle = webauth.LoginThrottle(per_user=1)
+        self.assertEqual(self._login(PUBLIC, "admin").status_code, 401)
+        self.assertEqual(self._login(PUBLIC, "admin").status_code, 429)
 
     def test_no_public_port_means_no_restriction(self):
         main.app.state.public_port = None

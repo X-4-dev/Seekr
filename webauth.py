@@ -441,10 +441,19 @@ def is_public_listener(request) -> bool:
     scope["server"]), never by client address or headers: behind Docker every
     peer shows up as the bridge gateway, and headers are the caller's to forge.
     The port is set by main.py on app.state.public_port (None = no public
-    listener, and every request is private as before)."""
+    listener, and every request is private as before).
+
+    Fails closed: with a public listener configured, a request whose server
+    address the ASGI server didn't report (scope["server"] is optional in the
+    spec) is treated as public -- an unknown origin must not get the private
+    listener's full surface."""
     port = getattr(request.app.state, "public_port", None)
+    if port is None:
+        return False
     server = request.scope.get("server")
-    return port is not None and server is not None and server[1] == port
+    if not server or len(server) < 2 or server[1] is None:
+        return True
+    return server[1] == port
 
 
 def is_ui_path(path: str) -> bool:

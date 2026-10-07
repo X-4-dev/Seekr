@@ -24,7 +24,11 @@
 #   seekr.example.com          your public domain (Let's Encrypt cert, auto).
 #   you@example.com            ACME account email (expiry notices).
 #   203.0.113.10 / 2001:db8::10  this host's PUBLIC addresses (drop the v6 one
-#                              if the host has none).
+#                              if the host has none). They must be on one of
+#                              its interfaces (`ip -br addr`): on a NAT'd cloud
+#                              VM, where the public IP lives on the provider's
+#                              gateway, bind the private interface address the
+#                              provider forwards to, or Caddy won't start.
 #   seekr.private.example.net  the name your tailnet DNS overrides.
 #   100.64.0.1                 this host's Tailscale IPv4 (`tailscale ip -4`).
 #
