@@ -159,6 +159,19 @@ def run_lyrics(lyrics, lib, *argv):
     cmd.func(lib, opts, args)
 
 
+def trip(lyrics, monkeypatch, cooldowns):
+    """Start every new plugin with ``cooldowns`` (source -> seconds left)."""
+    real_init = lyrics.LyricsPlugin.__init__
+
+    def init(self):
+        real_init(self)
+        now = time.monotonic()
+        self._backend_cooldown_until.update(
+            {name: now + left for name, left in cooldowns.items()})
+
+    monkeypatch.setattr(lyrics.LyricsPlugin, "__init__", init)
+
+
 def lrclib_entry(**overrides):
     return {
         "id": 1,
@@ -665,23 +678,90 @@ class TestLogFile:
         item.load()
         assert item.lyrics == "[00:01.500] mine"
 
-    def test_a_source_on_cooldown_is_failed(
+    def test_the_command_waits_out_the_cooldown_of_its_only_source(
             self, lib, lyrics, monkeypatch, tmp_path):
+        # Failing the item instead failed the library: with the LRCLIB
+        # mirror the only source, 16 threads failed ~150k items "cooling
+        # down" per 300s pause (2026-10-07).
         config["lyrics"]["sources"] = ["lrclib"]
-
-        def broken(*_):
-            raise ValueError("bad JSON")
-
-        monkeypatch.setattr(lyrics.LRCLib, "fetch", broken)
         threshold = lyrics.LyricsPlugin.BACKEND_ERROR_THRESHOLD
+        monkeypatch.setattr(lyrics.LyricsPlugin, "BACKEND_COOLDOWN_SECONDS",
+                            0.3)
+        calls = itertools.count()
+
+        def broken_then_fine(*_):
+            if next(calls) < threshold:
+                raise ValueError("bad JSON")
+
+        monkeypatch.setattr(lyrics.LRCLib, "fetch", broken_then_fine)
         for n in range(threshold + 1):
             add_item(lib, title=f"t{n}")
         log = tmp_path / "lyrics.tsv"
 
+        start = time.monotonic()
         run_lyrics(lyrics, lib, "--log-file", str(log))
-        details = [r[6] for r in self.rows(log)[1:]]
-        assert details == ["lrclib: bad JSON"] * threshold + [
-            "lrclib: cooling down"]
+        assert time.monotonic() - start >= 0.3
+        rows = self.rows(log)[1:]
+        assert [r[6] for r in rows] == ["lrclib: bad JSON"] * threshold + [""]
+        assert rows[-1][1] == "not_found"
+
+    @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_no_item_fails_while_every_source_cools_down(
+            self, lib, lyrics, monkeypatch, tmp_path, threads):
+        config["lyrics"]["sources"] = ["lrclib"]
+        trip(lyrics, monkeypatch, {"lrclib": 0.3})
+        monkeypatch.setattr(lyrics.LRCLib, "fetch", lambda *_: None)
+        for n in range(5):
+            add_item(lib, title=f"t{n}")
+        log = tmp_path / "lyrics.tsv"
+
+        start = time.monotonic()
+        run_lyrics(lyrics, lib, "-t", threads, "--log-file", str(log))
+        assert time.monotonic() - start >= 0.3
+        assert [r[1] for r in self.rows(log)[1:]] == ["not_found"] * 5
+
+    def test_a_source_on_cooldown_is_failed_while_another_answers(
+            self, lib, lyrics, monkeypatch, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib", "lrcmux"]
+        trip(lyrics, monkeypatch, {"lrclib": 60})
+        monkeypatch.setattr(lyrics.LRCMux, "fetch", lambda *_: None)
+        add_item(lib)
+        log = tmp_path / "lyrics.tsv"
+
+        start = time.monotonic()
+        run_lyrics(lyrics, lib, "--log-file", str(log))
+        assert time.monotonic() - start < 5
+        assert self.rows(log)[1][6] == "lrclib: cooling down"
+
+    def test_an_import_never_waits_for_a_source(self, lib, lyrics,
+                                                monkeypatch):
+        # Soularr kills an import at 900s; a 300s wait per track would.
+        config["lyrics"]["sources"] = ["lrclib"]
+        trip(lyrics, monkeypatch, {"lrclib": 60})
+        plugin = lyrics.LyricsPlugin()
+        start = time.monotonic()
+        found, problems = plugin.find_lyrics_noting(add_item(lib))
+        assert time.monotonic() - start < 5
+        assert (found, problems) == (None, ["lrclib: cooling down"])
+
+    def test_an_interrupt_ends_the_wait(self, lib, lyrics, monkeypatch):
+        config["lyrics"]["sources"] = ["lrclib"]
+        trip(lyrics, monkeypatch, {"lrclib": 60})
+        monkeypatch.setattr(lyrics.LRCLib, "fetch", lambda *_: None)
+        add_item(lib)
+        add_item(lib)
+
+        def interrupted(*args, **kwargs):
+            time.sleep(0.2)  # the workers are waiting by now
+            raise KeyboardInterrupt
+
+        # Ctrl-C lands in the main thread's wait for results; shutting the
+        # pool down then waits for the workers.
+        monkeypatch.setattr(lyrics, "wait", interrupted)
+        start = time.monotonic()
+        with pytest.raises(KeyboardInterrupt):
+            run_lyrics(lyrics, lib, "-t", "2")
+        assert time.monotonic() - start < 5
 
     def test_running_out_of_time_between_sources(
             self, lib, lyrics, monkeypatch, tmp_path):

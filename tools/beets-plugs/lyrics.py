@@ -2938,6 +2938,9 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         self._backend_errors: dict[str, int] = {}
         self._backend_cooldown_until: dict[str, float] = {}
         self._health_lock = threading.Lock()
+        #: The end of the last every-source cooldown announced, so the
+        #: threads waiting it out log it once (see _wait_for_a_source).
+        self._announced_resume = 0.0
         #: Per-thread deadline for the item being fetched (see item_budget).
         #: The module's, so the backends' requests and Genius's retry loop
         #: are held to it too.
@@ -3242,6 +3245,8 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             force = self.config["force"].get(bool)
             keep_synced = self.config["keep_synced"].get(bool)
             rest_items: list[Item] = []
+            #: Set on the way out, to end any wait for a source.
+            stop = threading.Event()
             started = time.monotonic()
             next_report = 0
 
@@ -3342,6 +3347,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                         try:
                             if settled(item):
                                 continue
+                            self._wait_for_a_source(stop)
                             new_lyrics, problems = self.find_lyrics_noting(
                                 item
                             )
@@ -3370,6 +3376,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                         item_id, candidates, album, length, item_str = work
                         problems: list[str] = []
                         try:
+                            self._wait_for_a_source(stop)
                             with self.item_budget() as problems:
                                 for artist, title in candidates:
                                     if lyrics := self.get_lyrics(
@@ -3579,6 +3586,9 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                                 progress(total_processed, total_found)
                                 batch.tick()
                     finally:
+                        # Workers waiting out a cooldown would hold the
+                        # shutdown below for its rest.
+                        stop.set()
                         batch.commit()
                         # cancel_futures so an interrupt (Ctrl-C) does not
                         # wait for the whole queued backlog (up to
@@ -3897,6 +3907,35 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 )
             else:
                 self._backend_errors[name] = errors
+    def _wait_for_a_source(self, stop: threading.Event) -> None:
+        """``beet lyrics``: while every source is cooling down, wait.
+
+        Failing the item instead fails the library: with the LRCLIB mirror
+        the only source, 16 threads failed ~150k items "cooling down" per
+        300s pause (measured 2026-10-07). Imports do not wait: Soularr
+        kills one at 900s. Returns early once ``stop`` is set (interrupt).
+        """
+        while not stop.is_set():
+            with self._health_lock:
+                now = time.monotonic()
+                resume = min(
+                    (
+                        self._backend_cooldown_until.get(b.__class__.name, 0.0)
+                        for b in self.backends
+                    ),
+                    default=0.0,
+                )
+                if resume <= now:
+                    return
+                announce = resume != self._announced_resume
+                self._announced_resume = resume
+            if announce:
+                self.info(
+                    "Every source is cooling down; waiting {} before asking"
+                    " again", human_duration(resume - now),
+                )
+            stop.wait(resume - now)
+
     @contextmanager
     def item_budget(self) -> Iterator[None]:
         """Bound the time one ITEM may spend fetching lyrics.
