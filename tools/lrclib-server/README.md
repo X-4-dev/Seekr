@@ -19,6 +19,7 @@ load on the public service.
 |---|---|---|
 | `download-dump.sh` | `/srv/lrclib/download-dump.sh` | Fetch a dump (newest by default), resuming until complete |
 | `run-container.sh` | `/srv/lrclib/run-container.sh` | (Re)create the `lrclib` container with the deployed settings |
+| `lrclib.slice` | `/etc/systemd/system/lrclib.slice` | The container's cgroup: no swap (`MemorySwapMax=0`) |
 | `bulk/overlay.yaml` | `/srv/lrclib/bulk/overlay.yaml` | beets config overlay for the bulk run (mirror as the only source) |
 | `bulk/run-bulk.sh` | `/srv/lrclib/bulk/run-bulk.sh` | The bulk `beet lyrics` run itself |
 | `bulk/start-bulk.sh` | `/srv/lrclib/bulk/start-bulk.sh` | Start or resume it as the systemd unit `lyrics-bulk` |
@@ -84,14 +85,21 @@ Measured times are from the 2026-10-06 deployment.
    git clone https://github.com/tranxuanthang/lrclib /srv/lrclib/src && cd /srv/lrclib/src
    docker build -t lrclib-rs:$(git rev-parse --short=7 HEAD) . > ../build.log 2>&1
    ```
-5. **Run it:** `/srv/lrclib/run-container.sh`
-6. **Wait for the search index** (10 min for 38.9M tracks, 6-7 cores busy). `/api/get`
+5. **Keep it out of swap** (the disks are HDDs; on 2026-10-07 the idle mirror had 3 GB
+   swapped out, and paging it back in held the bulk run to ~2 items/s):
+   ```sh
+   cp lrclib.slice /etc/systemd/system/ && systemctl daemon-reload
+   grep -q '^vm.swappiness' /etc/sysctl.conf  # set to 1 there on 2026-10-07 (was 10)
+   ```
+   `run-container.sh` starts the container in that slice (`--cgroup-parent`).
+6. **Run it:** `/srv/lrclib/run-container.sh`
+7. **Wait for the search index** (10 min for 38.9M tracks, 6-7 cores busy). `/api/get`
    works at once; `/api/search` answers **500** until the log says
    `search index caught up with the database`:
    ```sh
    docker logs -f lrclib 2>&1 | grep -E 'caught up|catch-up commit'
    ```
-7. **Smoke test** (see Health below), then point beets at it (How beets uses it).
+8. **Smoke test** (see Health below), then point beets at it (How beets uses it).
 
 ## Managing it
 

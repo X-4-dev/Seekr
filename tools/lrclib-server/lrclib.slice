@@ -1,0 +1,12 @@
+# /etc/systemd/system/lrclib.slice -- the cgroup run-container.sh puts the
+# `lrclib` container in (--cgroup-parent), so it is never swapped out.
+#
+# The box's disks are HDDs: on 2026-10-07 the idle mirror had 3 GB swapped out
+# (vm.swappiness was 10), and paging it back in under the bulk lyrics run cut the
+# mirror to ~100 requests/min with 30s per-track timeouts. Its page cache (the
+# mmapped database) is still reclaimable as usual; only swap is refused.
+[Unit]
+Description=LRCLIB mirror container (no swap)
+
+[Slice]
+MemorySwapMax=0
