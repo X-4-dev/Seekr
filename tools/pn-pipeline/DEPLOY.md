@@ -1075,6 +1075,19 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.51.1.** Nothing to do, and no new keys. One fix:
+
+- **"Maximised" now means it fills the screen.** Before a click, Platinum Notes counted as
+  maximised once Windows said it was zoomed and its size had stopped changing, but PN can
+  report zoomed at less than full size. From 2026-10-05 to 10-07 on WIN-21GIN19L4E0 every
+  ADD FOLDER click missed after "maximised it (400 ms)". The only handovers that worked
+  were the ones where the operator maximised PN by hand, often twice. The window must now
+  cover its monitor's work area. A zoomed window that falls short is restored and maximised
+  again, up to 3 times, which is what the operator did by hand. The `maximised it` and
+  `could not maximise` lines now give the window rect and the work area, so a short window
+  shows up in the log. After upgrading, run `Test-PnHandover.ps1` at the console (step 11)
+  with nobody connected.
+
 **Upgrading to 2.51.0.** Nothing to do. Two optional keys, `SourceDownCedeMinutes`
 (default 30) and `PullCoolOffHours` (default `@(1, 6, 24)`), both reload live. Changes:
 
