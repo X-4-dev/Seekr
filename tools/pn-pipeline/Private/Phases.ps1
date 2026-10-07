@@ -1265,14 +1265,9 @@ function Invoke-PnProcessPhase {
         #     rendering -- than a batch of bad albums, and every album quarantined here
         #     spends one of its MaxQuarantineAttempts.
         #
-        # A STOP IS WHAT IS COUNTED, and for the two counters it is not the same number.
-        #   handover : every spent ladder stops, so the ladder count $n IS the stop count.
-        #   applost  : a stop comes after MaxTransientAttempts relaunches, and from then on
-        #              $n is past its limit, so every watchdog restart is one more PN run and
-        #              one more stop -- the same unbounded loop through the other door. A
-        #              file that crashes Platinum Notes is as much the album's fault as one
-        #              it refuses. Its stops get their own tally in the same counter file,
-        #              so Clear-PnAttempt and `retry -Batch` still sweep them.
+        # A STOP IS WHAT IS COUNTED: every spent handover ladder stops, so the ladder count $n
+        # IS the stop count. (applost no longer reaches the judgement below -- since 2.52.0 it
+        # is an outage and stops before it -- so its old separate stop tally is gone.)
         $pending  = @(@($Manifest.Albums) | Where-Object { $_.Status -eq 'pending' })
         $ladders  = Get-PnMaxHandoverLadders -Config $Config
         $allRetry = ($pending.Count -gt 0 -and
@@ -1304,23 +1299,13 @@ function Invoke-PnProcessPhase {
             return (New-PnMassQuarantineStop -Config $Config -Manifest $Manifest -Phase 'process' -Outage `
                 -Count $pending.Count -What $what -Where "staged in $($Config.PnInputDir)")
         }
-        if (Test-PnMassQuarantine -Config $Config -Count $pending.Count) {
-            return (New-PnMassQuarantineStop -Config $Config -Manifest $Manifest -Phase 'process' `
-                -Count $pending.Count -Where "staged in $($Config.PnInputDir)" `
-                -What "Platinum Notes took the batch but never produced any output ($($result.Reason))")
-        }
+        # Checked only where albums would actually be JUDGED (below, after the licensing
+        # check): below MaxHandoverLadders nothing is quarantined anyway, and a licensing
+        # failure must still be named as one whatever the batch's size.
+        $mass = Test-PnMassQuarantine -Config $Config -Count $pending.Count -Total $pending.Count
 
-        if ($retry.Counter -eq 'handover') {
-            $stops    = $n
-            $stopWord = 'handover ladder'
-        }
-        else {
-            # AN IDENTIFIER, not 'applost-stops': Save-PnAttemptTable writes bare .psd1 keys,
-            # a hyphenated one does not parse back, and an unreadable counter reads as 0 --
-            # which would reopen exactly the loop this counts its way out of.
-            $stops    = Add-PnAttempt -Config $Config -Key $key -Phase "$($retry.Counter)Stops" -Kind 'fault'
-            $stopWord = 'stop'
-        }
+        $stops    = $n
+        $stopWord = 'handover ladder'
         # A LICENCE FAILURE IS NOT A BATCH OF BAD ALBUMS -- the rule Collect applies before it
         # judges anything, and this path judges instead of Collect. An unlicensed Platinum
         # Notes masters nothing, which is exactly what reaches here; quarantining would spend
@@ -1345,6 +1330,11 @@ function Invoke-PnProcessPhase {
             }
         }
         if ($pending.Count -gt 0 -and -not $licensing -and ($allRetry -or $stops -ge $ladders)) {
+            if ($mass) {
+                return (New-PnMassQuarantineStop -Config $Config -Manifest $Manifest -Phase 'process' `
+                    -Count $pending.Count -Where "staged in $($Config.PnInputDir)" `
+                    -What "Platinum Notes took the batch but never produced any output ($($result.Reason))")
+            }
             $why = if ($allRetry) {
                 "every album in it was already quarantined once, so they are judged now"
             } else {
@@ -1356,11 +1346,7 @@ function Invoke-PnProcessPhase {
             # ONE reason for every album, and no counts in it: an album that fails this way
             # again should read as the same failure, which is what Move-PnAlbumToFailed's
             # repeated-reason rule looks for.
-            $qReason = if ($retry.Counter -eq 'handover') {
-                'Platinum Notes never produced any output for this batch'
-            } else {
-                'Platinum Notes died on every attempt at this batch and never produced any output for it'
-            }
+            $qReason = 'Platinum Notes never produced any output for this batch'
             foreach ($a in $pending) {
                 Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
                     -Source (Get-PnAlbumSource -Album $a) -Reason $qReason
@@ -1371,10 +1357,14 @@ function Invoke-PnProcessPhase {
                 -Message "$($retry.Counter) exhausted with nothing mastered; quarantined $($pending.Count) album(s)")
         }
 
+        $atLimit = if ($mass) {
+            "at $ladders it stops for good, because more than MaxBatchQuarantines ($(Get-PnMaxBatchQuarantines -Config $Config)) albums are never quarantined at once"
+        } else {
+            "at $ladders its albums are quarantined and the batch moves on"
+        }
         Write-PnLog -Config $Config -Level 'ERROR' -Event 'process' -Batch $Manifest.BatchId `
             -Message ("$($retry.Spent) $spentCount time(s) and nothing has ever been mastered for this " +
-                      "batch; stopping ($stopWord $stops of $ladders -- at $ladders its albums are quarantined " +
-                      "and the batch moves on). If Platinum Notes is broken, fix it; the watcher " +
+                      "batch; stopping ($stopWord $stops of $ladders -- $atLimit). If Platinum Notes is broken, fix it; the watcher " +
                       "resumes this batch when it restarts, or revive it at once with: " +
                       "pn-pipeline.ps1 retry -Batch '$($Manifest.BatchId)'")
         Add-PnPendingAlert -Config $Config `
@@ -1479,15 +1469,31 @@ function Invoke-PnCollectPhase {
     # part-way, an output tree that went away -- and those albums stay where they are, in
     # the inbox and the outbox, with the pipeline stopped. Quarantining them one by one as
     # they were found would have copied hundreds into failed\ before the count was known.
+    # The listing is kept and reused by the loop below, so each album's outputs are read once.
     $short = 0
+    $judged = 0
+    $foundBy = @{}
+    $suspect = New-Object System.Collections.ArrayList
     foreach ($a in @($Manifest.Albums)) {
         if ($a.Status -ne 'pending') { continue }
-        $stageRel = Get-PnStageRelPath -Source (Get-PnAlbumSource -Album $a) -RelPath $a.RelPath
-        $outDir   = [System.IO.Path]::Combine($Config.PnOutputDir, $stageRel)
-        $n = @(Get-ChildItem -LiteralPath $outDir -File -Filter '*_pn.*' -ErrorAction SilentlyContinue).Count
-        if ($n -lt $a.TrackCount -or $stillOpen.ContainsKey($outDir)) { $short++ }
+        $judged++
+        $outDir = Get-PnSourceStagePath -InputDir $Config.PnOutputDir -Source (Get-PnAlbumSource -Album $a) -RelPath $a.RelPath
+        $foundBy[$outDir] = @(Get-ChildItem -LiteralPath $outDir -File -Filter '*_pn.*' -ErrorAction SilentlyContinue)
+        if ($foundBy[$outDir].Count -lt $a.TrackCount -or $stillOpen.ContainsKey($outDir)) {
+            $short++
+            [void]$suspect.Add($a)
+        }
     }
-    if (Test-PnMassQuarantine -Config $Config -Count $short) {
+    if (Test-PnMassQuarantine -Config $Config -Count $short -Total $judged) {
+        # MARK THE ALBUMS WHOSE OUTPUT CANNOT BE TRUSTED. `retry -Batch` rewinds this batch to
+        # Process, and Platinum Notes skips a track whose output already exists -- so a file
+        # it still had open here (half-written) would survive the re-run, pass this count,
+        # and ship truncated. The rewind deletes these albums' outputs first (see
+        # Reset-PnSuspectOutput); their input stays in the inbox, so nothing is lost.
+        foreach ($s in $suspect) {
+            $s | Add-Member -NotePropertyName RedoOutput -NotePropertyValue $true -Force
+        }
+        Save-PnManifest -Config $Config -Manifest $Manifest
         return (New-PnMassQuarantineStop -Config $Config -Manifest $Manifest -Phase 'collect' -Count $short `
             -What "$short album(s) came back from Platinum Notes incomplete or still open" `
             -Where "in $($Config.PnInputDir) and $($Config.PnOutputDir) (retry -Batch re-drives Platinum Notes, which masters only the missing tracks)")
@@ -1501,8 +1507,9 @@ function Invoke-PnCollectPhase {
         # _src_<source>\ has its outputs under the same relative path and nowhere else.
         $albSource = Get-PnAlbumSource -Album $a
         $stageRel  = Get-PnStageRelPath -Source $albSource -RelPath $a.RelPath
-        $outDir    = [System.IO.Path]::Combine($Config.PnOutputDir, $stageRel)
-        $found     = @(Get-ChildItem -LiteralPath $outDir -File -Filter '*_pn.*' -ErrorAction SilentlyContinue)
+        # The same helper the count above keyed $foundBy with, so the lookup cannot miss.
+        $outDir    = Get-PnSourceStagePath -InputDir $Config.PnOutputDir -Source $albSource -RelPath $a.RelPath
+        $found     = @($foundBy[$outDir])
 
         if ($found.Count -lt $a.TrackCount) {
             # ASK PN WHY BEFORE GUESSING. "expected 12, found 11" is the same sentence for a
@@ -1617,13 +1624,18 @@ function Invoke-PnShipPhase {
     # outbox that lost more than a few albums' outputs between Collect and here is a fault
     # in the box, and those albums stay put with the pipeline stopped.
     $gone = 0
+    $toShip = 0
+    # Kept for the loop below: an album whose listing here was already complete is not
+    # listed again. A short one is, so it still gets its second look before any verdict.
+    $seenComplete = @{}
     foreach ($a in @($Manifest.Albums)) {
         if ($a.Status -ne 'pending') { continue }
+        $toShip++
         $od = Get-PnSourceStagePath -InputDir $Config.PnOutputDir -Source (Get-PnAlbumSource -Album $a) -RelPath $a.RelPath
-        $n  = @(Get-ChildItem -LiteralPath $od -File -Filter '*_pn.*' -ErrorAction SilentlyContinue).Count
-        if ($n -lt [int]$a.TrackCount) { $gone++ }
+        $ls = @(Get-ChildItem -LiteralPath $od -File -Filter '*_pn.*' -ErrorAction SilentlyContinue)
+        if ($ls.Count -lt [int]$a.TrackCount) { $gone++ } else { $seenComplete[$od] = $ls }
     }
-    if (Test-PnMassQuarantine -Config $Config -Count $gone) {
+    if (Test-PnMassQuarantine -Config $Config -Count $gone -Total $toShip) {
         return (New-PnMassQuarantineStop -Config $Config -Manifest $Manifest -Phase 'ship' -Count $gone `
             -What "$gone album(s) lost mastered output between Collect and Ship" `
             -Where "in $($Config.PnInputDir) and $($Config.PnOutputDir)")
@@ -1695,7 +1707,8 @@ function Invoke-PnShipPhase {
         #
         # Same rule and the same words as Collect, applied at the only moment that can be
         # trusted: the one where the bytes actually leave.
-        $outputs = @(Get-ChildItem -LiteralPath $outDir -File -Filter '*_pn.*' -ErrorAction SilentlyContinue)
+        $outputs = if ($seenComplete.ContainsKey($outDir)) { @($seenComplete[$outDir]) }
+                   else { @(Get-ChildItem -LiteralPath $outDir -File -Filter '*_pn.*' -ErrorAction SilentlyContinue) }
         if ($outputs.Count -lt [int]$a.TrackCount) {
             Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
                 -Source $albSource `
@@ -1919,7 +1932,7 @@ function Invoke-PnShipPhase {
         # every album, and that is the destination's fault: they stay in the outbox and the
         # pipeline stops. The ship counter is left spent, so each restart tries ONE pass and
         # the first one that ships anything clears it and the batch carries on.
-        if (Test-PnMassQuarantine -Config $Config -Count @($failedAlbums).Count) {
+        if (Test-PnMassQuarantine -Config $Config -Count @($failedAlbums).Count -Total @($wanted).Count) {
             return (New-PnMassQuarantineStop -Config $Config -Manifest $Manifest -Phase 'ship' `
                 -Count @($failedAlbums).Count -Where "in $($Config.PnOutputDir)" `
                 -What "Ship failed $n time(s) for $(@($failedAlbums).Count) album(s); the destination is the likely fault")

@@ -49,6 +49,11 @@ $script:PnOutputRatioWarned = $false
 # and Move-PnAlbumToFailed tests for it.
 $script:PnRetrySource = 'retry'
 
+# The largest batch whose every album may fail and still be judged album by album -- the
+# operator's "one or two" (2026-10-07). Above it, a batch failing WHOLE is a pipeline
+# failure and stops, whatever MaxBatchQuarantines says. Read by Test-PnMassQuarantine.
+$script:PnWholeBatchFloor = 2
+
 # Filled by Get-PnBoundedBatchUnit as it descends, read by Get-PnBatchSelection.
 $script:PnWalkUnstageable = New-Object System.Collections.ArrayList
 # How many albums that walk SAW, before the unstageable and attempt filters. It is the

@@ -69,9 +69,16 @@ function Test-PnMassQuarantine {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
-        [Parameter(Mandatory)][int]$Count
+        [Parameter(Mandatory)][int]$Count,
+        # How many albums the judgement was over. When EVERY one of them failed, that is
+        # "an entire batch" -- also a pipeline failure, whatever MaxBatchQuarantines says --
+        # unless the batch is only one or two albums: "A single album should be deleted as
+        # before, but it shouldn't be applied to the entire batch" (operator, 2026-10-07).
+        # 0 (not given) leaves only the MaxBatchQuarantines test.
+        [int]$Total = 0
     )
-    return ($Count -gt (Get-PnMaxBatchQuarantines -Config $Config))
+    if ($Count -gt (Get-PnMaxBatchQuarantines -Config $Config)) { return $true }
+    return ($Total -gt $script:PnWholeBatchFloor -and $Count -ge $Total)
 }
 
 function New-PnMassQuarantineStop {
@@ -124,8 +131,9 @@ function Restore-PnProcessQuarantine {
         and stay quarantined. An album whose staged input no longer has TrackCount audio
         files is left alone too: it cannot be reprocessed from the inbox.
 
-        THE STRIKE. The quarantine counter is cleared. An album that came from the retry
-        source had been quarantined once before this, so it gets that one strike back.
+        THE STRIKE. The Process quarantine's one strike is taken back and any earlier ones
+        stay. An album that came from the retry source keeps at least one, because it had
+        been quarantined before this.
     #>
     [CmdletBinding()]
     param(
@@ -164,11 +172,17 @@ function Restore-PnProcessQuarantine {
                 Remove-PnEmptyQuarantineParent -Config $Config -Path $entry
             }
 
-            $qKey = Get-PnQuarantineAttemptKey -RelPath $a.RelPath
+            # ONE strike back, not a reset: with MaxQuarantineAttempts above 2 a retried album
+            # can carry more than one earlier strike, and those stay. The stored reason is the
+            # outage's own and is NOT carried over: a later real failure must not read as a
+            # repeat of it.
+            $qKey  = Get-PnQuarantineAttemptKey -RelPath $a.RelPath
+            $qRel  = Get-PnAlbumRelease -TrackCount ([int]$a.TrackCount) -Bytes ([long]$a.Bytes)
+            $qKeep = [int](Get-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' -Release $qRel) - 1
+            if ($src -eq $script:PnRetrySource -and $qKeep -lt 1) { $qKeep = 1 }
             Clear-PnAttempt -Config $Config -Key $qKey
-            if ($src -eq $script:PnRetrySource) {
-                Add-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' `
-                    -Release (Get-PnAlbumRelease -TrackCount ([int]$a.TrackCount) -Bytes ([long]$a.Bytes)) | Out-Null
+            for ($i = 1; $i -le $qKeep; $i++) {
+                Add-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' -Release $qRel | Out-Null
             }
 
             $a.Status = 'pending'
@@ -180,6 +194,46 @@ function Restore-PnProcessQuarantine {
         if ($restored -gt 0) { Save-PnManifest -Config $Config -Manifest $Manifest }
     }
     return [PSCustomObject]@{ Restored = $restored; Skipped = $skipped }
+}
+
+function Reset-PnSuspectOutput {
+    <#
+        Deletes the outbox copy of every album Collect marked RedoOutput, so Platinum Notes
+        masters it again from scratch when `retry -Batch` rewinds the batch to Process.
+
+        WHY. Collect stops for a mass shortfall and leaves every album where it is. Some of
+        those outputs are short, and some PN still had OPEN -- half-written. PN skips any
+        track whose output already exists, so on the re-run a truncated file would be kept,
+        pass Collect's count and ship. The input in the inbox is untouched; this deletes
+        only derived files.
+
+        THROWS on a file that will not delete, naming it, BEFORE the batch is rewound: that
+        is Platinum Notes still holding it, and the operator has to close PN first. A
+        rewind that went ahead anyway would re-create exactly the truncated-output case.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Manifest
+    )
+    $n = 0
+    foreach ($a in @($Manifest.Albums)) {
+        if (-not ($a.PSObject.Properties['RedoOutput'] -and $a.RedoOutput)) { continue }
+        $outDir = Get-PnSourceStagePath -InputDir $Config.PnOutputDir -Source (Get-PnAlbumSource -Album $a) -RelPath $a.RelPath
+        if (Test-Path -LiteralPath $outDir) {
+            try { Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction Stop }
+            catch {
+                throw ("Could not clear the mastered output of '$($a.RelPath)' ($($_.Exception.Message)). " +
+                       "Platinum Notes is probably still holding it: close Platinum Notes, then run retry -Batch again.")
+            }
+        }
+        $a.PSObject.Properties.Remove('RedoOutput')
+        $n++
+        # Saved per album, so a throw on the next one cannot leave this one marked for a
+        # directory that is already gone -- harmless, but it would be re-reported.
+        Save-PnManifest -Config $Config -Manifest $Manifest
+    }
+    return $n
 }
 
 function ConvertTo-PnUtcTime {
@@ -617,9 +671,18 @@ function Invoke-PnCondemnedSweep {
         blockage, and FailedDir hangs off Root -- on the production box, the same volume
         that sizes every batch. An album is either processed or it is deleted, and the route
         to deletion runs through its retries; FailedMaxAgeHours catches whatever that route
-        misses. It cannot age entries out during an outage: this sweep runs only from
-        Housekeep, so only when a batch completes, and the batch after an outage pulls the
-        oldest retry entries first, before any sweep runs.
+        misses.
+
+        ONLY FOR ENTRIES THE RETRY SOURCE IS PASSING OVER, never for a backlog it is still
+        draining. Age alone would delete albums that never had their retry: after an outage,
+        or behind a pile bigger than one batch, the first batch takes only a batch's worth
+        of the oldest entries, and every older one left would be condemned at its Housekeep
+        -- the last copies, deleted for waiting (code review, 2026-10-07). So when the batch
+        being retired carried retry albums, the backlog is moving and the age rule is off
+        for this sweep. When it carried none while entries this old exist, nothing is
+        picking them -- a collision twin, an album too big for any batch -- and that is
+        what the limit is for. The sweep runs only from Housekeep, so an outage, which
+        retires no batch, never reaches it at all.
 
         THAT MEANS THE LAST COPY. Pull deletes an album from its source the moment the
         local copy verifies, so by the time anything here fires, the failed/ entry is the
@@ -640,6 +703,11 @@ function Invoke-PnCondemnedSweep {
     # 0 or less turns the age limit off.
     $maxAge = 0
     try { $maxAge = [int]$Config['FailedMaxAgeHours'] } catch { $maxAge = 0 }
+    # Off while the retry source is draining a backlog: see the doc comment above.
+    if ($maxAge -gt 0 -and $null -ne $Manifest -and
+        @(@($Manifest.Albums) | Where-Object { (Get-PnAlbumSource -Album $_) -eq $script:PnRetrySource }).Count -gt 0) {
+        $maxAge = 0
+    }
     $now = [datetime]::UtcNow
     $batchId = ''
     if ($null -ne $Manifest) { $batchId = [string]$Manifest.BatchId }
@@ -671,8 +739,8 @@ function Invoke-PnCondemnedSweep {
         }
         elseif ($maxAge -gt 0 -and $e.QuarantinedUtc -lt $now.AddHours(-$maxAge)) {
             $why = ("it sat in failed\ for $([math]::Round(($now - $e.QuarantinedUtc).TotalHours)) h, past " +
-                    "FailedMaxAgeHours ($maxAge) - the retry source offers the oldest first, so an entry " +
-                    "this old was never going to be picked")
+                    "FailedMaxAgeHours ($maxAge), and the batch just retired took no retry albums, so " +
+                    "nothing is picking it up")
         }
         if ($why -eq '') { continue }
 

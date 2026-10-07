@@ -201,6 +201,12 @@ function Invoke-PnCommand {
                             $(if ($rq.Skipped -gt 0) { "; $($rq.Skipped) left quarantined (staged input incomplete, see the log)" } else { '' }))
                     }
                     if ([string]$m.Phase -eq 'processed') {
+                        # Before the rewind, and it throws if PN still holds a file: see
+                        # Reset-PnSuspectOutput.
+                        $redo = Reset-PnSuspectOutput -Config $Config -Manifest $m
+                        if ($redo -gt 0) {
+                            Write-PnOperatorLine "Cleared the mastered output of $redo incomplete album(s); Platinum Notes masters them again from the inbox."
+                        }
                         Set-PnManifestPhase -Config $Config -Manifest $m -Phase 'staged'
                         Write-PnOperatorLine 'Rewound to Process: Platinum Notes is re-driven and masters only what is missing.'
                     }

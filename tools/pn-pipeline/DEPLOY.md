@@ -1086,15 +1086,20 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   10-05 and 620 on 10-07 (74 GB copied to `failed\` until C: filled).
 - **More than a few albums is a pipeline failure.** If Process, Collect or Ship would
   quarantine more than `MaxBatchQuarantines` albums from one batch, it stops instead, and
-  the albums stay in `PnInputDir` / `PnOutputDir`. A destination that refuses the whole
-  batch leaves it in the outbox, and the first pass that ships anything carries on. One or
-  two albums are still quarantined, retried and deleted as before.
-- **`failed\` entries are deleted after `FailedMaxAgeHours`** even with a retry left.
-  The sweep runs only at Housekeep, so an outage cannot age entries out before their retry.
+  the albums stay in `PnInputDir` / `PnOutputDir`. So does a WHOLE batch failing at once
+  when it holds more than two albums, whatever `MaxBatchQuarantines` says. A destination
+  that refuses the whole batch leaves it in the outbox, and the first pass that ships
+  anything carries on. One or two albums are still quarantined, retried and deleted as
+  before.
+- **`failed\` entries are deleted after `FailedMaxAgeHours`** even with a retry left, but
+  only when the batch just retired took no retry albums, which means nothing is picking
+  them up. While the retry source is still working through a backlog, age deletes nothing.
 - **`retry -Batch` on a batch not yet collected** returns albums the Process phase
   quarantined to pending when their staged input is still whole. It also removes their
-  `failed\` copy and takes back their strike. A batch Collect stopped is rewound to
-  Process, where PN masters only the missing tracks. **For batch `2026-10-07T123953`:**
+  `failed\` copy and takes back the outage's strike. A batch Collect stopped is rewound to
+  Process. First, the outputs of the albums Collect found short or still open are deleted,
+  so a half-written file cannot survive the re-run. If PN still holds one, the command
+  refuses and says to close PN. PN then masters those albums again from the inbox. **For batch `2026-10-07T123953`:**
   stop the watcher, deploy, check PN with `Test-PnHandover.ps1`, then
   `pn-pipeline.ps1 retry -Batch '2026-10-07T123953'` and start. Its 619 albums come back
   from `C:\pn\in`. The MAX_PATH album stays quarantined. The copy of `failed\` moved off

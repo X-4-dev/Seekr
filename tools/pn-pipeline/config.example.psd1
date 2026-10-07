@@ -297,11 +297,13 @@
     # is a pipeline failure -- PN, the output tree or the destination -- not that many bad
     # albums: the phase stops and moves, copies and deletes nothing, and the albums stay in
     # PnInputDir / PnOutputDir. Fix the cause, then retry -Batch <id>. Healthy batches
-    # quarantine 4-6 (silence tracks, short rips), so keep it above that. Reloads live.
+    # quarantine 4-6 (silence tracks, short rips), so keep it above that. A whole batch of
+    # more than two albums failing at once also stops, whatever this says. Reloads live.
     # MaxBatchQuarantines  = 10
 
     # How long a failed\ entry may wait for its retry before Housekeep deletes it anyway
-    # (2.52.0). 0 turns the limit off. Reloads live.
+    # (2.52.0). Applied only after a batch that took no retry albums, so a backlog the
+    # retry source is still draining is never aged out. 0 turns the limit off. Reloads live.
     # FailedMaxAgeHours    = 72
 
     # Last resort for Pull and Ship: how long the transfer pool may run before it gives up

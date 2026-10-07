@@ -431,15 +431,24 @@ Describe 'A Platinum Notes outage stops the pipeline and touches nothing (2.52.0
         $seen[2].Statuses | Should -Be @('quarantined')
     }
 
-    It 'judges eleven when MaxBatchQuarantines is raised above them' {
+    It 'judges a batch of two that never started, but stops a batch of three (a whole batch)' {
+        # "A single album should be deleted as before, but it shouldn't be applied to the
+        # entire batch." Up to two albums are judged; a whole batch above that is a pipeline
+        # failure even when MaxBatchQuarantines would allow it.
         $cfg = New-NsConfig
         $cfg.MaxBatchQuarantines = 20
-        $albums = foreach ($i in 1..11) { @{ RelPath = "Artist\Album $i"; Source = 'stack1' } }
-        $m = New-NsBatch -Config $cfg -BatchId 'O5' -Albums $albums
+        $two   = New-NsBatch -Config $cfg -BatchId 'O5' -Albums @(
+            @{ RelPath = 'Artist\One'; Source = 'stack1' }, @{ RelPath = 'Artist\Two'; Source = 'stack1' })
+        $three = New-NsBatch -Config $cfg -BatchId 'O6' -Albums @(
+            @{ RelPath = 'Band\One'; Source = 'stack1' }, @{ RelPath = 'Band\Two'; Source = 'stack1' },
+            @{ RelPath = 'Band\Three'; Source = 'stack1' })
 
-        $seen = foreach ($i in 1..3) { Invoke-NsProcess -Config $cfg -Manifest $m }
+        $a = foreach ($i in 1..3) { Invoke-NsProcess -Config $cfg -Manifest $two }
+        $b = foreach ($i in 1..3) { Invoke-NsProcess -Config $cfg -Manifest $three }
 
-        $seen[2].Outcome | Should -Be 'ok'
-        @($seen[2].Statuses | Select-Object -Unique) | Should -Be @('quarantined')
+        $a[2].Outcome | Should -Be 'ok'
+        @($a[2].Statuses | Select-Object -Unique) | Should -Be @('quarantined')
+        $b[2].Outcome | Should -Be 'systemic'
+        @($b[2].Statuses | Select-Object -Unique) | Should -Be @('pending')
     }
 }

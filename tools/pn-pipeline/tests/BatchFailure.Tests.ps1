@@ -311,3 +311,100 @@ Describe 'retry -Batch brings an outage-quarantined batch back from the inbox' {
         $phase | Should -Be 'staged'
     }
 }
+
+Describe 'Test-PnMassQuarantine: more than a few, or a whole batch of more than two' {
+    It 'answers <Expected> for <Count> of <Total> at MaxBatchQuarantines 10' -TestCases @(
+        @{ Count = 2;  Total = 500; Expected = $false }
+        @{ Count = 10; Total = 500; Expected = $false }
+        @{ Count = 11; Total = 500; Expected = $true }
+        @{ Count = 1;  Total = 1;   Expected = $false }
+        @{ Count = 2;  Total = 2;   Expected = $false }
+        @{ Count = 3;  Total = 3;   Expected = $true }
+        @{ Count = 2;  Total = 3;   Expected = $false }
+        @{ Count = 5;  Total = 0;   Expected = $false }
+    ) {
+        param($Count, $Total, $Expected)
+        InModuleScope PnPipeline -Parameters @{ n = $Count; t = $Total } {
+            param($n, $t)
+            Test-PnMassQuarantine -Config @{ MaxBatchQuarantines = 10 } -Count $n -Total $t
+        } | Should -Be $Expected
+    }
+}
+
+Describe 'Ship: a small batch the destination refuses whole also stays in the outbox' {
+    It 'stops for three of three refused, under MaxBatchQuarantines' {
+        $cfg = New-BfConfig
+        $m = New-BfBatch -Config $cfg -BatchId 'S5' -Count 3 -Mastered 3 -Phase 'collected'
+
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg; m = $m; t = (New-BfTransfer) } {
+            param($c, $m, $t)
+            Mock Invoke-RestMethod { }
+            $res = Invoke-PnShipPhase -Config $c -Transfer $t -Manifest $m
+            [PSCustomObject]@{ Outcome = $res.Outcome
+                               Statuses = @(@($m.Albums) | ForEach-Object { [string]$_.Status } | Select-Object -Unique) }
+        }
+
+        $r.Outcome  | Should -Be 'systemic'
+        $r.Statuses | Should -Be @('pending')
+        Get-BfFailedFiles -Config $cfg | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'The age limit never deletes a backlog the retry source is still draining' {
+    It 'keeps an old entry when the batch being retired carried retry albums' {
+        $cfg = New-BfConfig
+        $cfg.FailedMaxAgeHours = 72
+        $base = Join-Path $cfg.FailedDir 'B0\_src_stack1\Artist\Old'
+        New-Item -ItemType Directory -Path (Join-Path $base 'input'), (Join-Path $base 'output') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $base 'input\01.mp3') -Value 'a' -NoNewline
+        @{ RelPath = 'Artist\Old'; Source = 'stack1'; Reason = 'x'; Permanent = $false
+           QuarantinedUtc = [datetime]::UtcNow.AddHours(-100).ToString('o') } |
+            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $base 'verdict.json')
+
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            $draining = [PSCustomObject]@{ BatchId = 'B9'; Albums = @(
+                [PSCustomObject]@{ RelPath = 'Other\Album'; Source = 'retry'; Status = 'shipped'; TrackCount = 1; Bytes = [long]1 }) }
+            $idle = [PSCustomObject]@{ BatchId = 'B10'; Albums = @(
+                [PSCustomObject]@{ RelPath = 'New\Album'; Source = 'stack1'; Status = 'shipped'; TrackCount = 1; Bytes = [long]1 }) }
+            [PSCustomObject]@{
+                Draining = (Invoke-PnCondemnedSweep -Config $c -Manifest $draining).Removed
+                Idle     = (Invoke-PnCondemnedSweep -Config $c -Manifest $idle).Removed
+            }
+        }
+        $r.Draining | Should -Be 0 -Because 'the retry source is still working through failed\'
+        $r.Idle     | Should -Be 1 -Because 'a batch that took no retry albums means nothing is picking it'
+    }
+}
+
+Describe 'A rewind does not keep output Platinum Notes may have left half-written' {
+    It 'Collect marks its short albums, and the rewind clears only their outputs' {
+        $cfg = New-BfConfig
+        $m = New-BfBatch -Config $cfg -BatchId 'W1' -Count 12 -Mastered 1 -Phase 'processed'
+        # Album 2 has a (pretend half-written) output, but the album is still short: two tracks.
+        $out2 = Join-Path $cfg.PnOutputDir '_src_stack1\Artist\Album 2'
+        New-Item -ItemType Directory -Path $out2 -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $out2 '01_pn.mp3') -Value 'trunc' -NoNewline
+        $m.Albums[1].TrackCount = 2
+
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg; m = $m } {
+            param($c, $m)
+            Mock Invoke-RestMethod { }
+            $res = Invoke-PnCollectPhase -Config $c -Manifest $m
+            $marked = @(@($m.Albums) | Where-Object { $_.PSObject.Properties['RedoOutput'] }).Count
+            $saved  = Get-PnManifest -Config $c -BatchId 'W1'
+            $n = Reset-PnSuspectOutput -Config $c -Manifest $saved
+            [PSCustomObject]@{ Outcome = $res.Outcome; Marked = $marked; Cleared = $n
+                               Left = @(@($saved.Albums) | Where-Object { $_.PSObject.Properties['RedoOutput'] }).Count }
+        }
+
+        $r.Outcome | Should -Be 'systemic'
+        $r.Marked  | Should -Be 11
+        $r.Cleared | Should -Be 11
+        $r.Left    | Should -Be 0
+        Test-Path $out2 | Should -BeFalse -Because 'the half-written file must not survive into the re-run'
+        Test-Path (Join-Path $cfg.PnOutputDir '_src_stack1\Artist\Album 1\01_pn.mp3') | Should -BeTrue -Because 'complete output is kept'
+        Test-Path (Join-Path $cfg.PnInputDir '_src_stack1\Artist\Album 2\01.mp3') | Should -BeTrue -Because 'the inbox is never touched'
+    }
+}
