@@ -280,17 +280,29 @@
     #
     # When the fifteen minutes are up: if Platinum Notes has produced ANY output for the batch
     # it advances to Collect, which ships what is complete and quarantines the rest. If it has
-    # produced nothing, the watcher stops loudly and resumes the batch when it restarts, until
-    # the batch has spent MaxHandoverLadders such ladders; then its albums are quarantined
-    # (spending one of each album's MaxQuarantineAttempts) and the pipeline moves on. A batch
-    # made only of albums retried from failed\ is quarantined on its first spent ladder: each
-    # was already quarantined once, and Platinum Notes refusing it again is the album, not an
-    # outage (2026-09-29). A Platinum Notes that dies on every relaunch without mastering
-    # anything is counted the same way: each stop after MaxTransientAttempts relaunches is one
-    # ladder. Either retry setting at 0 means one attempt, no waiting.
+    # produced nothing, the watcher stops loudly and resumes the batch when it restarts.
+    #
+    # A PLATINUM NOTES OUTAGE NEVER QUARANTINES (2.52.0). When PN could not be driven at all
+    # ('pn control failed': ADD FOLDER, START, the pipe, PN not running) or kept vanishing,
+    # the batch stays staged and the watcher stops, however long it lasts; nothing is copied
+    # to failed\ and no album spends a retry. Only when PN took the batch and mastered nothing
+    # ('processing never started') are a FEW albums judged: at MaxHandoverLadders ladders, or
+    # on the first for a batch made only of retried albums (2026-09-29).
+    # Either retry setting at 0 means one attempt, no waiting.
     # HandoverRetrySeconds = 60
     # HandoverRetryMinutes = 15
     # MaxHandoverLadders   = 3
+
+    # The most albums one phase may quarantine from one batch at once (2.52.0). More than this
+    # is a pipeline failure -- PN, the output tree or the destination -- not that many bad
+    # albums: the phase stops and moves, copies and deletes nothing, and the albums stay in
+    # PnInputDir / PnOutputDir. Fix the cause, then retry -Batch <id>. Healthy batches
+    # quarantine 4-6 (silence tracks, short rips), so keep it above that. Reloads live.
+    # MaxBatchQuarantines  = 10
+
+    # How long a failed\ entry may wait for its retry before Housekeep deletes it anyway
+    # (2.52.0). 0 turns the limit off. Reloads live.
+    # FailedMaxAgeHours    = 72
 
     # Last resort for Pull and Ship: how long the transfer pool may run before it gives up
     # on workers that have not returned, records their albums as failed and lets the phase

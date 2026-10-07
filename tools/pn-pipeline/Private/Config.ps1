@@ -112,6 +112,15 @@ function Get-PnConfig {
         # The same count applies to a Platinum Notes that dies on every relaunch: each stop
         # after MaxTransientAttempts relaunches counts as one ladder.
         MaxHandoverLadders   = 3
+        # THE MOST ALBUMS ONE JUDGEMENT MAY QUARANTINE (operator, 2026-10-07). More than this
+        # many from one batch at once is a PIPELINE failure -- PN, the desktop, the output
+        # tree or the destination -- not that many bad albums: the phase stops 'systemic'
+        # and moves, copies and deletes nothing. A few bad albums still get their retries
+        # and are deleted. Normal batches quarantine 4-6 (silence tracks, short rips).
+        MaxBatchQuarantines  = 10
+        # How long a failed\ entry may wait for its retry before the condemned sweep deletes
+        # it anyway (operator, 2026-10-07). 0 turns the limit off.
+        FailedMaxAgeHours    = 72
         DrainWaitMinutes     = 60
         PnBatchCeilingHours  = 12
         LogRetentionDays     = 30

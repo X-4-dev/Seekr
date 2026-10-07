@@ -190,6 +190,22 @@ function Invoke-PnCommand {
                 }
                 Clear-PnManifestAbandoned -Config $Config -Manifest $m
 
+                # NOT YET COLLECTED: everything is still in the inbox, so the batch can go
+                # back through Platinum Notes (2.52.0). Albums an outage quarantined from the
+                # Process phase return to pending, and a batch Collect stopped for too many
+                # short albums is rewound to Process -- PN masters only the missing tracks.
+                if (@('staged', 'processed') -contains [string]$m.Phase) {
+                    $rq = Restore-PnProcessQuarantine -Config $Config -Manifest $m
+                    if ($rq.Restored -gt 0 -or $rq.Skipped -gt 0) {
+                        Write-PnOperatorLine ("$($rq.Restored) album(s) quarantined by the Process phase are pending again" +
+                            $(if ($rq.Skipped -gt 0) { "; $($rq.Skipped) left quarantined (staged input incomplete, see the log)" } else { '' }))
+                    }
+                    if ([string]$m.Phase -eq 'processed') {
+                        Set-PnManifestPhase -Config $Config -Manifest $m -Phase 'staged'
+                        Write-PnOperatorLine 'Rewound to Process: Platinum Notes is re-driven and masters only what is missing.'
+                    }
+                }
+
                 Write-PnDecision -Config $Config -Level 'INFO' -Event 'operator' -Batch $Batch `
                     -What "revived batch $Batch at phase '$($m.Phase)'" `
                     -Cause "pn-pipeline.ps1 retry -Batch $Batch (operator)" `

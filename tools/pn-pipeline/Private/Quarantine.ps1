@@ -44,6 +44,144 @@ function Get-PnMaxQuarantineAttempts {
     return $n
 }
 
+function Get-PnMaxBatchQuarantines {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $n = 0
+    try { $n = [int]$Config['MaxBatchQuarantines'] } catch { $n = 0 }
+    if ($n -lt 1) { return 10 }
+    return $n
+}
+
+function Test-PnMassQuarantine {
+    <#
+        Would quarantining $Count albums from one batch, in one judgement, be a PIPELINE
+        failure rather than that many bad albums?
+
+        OPERATOR'S RULE (2026-10-07). On 10-05 and 10-07 a Platinum Notes that could not be
+        driven quarantined two whole batches (466 and 620 albums): 74 GB copied into failed\
+        on C:, which filled the disk, and every one of those albums spent a quarantine
+        strike it would be deleted on next time. "PN outages should just stop the pipeline.
+        It shouldn't be copying data or deleting it." One or two albums still go through
+        failed\ -> retry -> delete. A batch-level failure leaves its albums in the inbox
+        (PnInputDir) or the outbox (PnOutputDir) and stops.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][int]$Count
+    )
+    return ($Count -gt (Get-PnMaxBatchQuarantines -Config $Config))
+}
+
+function New-PnMassQuarantineStop {
+    <#
+        The one way a phase says "this is a pipeline failure": an ERROR line, ONE alert, and
+        a 'systemic' result. Nothing is moved, copied or deleted -- the caller has not
+        touched a single album when it calls this.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Manifest,
+        [Parameter(Mandatory)][string]$Phase,
+        [Parameter(Mandatory)][int]$Count,
+        [Parameter(Mandatory)][string]$What,
+        [Parameter(Mandatory)][string]$Where,
+        # A Platinum Notes outage: stopped whatever the count, so the line says that rather
+        # than quoting a limit the batch may be under.
+        [switch]$Outage
+    )
+    $max = Get-PnMaxBatchQuarantines -Config $Config
+    $rule = if ($Outage) {
+        'A Platinum Notes outage is never charged to the albums'
+    } else {
+        "More than MaxBatchQuarantines ($max) from one batch is treated as a fault in the pipeline"
+    }
+    $msg = ("pipeline failure, not $Count bad album(s): $What. $rule, so nothing was quarantined, " +
+            "copied or deleted; the albums stay $Where and the pipeline stops. Fix the cause, then " +
+            "pn-pipeline.ps1 retry -Batch '$($Manifest.BatchId)'")
+    Write-PnLog -Config $Config -Level 'ERROR' -Event $Phase -Batch $Manifest.BatchId -Message $msg
+    Add-PnPendingAlert -Config $Config -Message ("Batch $($Manifest.BatchId) stopped in $($Phase): " +
+        "$Count album(s) would have been quarantined ($What). Nothing was moved; the albums stay $Where.")
+    return (New-PnPhaseResult -Success $false -Outcome 'systemic' -Message "pipeline failure: $What")
+}
+
+function Restore-PnProcessQuarantine {
+    <#
+        Puts back to 'pending' the albums the PROCESS phase quarantined in a batch that has not
+        been collected yet, when their staged input is still whole. Called by `retry -Batch`.
+
+        WHY (2026-10-07, batch 2026-10-07T123953). Before 2.52.0 a Platinum Notes that could
+        not be driven quarantined the whole batch from the Process phase: 619 albums copied
+        to failed\, each charged a strike -- while every one was still complete in
+        PnInputDir, because Housekeep had not run. The input in the inbox is the copy to
+        reprocess; the failed\ duplicate is removed and the strike taken back.
+
+        ONLY QuarantinedAfterPhase = 'staged'. That is the Process phase's own mark (the
+        manifest phase is 'staged' while Process runs). A Stage quarantine ('pulled': the
+        MAX_PATH guard, permanent) and a Pull one ('assembled') are about the album itself
+        and stay quarantined. An album whose staged input no longer has TrackCount audio
+        files is left alone too: it cannot be reprocessed from the inbox.
+
+        THE STRIKE. The quarantine counter is cleared. An album that came from the retry
+        source had been quarantined once before this, so it gets that one strike back.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Manifest
+    )
+
+    $restored = 0; $skipped = 0
+    $exts = Get-PnAudioExtension
+    # SAVED IN A FINALLY. A failed\ entry that will not delete (a locked file) throws out of
+    # here, and the albums restored before it have already lost their failed\ copy and
+    # their strike -- so the manifest must say they are pending, or nothing records them.
+    try {
+        foreach ($a in @($Manifest.Albums)) {
+            if ($a.Status -ne 'quarantined') { continue }
+            if (-not $a.PSObject.Properties['QuarantinedAfterPhase'] -or [string]$a.QuarantinedAfterPhase -ne 'staged') { continue }
+
+            $src   = Get-PnAlbumSource -Album $a
+            $inDir = Get-PnSourceStagePath -InputDir $Config.PnInputDir -Source $src -RelPath $a.RelPath
+            $audio = @(Get-ChildItem -LiteralPath $inDir -File -ErrorAction SilentlyContinue |
+                       Where-Object { $exts -contains $_.Extension.ToLower() })
+            if ($audio.Count -lt [int]$a.TrackCount) {
+                $skipped++
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'operator' -Batch $Manifest.BatchId -Album $a.RelPath `
+                    -Message ("left quarantined: its staged input has $($audio.Count) of $($a.TrackCount) track(s), " +
+                              "so it cannot be reprocessed from $($Config.PnInputDir)")
+                continue
+            }
+
+            # The failed\ duplicate goes FIRST, so a later batch's retry source can never offer
+            # an album that is pending again here.
+            $entry = [System.IO.Path]::Combine([System.IO.Path]::Combine($Config.FailedDir, $Manifest.BatchId),
+                                               (Get-PnStageRelPath -Source $src -RelPath $a.RelPath))
+            if (Test-Path -LiteralPath $entry) {
+                Remove-Item -LiteralPath $entry -Recurse -Force -ErrorAction Stop
+                Remove-PnEmptyQuarantineParent -Config $Config -Path $entry
+            }
+
+            $qKey = Get-PnQuarantineAttemptKey -RelPath $a.RelPath
+            Clear-PnAttempt -Config $Config -Key $qKey
+            if ($src -eq $script:PnRetrySource) {
+                Add-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' `
+                    -Release (Get-PnAlbumRelease -TrackCount ([int]$a.TrackCount) -Bytes ([long]$a.Bytes)) | Out-Null
+            }
+
+            $a.Status = 'pending'
+            $a.PSObject.Properties.Remove('QuarantinedAfterPhase')
+            $restored++
+        }
+    }
+    finally {
+        if ($restored -gt 0) { Save-PnManifest -Config $Config -Manifest $Manifest }
+    }
+    return [PSCustomObject]@{ Restored = $restored; Skipped = $skipped }
+}
+
 function ConvertTo-PnUtcTime {
     <#
         A round-tripped 'o' timestamp back as UTC, whatever ConvertFrom-Json made of it.
@@ -474,12 +612,14 @@ function Invoke-PnCondemnedSweep {
                                check pass over an empty album), so no counter can ever
                                reach the budget.
 
-        NO AGE WINDOW ANYWHERE, and that is a deliberate policy rather than an oversight.
-        This is a pipeline: anything sitting in it that cannot move is a blockage, and
-        FailedDir hangs off Root -- on the production box, the same volume that sizes every
-        batch. An album is either processed or it is deleted, and the route to deletion
-        runs through its retries. Holding storage for an outcome that will never arrive is
-        the thing this sweep exists to stop.
+        AN AGE LIMIT, AS A BACKSTOP (operator, 2026-10-07: "nothing should stay in failed\
+        for too long"). This is a pipeline: anything sitting in it that cannot move is a
+        blockage, and FailedDir hangs off Root -- on the production box, the same volume
+        that sizes every batch. An album is either processed or it is deleted, and the route
+        to deletion runs through its retries; FailedMaxAgeHours catches whatever that route
+        misses. It cannot age entries out during an outage: this sweep runs only from
+        Housekeep, so only when a batch completes, and the batch after an outage pulls the
+        oldest retry entries first, before any sweep runs.
 
         THAT MEANS THE LAST COPY. Pull deletes an album from its source the moment the
         local copy verifies, so by the time anything here fires, the failed/ entry is the
@@ -497,6 +637,10 @@ function Invoke-PnCondemnedSweep {
     )
 
     $max = Get-PnMaxQuarantineAttempts -Config $Config
+    # 0 or less turns the age limit off.
+    $maxAge = 0
+    try { $maxAge = [int]$Config['FailedMaxAgeHours'] } catch { $maxAge = 0 }
+    $now = [datetime]::UtcNow
     $batchId = ''
     if ($null -ne $Manifest) { $batchId = [string]$Manifest.BatchId }
 
@@ -524,6 +668,11 @@ function Invoke-PnCondemnedSweep {
         }
         elseif ($e.TrackCount -le 0) {
             $why = 'there is no audio in its input half, so no batch can ever retry it'
+        }
+        elseif ($maxAge -gt 0 -and $e.QuarantinedUtc -lt $now.AddHours(-$maxAge)) {
+            $why = ("it sat in failed\ for $([math]::Round(($now - $e.QuarantinedUtc).TotalHours)) h, past " +
+                    "FailedMaxAgeHours ($maxAge) - the retry source offers the oldest first, so an entry " +
+                    "this old was never going to be picked")
         }
         if ($why -eq '') { continue }
 

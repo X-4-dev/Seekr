@@ -1277,6 +1277,39 @@ function Invoke-PnProcessPhase {
         $ladders  = Get-PnMaxHandoverLadders -Config $Config
         $allRetry = ($pending.Count -gt 0 -and
                      @($pending | Where-Object { (Get-PnAlbumSource -Album $_) -ne $script:PnRetrySource }).Count -eq 0)
+
+        # A PN OUTAGE STOPS THE PIPELINE AND TOUCHES NOTHING (operator, 2026-10-07).
+        #
+        # 10-05 to 10-07: PN came up zoomed but short of full screen, every ADD FOLDER click
+        # missed, and the rule below quarantined two whole batches (466 and 620 albums) --
+        # 74 GB copied into failed\ until C: filled, and a strike on every album that the
+        # next outage would have turned into a deletion. None of it was the albums' fault.
+        #
+        #   * 'pn control failed' -- PN could not be driven at all (ADD FOLDER, START, the
+        #     pipe, PN not running or wedged). PN never saw the files.
+        #   * applost -- PN vanished under the batch, past MaxTransientAttempts relaunches.
+        # Both stop 'systemic' however many ladders were spent, and whatever the batch holds.
+        #
+        # 'processing never started' (PN took the folder and START, and produced nothing)
+        # keeps the 2026-09-29 ruling below -- a single album PN errors on is retried and
+        # then deleted -- but only for a few albums. More than MaxBatchQuarantines is a
+        # pipeline failure too.
+        $outage = ($retry.Counter -eq 'applost') -or ([string]$result.Reason -like 'pn control failed*')
+        if ($pending.Count -gt 0 -and $outage) {
+            $what = if ($retry.Counter -eq 'applost') {
+                "$($retry.Spent) $spentCount time(s) and mastered nothing ($($result.Reason))"
+            } else {
+                "Platinum Notes could not be driven: $($retry.Spent) $spentCount time(s) ($($result.Reason))"
+            }
+            return (New-PnMassQuarantineStop -Config $Config -Manifest $Manifest -Phase 'process' -Outage `
+                -Count $pending.Count -What $what -Where "staged in $($Config.PnInputDir)")
+        }
+        if (Test-PnMassQuarantine -Config $Config -Count $pending.Count) {
+            return (New-PnMassQuarantineStop -Config $Config -Manifest $Manifest -Phase 'process' `
+                -Count $pending.Count -Where "staged in $($Config.PnInputDir)" `
+                -What "Platinum Notes took the batch but never produced any output ($($result.Reason))")
+        }
+
         if ($retry.Counter -eq 'handover') {
             $stops    = $n
             $stopWord = 'handover ladder'
@@ -1441,6 +1474,25 @@ function Invoke-PnCollectPhase {
             -Message "no outputs found under $($Config.PnOutputDir)")
     }
 
+    # JUDGE EVERY ALBUM FIRST, MOVE NOTHING UNTIL THE TOTAL IS KNOWN (operator, 2026-10-07).
+    # More than MaxBatchQuarantines short albums is a pipeline failure -- a PN that stalled
+    # part-way, an output tree that went away -- and those albums stay where they are, in
+    # the inbox and the outbox, with the pipeline stopped. Quarantining them one by one as
+    # they were found would have copied hundreds into failed\ before the count was known.
+    $short = 0
+    foreach ($a in @($Manifest.Albums)) {
+        if ($a.Status -ne 'pending') { continue }
+        $stageRel = Get-PnStageRelPath -Source (Get-PnAlbumSource -Album $a) -RelPath $a.RelPath
+        $outDir   = [System.IO.Path]::Combine($Config.PnOutputDir, $stageRel)
+        $n = @(Get-ChildItem -LiteralPath $outDir -File -Filter '*_pn.*' -ErrorAction SilentlyContinue).Count
+        if ($n -lt $a.TrackCount -or $stillOpen.ContainsKey($outDir)) { $short++ }
+    }
+    if (Test-PnMassQuarantine -Config $Config -Count $short) {
+        return (New-PnMassQuarantineStop -Config $Config -Manifest $Manifest -Phase 'collect' -Count $short `
+            -What "$short album(s) came back from Platinum Notes incomplete or still open" `
+            -Where "in $($Config.PnInputDir) and $($Config.PnOutputDir) (retry -Batch re-drives Platinum Notes, which masters only the missing tracks)")
+    }
+
     foreach ($a in @($Manifest.Albums)) {
         if ($a.Status -ne 'pending') { continue }
         Write-PnHeartbeat -Config $Config -Activity 'collect'
@@ -1560,6 +1612,22 @@ function Invoke-PnShipPhase {
     $shipIndex = @{}
     $idx = 0
     foreach ($mA in @($Manifest.Albums)) { $idx++; $shipIndex[(Get-PnAlbumIdentity -Source (Get-PnAlbumSource -Album $mA) -RelPath $mA.RelPath)] = $idx }
+
+    # COUNTED BEFORE ANYTHING IS QUARANTINED, as in Collect (operator, 2026-10-07): an
+    # outbox that lost more than a few albums' outputs between Collect and here is a fault
+    # in the box, and those albums stay put with the pipeline stopped.
+    $gone = 0
+    foreach ($a in @($Manifest.Albums)) {
+        if ($a.Status -ne 'pending') { continue }
+        $od = Get-PnSourceStagePath -InputDir $Config.PnOutputDir -Source (Get-PnAlbumSource -Album $a) -RelPath $a.RelPath
+        $n  = @(Get-ChildItem -LiteralPath $od -File -Filter '*_pn.*' -ErrorAction SilentlyContinue).Count
+        if ($n -lt [int]$a.TrackCount) { $gone++ }
+    }
+    if (Test-PnMassQuarantine -Config $Config -Count $gone) {
+        return (New-PnMassQuarantineStop -Config $Config -Manifest $Manifest -Phase 'ship' -Count $gone `
+            -What "$gone album(s) lost mastered output between Collect and Ship" `
+            -Where "in $($Config.PnInputDir) and $($Config.PnOutputDir)")
+    }
 
     # Same shape as Pull: move the bytes concurrently, then do all the bookkeeping here.
     $wanted = New-Object System.Collections.ArrayList
@@ -1846,6 +1914,16 @@ function Invoke-PnShipPhase {
         # guard it was written to be -- if any phase ever returns 'terminal' again, the
         # watchdog must not resurrect that batch every five minutes -- but nothing reaches
         # it today. See tests/ShipCollision.Tests.ps1.
+        #
+        # BUT NOT A WHOLE BATCH (operator, 2026-10-07). A destination that is down fails
+        # every album, and that is the destination's fault: they stay in the outbox and the
+        # pipeline stops. The ship counter is left spent, so each restart tries ONE pass and
+        # the first one that ships anything clears it and the batch carries on.
+        if (Test-PnMassQuarantine -Config $Config -Count @($failedAlbums).Count) {
+            return (New-PnMassQuarantineStop -Config $Config -Manifest $Manifest -Phase 'ship' `
+                -Count @($failedAlbums).Count -Where "in $($Config.PnOutputDir)" `
+                -What "Ship failed $n time(s) for $(@($failedAlbums).Count) album(s); the destination is the likely fault")
+        }
         foreach ($f in @($failedAlbums)) {
             $why = [string]$shipWhy[$f.Key]
             if ([string]::IsNullOrWhiteSpace($why)) { $why = 'no reason reported by the transfer' }
