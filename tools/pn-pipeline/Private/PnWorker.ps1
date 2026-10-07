@@ -278,14 +278,20 @@ function Invoke-PnEnsureMaximized {
     param([Parameter(Mandatory)][IntPtr]$Handle, [hashtable]$Config, [string]$Button = 'the button')
     $max = Set-PnMaximized -Handle $Handle
     $msg = ''; $level = ''
+    # Window and work area in the line: "maximised" was logged for three days while PN sat
+    # zoomed at less than full size, and nothing in the log could show it.
+    $where = ''
+    if ($max.PSObject.Properties['Rect'] -and $max.Rect) { $where = "; window $($max.Rect), screen work area $($max.Area)" }
+    $tries = ''
+    if ($max.PSObject.Properties['Cycles'] -and [int]$max.Cycles -gt 1) { $tries = ", $($max.Cycles) maximise cycles" }
     if (-not $max.Maximized) {
         $level = 'WARN'
-        $msg = ("could not maximise Platinum Notes before clicking $Button (still not maximised after " +
-                "$($max.WaitedMs) ms); clicking anyway, but the click points were measured on a maximised window")
+        $msg = ("could not maximise Platinum Notes to fill the screen before clicking $Button (after " +
+                "$($max.WaitedMs) ms$tries$where); clicking anyway, but the click points were measured on a maximised window")
     }
     elseif ($max.Changed) {
         $level = 'INFO'
-        $msg = "Platinum Notes was not maximised; maximised it before clicking $Button ($($max.WaitedMs) ms)"
+        $msg = "Platinum Notes was not maximised; maximised it before clicking $Button ($($max.WaitedMs) ms$tries$where)"
     }
     if (-not $msg) { return }
     if ($null -ne $Config) { Write-PnLog -Config $Config -Level $level -Event 'process' -Message $msg }

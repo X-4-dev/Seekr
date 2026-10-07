@@ -50,6 +50,11 @@ public class PnUi {
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    // The monitor's WORK AREA, to check a "maximised" window actually fills it. IsZoomed
+    // alone is not enough: Platinum Notes can report zoomed at less than full size (see
+    // Assert-PnWindowMaximized).
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+    [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO mi);
     // SendMessageTIMEOUT, and never plain SendMessage. SendMessage blocks the CALLING
     // thread until the TARGET window's thread dispatches the message, and a window that
     // has stopped pumping never does -- there is no timeout and no way out.
@@ -85,6 +90,9 @@ public class PnUi {
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
 
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+    [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO {
+        public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags;
+    }
     public struct POINT { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT {
         public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr dwExtraInfo;
@@ -288,8 +296,20 @@ function Assert-PnWindowMaximized {
         still be growing. The request is sent once more halfway through the wait, because
         the async form posts it and a PN still starting up can drop it.
 
+        ZOOMED IS NOT FILLED (2026-10-07, WIN-21GIN19L4E0). Platinum Notes can report
+        IsZoomed with a settled rect SMALLER than the screen. The operator saw it on the box:
+        a PN needing to be maximised twice before it filled the screen. Every handover from
+        10-05 to 10-07 logged "maximised it (400 ms)" and then "ADD FOLDER did not open the
+        Browse For Folder dialog". The only three that worked began seconds after the
+        operator connected and maximised PN by hand. Two batches were quarantined whole
+        because of it. So "settled" now also needs the rect to FILL THE MONITOR'S WORK AREA
+        (-GetArea), and a zoomed-but-short window is RESTORED and maximised again -- the
+        same thing the operator does -- up to MaxCycles times. An already-zoomed window
+        that does not fill counts as not maximised, not as done.
+
         The Win32 calls come in as scriptblocks so the waiting logic is testable without a
-        window; Set-PnMaximized supplies the real ones.
+        window; Set-PnMaximized supplies the real ones. -GetArea returning '' means "work
+        area unknown": the fill check then passes, which is the behaviour before it existed.
     #>
     [CmdletBinding()]
     param(
@@ -297,14 +317,31 @@ function Assert-PnWindowMaximized {
         [Parameter(Mandatory)][scriptblock]$Maximize,
         [Parameter(Mandatory)][scriptblock]$GetRect,
         [Parameter(Mandatory)][scriptblock]$Sleep,
-        [int]$TimeoutMs = 5000,
-        [int]$StepMs = 200
+        [scriptblock]$GetArea = { '' },
+        [scriptblock]$Restore = { },
+        [int]$TimeoutMs = 8000,
+        [int]$StepMs = 200,
+        [int]$MaxCycles = 3
     )
-    if (& $IsZoomed) { return [PSCustomObject]@{ Maximized = $true; Changed = $false; WaitedMs = 0 } }
+    $fills = { Test-PnRectFillsArea -Rect ([string](& $GetRect)) -Area ([string](& $GetArea)) }
+    $done  = {
+        param($Changed, $Waited, $Cycles)
+        $ok = [bool](& $IsZoomed) -and [bool](& $fills)
+        return [PSCustomObject]@{
+            Maximized = $ok; Changed = $Changed; WaitedMs = $Waited; Cycles = $Cycles
+            Rect = [string](& $GetRect); Area = [string](& $GetArea)
+        }
+    }
 
-    & $Maximize
-    $again  = $false
+    if ((& $IsZoomed) -and (& $fills)) { return (& $done $false 0 0) }
+
     $waited = 0
+    # Zoomed but short: ShowWindow(SW_MAXIMIZE) on a window Windows already calls maximised
+    # does nothing, so it has to come out of that state first.
+    if (& $IsZoomed) { & $Restore; & $Sleep $StepMs; $waited += $StepMs }
+    & $Maximize
+    $cycles = 1
+    $again  = $false
     $prev   = $null
     while ($waited -lt $TimeoutMs) {
         & $Sleep $StepMs
@@ -312,7 +349,16 @@ function Assert-PnWindowMaximized {
         if (& $IsZoomed) {
             $rect = [string](& $GetRect)
             if ($null -ne $prev -and $rect -eq $prev) {
-                return [PSCustomObject]@{ Maximized = $true; Changed = $true; WaitedMs = $waited }
+                if (& $fills) { return (& $done $true $waited $cycles) }
+                # Settled, zoomed, and short of the screen. Out and back in again.
+                if ($cycles -ge $MaxCycles) { break }
+                & $Restore
+                & $Sleep $StepMs
+                $waited += $StepMs
+                & $Maximize
+                $cycles++
+                $prev = $null
+                continue
             }
             $prev = $rect
             continue
@@ -320,7 +366,34 @@ function Assert-PnWindowMaximized {
         $prev = $null
         if (-not $again -and $waited -ge ($TimeoutMs / 2)) { & $Maximize; $again = $true }
     }
-    return [PSCustomObject]@{ Maximized = [bool](& $IsZoomed); Changed = $true; WaitedMs = $waited }
+    return (& $done $true $waited $cycles)
+}
+
+function Test-PnRectFillsArea {
+    <#
+        Does a window rect ('L,T,R,B') cover a work area ('L,T,R,B') on every side?
+
+        TOLERANT INWARD BY $SlackPx, unlimited outward. A maximised standard-frame window
+        overhangs its monitor by the frame thickness (the -8 px left/top the click-probe
+        screenshots show), and a custom-chrome window may sit exactly on the edges, so
+        overhang is fine and only a real shortfall fails. The two-maximise case the operator
+        saw is hundreds of pixels short, so a slack of a few pixels cannot hide it.
+
+        An unknown area ('') passes: see Assert-PnWindowMaximized.
+    #>
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()][string]$Rect,
+        [AllowEmptyString()][string]$Area,
+        [int]$SlackPx = 16
+    )
+    if ([string]::IsNullOrWhiteSpace($Area)) { return $true }
+    if ([string]::IsNullOrWhiteSpace($Rect)) { return $false }
+    $r = @($Rect.Split(',') | ForEach-Object { [int]$_ })
+    $a = @($Area.Split(',') | ForEach-Object { [int]$_ })
+    if ($r.Count -ne 4 -or $a.Count -ne 4) { return $false }
+    return ($r[0] -le ($a[0] + $SlackPx) -and $r[1] -le ($a[1] + $SlackPx) -and
+            $r[2] -ge ($a[2] - $SlackPx) -and $r[3] -ge ($a[3] - $SlackPx))
 }
 
 function Set-PnMaximized {
@@ -344,6 +417,17 @@ function Set-PnMaximized {
             [void][PnUi]::GetWindowRect($Handle, [ref]$r)
             "$($r.L),$($r.T),$($r.R),$($r.B)"
         }.GetNewClosure() `
+        -GetArea  {
+            # MONITOR_DEFAULTTONEAREST = 2. Both rects are physical pixels: Assert-PnDpiAware
+            # has run before any click path reaches here.
+            $m = [PnUi]::MonitorFromWindow($Handle, 2)
+            if ($m -eq [IntPtr]::Zero) { return '' }
+            $mi = New-Object PnUi+MONITORINFO
+            $mi.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf([type][PnUi+MONITORINFO])
+            if (-not [PnUi]::GetMonitorInfo($m, [ref]$mi)) { return '' }
+            "$($mi.rcWork.L),$($mi.rcWork.T),$($mi.rcWork.R),$($mi.rcWork.B)"
+        }.GetNewClosure() `
+        -Restore  { [void][PnUi]::ShowWindowAsync($Handle, 9) }.GetNewClosure() `
         -Sleep    { param($ms) Start-Sleep -Milliseconds $ms }
 }
 
