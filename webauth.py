@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import re
 import secrets
 import threading
@@ -32,6 +33,13 @@ ROLE_ADMIN = "admin"
 ROLE_DOWNLOADER = "downloader"
 ROLE_USER = "user"
 ROLES = frozenset({ROLE_ADMIN, ROLE_DOWNLOADER, ROLE_USER})
+
+# Roles that may hold a session on the PUBLIC listener (SEEKR_PUBLIC_PORT, the
+# port the internet-facing proxy forwards to). Everyone else signs in over the
+# private (tailnet) listener only. A session of any other role is refused there
+# on every request, not just at login, so a cookie minted on the tailnet can't
+# be replayed through the public edge.
+PUBLIC_LISTENER_ROLES = frozenset({ROLE_DOWNLOADER})
 
 # Minimum length enforced when an account password is set, in both the web UI
 # (web.py) and the JSON API / CLI (main.py). Kept here so the two layers can't
@@ -410,6 +418,35 @@ def is_protected_api(path: str) -> bool:
     )
 
 
+def public_port_from_env(environ=None) -> int | None:
+    """SEEKR_PUBLIC_PORT as a port number, or None when unset/blank.
+
+    Read by both serve.py (which binds it) and main.py (which restricts it),
+    so the two can't disagree. Anything that isn't a port in 1-65535 raises:
+    a typo must stop the boot, not silently drop the restriction."""
+    raw = (os.environ if environ is None else environ).get(
+        "SEEKR_PUBLIC_PORT", "").strip()
+    if not raw:
+        return None
+    if not raw.isdigit() or not 1 <= int(raw) <= 65535:
+        raise ValueError(
+            f"SEEKR_PUBLIC_PORT={raw!r} is not a port number (1-65535)")
+    return int(raw)
+
+
+def is_public_listener(request) -> bool:
+    """True when the request arrived on the public listener port.
+
+    Decided by the LOCAL port the connection was accepted on (ASGI
+    scope["server"]), never by client address or headers: behind Docker every
+    peer shows up as the bridge gateway, and headers are the caller's to forge.
+    The port is set by main.py on app.state.public_port (None = no public
+    listener, and every request is private as before)."""
+    port = getattr(request.app.state, "public_port", None)
+    server = request.scope.get("server")
+    return port is not None and server is not None and server[1] == port
+
+
 def is_ui_path(path: str) -> bool:
     """True for browser-facing pages that should redirect to /login when
     unauthenticated (rather than returning a JSON 403)."""
@@ -440,6 +477,7 @@ def auth_outcome(
     authed: bool,
     api_key: str,
     provided_key: str,
+    public_listener: bool = False,
 ) -> Outcome:
     """Decide how the middleware should handle one request.
 
@@ -456,11 +494,18 @@ def auth_outcome(
          open JSON API when SEEKR_API_KEY is unset) — except the protected
          account-management paths (is_protected_api), which are never open
          to anonymous callers.
+
+    On the public listener steps 3 and 4's open fallback don't exist: an API
+    key is admin-equivalent and the open API is a trusted-network setting, so
+    neither is honoured from the internet. Only a session gets through (the
+    middleware separately limits which roles may hold one there).
     """
     if is_public(path):
         return "allow"
     if authed:
         return "allow"
+    if public_listener:
+        return "login" if is_ui_path(path) else "deny"
     if key_ok(api_key, provided_key):
         return "allow"
     if is_ui_path(path):

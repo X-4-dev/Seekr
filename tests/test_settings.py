@@ -425,9 +425,11 @@ class EnvExampleContractTest(unittest.TestCase):
     #: Read straight from os.environ at import time (main.py:_env_flag) rather
     #: than through the catalog, deliberately: a DB override for these would be
     #: a security hole -- SEEKR_ALLOW_OPEN_API is what stands between a keyless
-    #: deployment and an open API.
+    #: deployment and an open API. SEEKR_PUBLIC_PORT likewise: serve.py binds
+    #: it before any DB exists, and a DB override that moved it would move the
+    #: downloader-only restriction off the port the internet reaches.
     BOOT_ONLY = {"SEEKR_ALLOW_OPEN_API", "SEEKR_ENABLE_DOCS",
-                 "SEEKR_SESSION_MAX_AGE"}
+                 "SEEKR_SESSION_MAX_AGE", "SEEKR_PUBLIC_PORT"}
 
     #: Read by seekr-diag (diagnostics/), not by the server: a thresholds knob
     #: for an operator's check run, with nothing for the settings page to apply.
