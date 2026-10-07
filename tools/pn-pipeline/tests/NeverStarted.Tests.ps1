@@ -80,18 +80,18 @@ BeforeAll {
     # One Process phase against a Platinum Notes that never produces anything. -Lost makes
     # it one that starts and then dies every time instead (AppLost), still mastering nothing.
     function Invoke-NsProcess {
-        param([hashtable]$Config, [object]$Manifest, [switch]$Lost)
-        return (InModuleScope PnPipeline -Parameters @{ c = $Config; m = $Manifest; lost = [bool]$Lost } {
-            param($c, $m, $lost)
+        param([hashtable]$Config, [object]$Manifest, [switch]$Lost, [string]$Reason = 'processing never started')
+        return (InModuleScope PnPipeline -Parameters @{ c = $Config; m = $Manifest; lost = [bool]$Lost; why = $Reason } {
+            param($c, $m, $lost, $why)
             Mock Invoke-RestMethod { }
-            $w = [PSCustomObject]@{ Lost = $lost }
+            $w = [PSCustomObject]@{ Lost = $lost; Why = $why }
             $w | Add-Member -MemberType ScriptMethod -Name ProcessBatch -Value {
                 param([string]$InputRoot, [string]$OutputRoot, [string[]]$AudioPaths)
                 if ($this.Lost) {
                     return [PSCustomObject]@{ Success = $false; Started = $true; AppLost = $true
                                               Reason = 'Platinum Notes was absent when the batch stalled' }
                 }
-                return [PSCustomObject]@{ Success = $false; Started = $false; Reason = 'processing never started' }
+                return [PSCustomObject]@{ Success = $false; Started = $false; Reason = $this.Why }
             }
             $m.Phase = 'staged'
             $res = Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $m
@@ -263,33 +263,30 @@ Describe 'A batch Platinum Notes keeps dying on, having mastered nothing' {
     <#
         The same loop through the AppLost door. Each tick relaunches Platinum Notes; once
         MaxTransientAttempts relaunches are spent with nothing mastered, the phase stops
-        'systemic' and the watchdog restarts into the same batch. The applost counter is
-        already past its limit by then, so EVERY restart is one PN run and another stop, for
-        ever. A file that crashes Platinum Notes outright is the same shape of album fault as
-        one it refuses.
+        'systemic' and the watchdog restarts into the same batch.
 
-        Bounded the same way: each such STOP counts as one ladder against
-        MaxHandoverLadders, and a retry-only batch is judged at its first.
+        Until 2.52.0 each such stop counted as a ladder and the batch was quarantined at
+        MaxHandoverLadders, a retry-only batch at its first. Operator, 2026-10-07: a PN that
+        vanishes is an outage, and an outage stops the pipeline. It never quarantines,
+        copies or deletes, however many stops it costs.
     #>
 
-    It 'holds a fresh batch through its relaunches and first stops, then quarantines it' {
+    It 'holds a fresh batch through its relaunches, then stops on every restart and never quarantines' {
         $cfg = New-NsConfig
         $cfg.MaxTransientAttempts = 2
         $m = New-NsBatch -Config $cfg -BatchId 'A1' -Albums @(@{ RelPath = 'Artist\Album'; Source = 'stack1' })
 
         $seen = foreach ($i in 1..4) { Invoke-NsProcess -Config $cfg -Manifest $m -Lost }
 
-        @($seen | ForEach-Object { $_.Outcome }) | Should -Be @('transient', 'systemic', 'systemic', 'ok') `
-            -Because 'relaunch, stop 1 of 3, stop 2 of 3 after the watchdog restart, then judged'
-        $seen[2].Statuses | Should -Be @('pending')
-        $seen[3].Statuses | Should -Be @('quarantined')
-        $seen[3].Phase    | Should -Be 'processed'
-        $seen[3].Lost     | Should -Be 0 -Because 'the batch left the phase, so its counters are spent'
-        Get-NsQuarantineCount -Config $cfg -RelPath 'Artist\Album' | Should -Be 1
-        Get-NsLog -Config $cfg | Should -Match 'stop 2 of 3'
+        @($seen | ForEach-Object { $_.Outcome }) | Should -Be @('transient', 'systemic', 'systemic', 'systemic') `
+            -Because 'one relaunch, then a stop on every watchdog restart, past what MaxHandoverLadders used to allow'
+        $seen[3].Statuses | Should -Be @('pending')
+        $seen[3].Phase    | Should -Be 'staged'
+        Get-NsQuarantineCount -Config $cfg -RelPath 'Artist\Album' | Should -Be 0
+        Get-NsLog -Config $cfg | Should -Match 'outage is never charged to the albums'
     }
 
-    It 'quarantines a retry-only batch at its first stop' {
+    It 'stops a retry-only batch too, and does not spend its last strike' {
         $cfg = New-NsConfig
         $cfg.MaxTransientAttempts = 2
         $m = New-NsBatch -Config $cfg -BatchId 'A2' -Albums @(@{ RelPath = 'Johnny Dodds\Great'; Source = 'retry' })
@@ -297,10 +294,10 @@ Describe 'A batch Platinum Notes keeps dying on, having mastered nothing' {
         $one = Invoke-NsProcess -Config $cfg -Manifest $m -Lost
         $two = Invoke-NsProcess -Config $cfg -Manifest $m -Lost
 
-        $one.Outcome  | Should -Be 'transient' -Because 'a relaunch is still owed before anything is judged'
-        $two.Outcome  | Should -Be 'ok'
-        $two.Statuses | Should -Be @('quarantined')
-        Get-NsQuarantineCount -Config $cfg -RelPath 'Johnny Dodds\Great' | Should -Be 2
+        $one.Outcome  | Should -Be 'transient' -Because 'a relaunch is still owed before anything is decided'
+        $two.Outcome  | Should -Be 'systemic'
+        $two.Statuses | Should -Be @('pending')
+        Get-NsQuarantineCount -Config $cfg -RelPath 'Johnny Dodds\Great' | Should -Be 0
     }
 }
 
@@ -374,5 +371,84 @@ Describe 'End to end: the 2026-09-29 loop' {
         $r.Phase   | Should -Be 'done' -Because 'the batch retired instead of being handed back'
         $r.Entries | Should -Be 0 -Because 'its second quarantine spent the budget, and Housekeep condemned it'
         Get-NsLog -Config $cfg | Should -Match "Johnny Dodds\\Great\tcondemned and DELETED[^\n]*2 quarantine\(s\) against a budget of 2"
+    }
+}
+
+Describe 'A Platinum Notes outage stops the pipeline and touches nothing (2.52.0)' {
+    <#
+        2026-10-05 to 10-07: PN came up zoomed but short of full screen, every ADD FOLDER
+        click missed, and the MaxHandoverLadders rule quarantined two whole batches (466 and
+        620 albums). Operator: "PN outages should just stop the pipeline. It shouldn't be
+        copying data or deleting it." One or two albums still go through retry and deletion.
+    #>
+
+    It 'stops a fresh batch PN cannot be driven on, past MaxHandoverLadders, and moves nothing' {
+        $cfg = New-NsConfig
+        $m = New-NsBatch -Config $cfg -BatchId 'O1' -Albums @(
+            @{ RelPath = 'Artist\One'; Source = 'stack1' }, @{ RelPath = 'Artist\Two'; Source = 'stack1' })
+        $why = 'pn control failed: ADD FOLDER did not open the Browse For Folder dialog.'
+
+        $seen = foreach ($i in 1..5) { Invoke-NsProcess -Config $cfg -Manifest $m -Reason $why }
+
+        @($seen | ForEach-Object { $_.Outcome }) | Should -Be @('systemic', 'systemic', 'systemic', 'systemic', 'systemic')
+        $seen[4].Statuses | Should -Be @('pending', 'pending')
+        $seen[4].Phase    | Should -Be 'staged'
+        @(Get-ChildItem -LiteralPath $cfg.FailedDir -Recurse -Force).Count | Should -Be 0 -Because 'nothing is copied to failed\'
+        Get-NsQuarantineCount -Config $cfg -RelPath 'Artist\One' | Should -Be 0 -Because 'an outage spends no strike'
+        Get-NsLog -Config $cfg | Should -Match 'outage is never charged to the albums'
+    }
+
+    It 'stops a retry-only batch PN cannot be driven on, instead of judging it at its first ladder' {
+        $cfg = New-NsConfig
+        $m = New-NsBatch -Config $cfg -BatchId 'O2' -Albums @(@{ RelPath = 'Johnny Dodds\Great'; Source = 'retry' })
+
+        $r = Invoke-NsProcess -Config $cfg -Manifest $m -Reason 'pn control failed: Timed out waiting for the mik-pnpipe named pipe.'
+
+        $r.Outcome  | Should -Be 'systemic'
+        $r.Statuses | Should -Be @('pending') -Because 'its last strike would delete the only copy'
+    }
+
+    It 'stops instead of quarantining when more than MaxBatchQuarantines never started' {
+        $cfg = New-NsConfig
+        $albums = foreach ($i in 1..11) { @{ RelPath = "Artist\Album $i"; Source = 'stack1' } }
+        $m = New-NsBatch -Config $cfg -BatchId 'O3' -Albums $albums
+
+        $seen = foreach ($i in 1..4) { Invoke-NsProcess -Config $cfg -Manifest $m }
+
+        @($seen | ForEach-Object { $_.Outcome }) | Should -Be @('systemic', 'systemic', 'systemic', 'systemic')
+        @($seen[3].Statuses | Select-Object -Unique) | Should -Be @('pending')
+        @(Get-ChildItem -LiteralPath $cfg.FailedDir -Recurse -Force).Count | Should -Be 0
+        Get-NsLog -Config $cfg | Should -Match 'More than MaxBatchQuarantines \(10\)'
+    }
+
+    It 'still judges a few albums that never started, at MaxHandoverLadders (the 2026-09-29 ruling)' {
+        $cfg = New-NsConfig
+        $m = New-NsBatch -Config $cfg -BatchId 'O4' -Albums @(@{ RelPath = 'Artist\Clipped'; Source = 'stack1' })
+
+        $seen = foreach ($i in 1..3) { Invoke-NsProcess -Config $cfg -Manifest $m }
+
+        @($seen | ForEach-Object { $_.Outcome }) | Should -Be @('systemic', 'systemic', 'ok')
+        $seen[2].Statuses | Should -Be @('quarantined')
+    }
+
+    It 'judges a batch of two that never started, but stops a batch of three (a whole batch)' {
+        # "A single album should be deleted as before, but it shouldn't be applied to the
+        # entire batch." Up to two albums are judged; a whole batch above that is a pipeline
+        # failure even when MaxBatchQuarantines would allow it.
+        $cfg = New-NsConfig
+        $cfg.MaxBatchQuarantines = 20
+        $two   = New-NsBatch -Config $cfg -BatchId 'O5' -Albums @(
+            @{ RelPath = 'Artist\One'; Source = 'stack1' }, @{ RelPath = 'Artist\Two'; Source = 'stack1' })
+        $three = New-NsBatch -Config $cfg -BatchId 'O6' -Albums @(
+            @{ RelPath = 'Band\One'; Source = 'stack1' }, @{ RelPath = 'Band\Two'; Source = 'stack1' },
+            @{ RelPath = 'Band\Three'; Source = 'stack1' })
+
+        $a = foreach ($i in 1..3) { Invoke-NsProcess -Config $cfg -Manifest $two }
+        $b = foreach ($i in 1..3) { Invoke-NsProcess -Config $cfg -Manifest $three }
+
+        $a[2].Outcome | Should -Be 'ok'
+        @($a[2].Statuses | Select-Object -Unique) | Should -Be @('quarantined')
+        $b[2].Outcome | Should -Be 'systemic'
+        @($b[2].Statuses | Select-Object -Unique) | Should -Be @('pending')
     }
 }
