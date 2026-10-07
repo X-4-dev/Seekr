@@ -9,6 +9,11 @@ services:
     # the app directly over plain HTTP and bypass the edge — see Caddyfile.
     ports:
       - "127.0.0.1:8000:8000"
+      # With SEEKR_PUBLIC_PORT=8080 in .env (internet + tailnet on one
+      # instance): the restricted downloader-only listener, for the Caddyfile's
+      # PUBLIC site. Loopback only, like 8000 -- Caddy (host-networked, see the
+      # Caddyfile) is the only thing that should reach either port.
+      # - "127.0.0.1:8080:8080"
 
     # All environment configuration lives in .env. See .env.example for the
     # full list of supported variables and their defaults. env_file is more

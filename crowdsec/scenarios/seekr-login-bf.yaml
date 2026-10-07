@@ -1,0 +1,51 @@
+# Ban repeated failed sign-ins on seekr's PUBLIC site.
+# Install: copy to /etc/crowdsec/scenarios/seekr-login-bf.yaml, put your public
+# domain in the target_fqdn pattern below (dots as [.]), then
+# `systemctl reload crowdsec`.
+#
+# Why a custom scenario: seekr answers a failed sign-in with 401 and NO
+# WWW-Authenticate header (it's a form, not HTTP auth), so the Caddy parser
+# never tags it `auth_fail` and the stock http-bf scenarios don't see it.
+#
+# What it counts on the public site:
+#   401  wrong password -- and ALSO a correct admin/user password, which the
+#        public listener refuses with the identical response. So an outsider
+#        who holds a real admin password still burns their budget here.
+#   429  seekr's in-app throttle (5/username, 50 global per 5 minutes, kept
+#        separately for the public listener). Hitting it means the in-app
+#        limit already tripped; continuing is a spray.
+#
+# Both fields are matched loosely ON PURPOSE. The log records the Host header
+# and the request URI exactly as the client sent them, but Caddy routes on a
+# case-insensitive, port-stripped host and seekr routes on the decoded path.
+# An exact compare is evaded by `Host: SEEKR.EXAMPLE.COM:443`, by
+# `POST /login?x=1`, or by `POST /%6Cogin` -- each still reaches seekr's
+# login form, but would never be counted here.
+#
+# Downloaders who mistype get 5 tries in quick succession before a ban (the
+# bucket leaks one every 2 minutes, so ordinary typos never accumulate). The
+# ban's LENGTH comes from your profiles (stock: 4h), not from `blackhole`,
+# which only stops the same IP re-alerting for 10 minutes.
+type: leaky
+name: seekr/http-login-bf
+description: "Repeated failed sign-ins on seekr's public site"
+filter: >-
+  evt.Meta.log_type == 'http_access-log'
+  && Lower(evt.Meta.target_fqdn) matches '^seekr[.]example[.]com[.]?(:[0-9]+)?$'
+  && evt.Meta.http_verb == 'POST'
+  && PathUnescape(evt.Meta.http_path) matches '^/login([?].*)?$'
+  && evt.Meta.http_status in ['401', '429']
+groupby: evt.Meta.source_ip
+capacity: 5
+leakspeed: 2m
+blackhole: 10m
+labels:
+  service: http
+  type: bruteforce
+  remediation: true
+  confidence: 3
+  spoofable: 0
+  classification:
+    - attack.T1110
+  behavior: "http:bruteforce"
+  label: "seekr login bruteforce"

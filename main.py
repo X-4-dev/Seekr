@@ -46,6 +46,7 @@ from web import artist_rewrite_guard, router as web_router
 from webauth import (
     MIN_PASSWORD_LEN,
     NAME_RULE,
+    PUBLIC_LISTENER_ROLES,
     ROLE_ADMIN,
     ROLES,
     USERNAME_RULE,
@@ -54,7 +55,9 @@ from webauth import (
     hash_fingerprint,
     hash_password,
     is_public,
+    is_public_listener,
     is_ui_path,
+    public_port_from_env,
     valid_name,
     valid_username,
 )
@@ -975,11 +978,20 @@ async def _auth_middleware(request, call_next):
     or open (no key configured) passes through.
     """
     path = request.url.path
+    public = is_public_listener(request)
+    # Public listener: a session whose role may not sign in from the internet
+    # is dropped before anything else looks at it (so /login can't bounce it
+    # back to /ui either), and the request carries on as anonymous. Checked
+    # again below once the DB has the current role.
+    if (public and request.session.get("authed")
+            and request.session.get("role") not in PUBLIC_LISTENER_ROLES):
+        request.session.clear()
     outcome = auth_outcome(
         path,
         authed=bool(request.session.get("authed")),
         api_key=SEEKR_API_KEY,
         provided_key=request.headers.get("X-API-Key", ""),
+        public_listener=public,
     )
     if outcome == "login":
         return _to_sign_in(request)
@@ -1012,6 +1024,9 @@ async def _auth_middleware(request, call_next):
             or user["disabled"]
             or request.session.get("pwfp")
             != hash_fingerprint(user["password_hash"])
+            # Promoted out of a public-listener role since this session was
+            # minted: it may keep going on the tailnet, not on the internet.
+            or (public and user["role"] not in PUBLIC_LISTENER_ROLES)
         ):
             request.session.clear()
             if _is_htmx_partial(request) or (
@@ -1085,6 +1100,12 @@ app.add_middleware(
 # Server-rendered UI (HTMX + Jinja2): /ui, /login, /logout + /static.
 # The JSON API paths are untouched; the UI never collides with them.
 app.state.db = db
+# SEEKR_PUBLIC_PORT: the second listener the internet-facing proxy forwards to
+# (bound by serve.py). Requests accepted on it get only PUBLIC_LISTENER_ROLES
+# sessions -- no API key, no open API. None = no public listener. A malformed
+# value raises here, so a typo refuses to boot rather than quietly exposing
+# the full surface on a port the operator meant to restrict.
+app.state.public_port = public_port_from_env()
 app.state.full_sync_lock = _full_sync_lock  # read by the web UI sync page
 # Outcome of the most recent full sync, regardless of which entry point
 # (POST /sync or the web UI) started it. Replaced wholesale (never mutated)

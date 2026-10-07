@@ -123,6 +123,11 @@ _DUMMY_HASH = webauth.hash_password(secrets.token_urlsafe(16))
 # webauth.LoginThrottle). Module-level like _DUMMY_HASH; the route tests
 # replace it per test so failures don't bleed between cases.
 _login_throttle = webauth.LoginThrottle()
+# The public listener (SEEKR_PUBLIC_PORT) counts its failures separately, so a
+# spray from the internet -- which trips the GLOBAL window -- can't lock the
+# tailnet's admins out of signing in, and per-name guessing of "admin" there
+# can't throttle the real admin's tailnet login.
+_public_login_throttle = webauth.LoginThrottle()
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 
@@ -1078,7 +1083,9 @@ def login_submit(
             status_code=status.HTTP_403_FORBIDDEN,
         )
     username = username.strip()
-    retry = _login_throttle.retry_after(username)
+    public = webauth.is_public_listener(request)
+    throttle = _public_login_throttle if public else _login_throttle
+    retry = throttle.retry_after(username)
     if retry:
         return templates.TemplateResponse(
             request,
@@ -1101,15 +1108,27 @@ def login_submit(
     # to an outside caller (even one holding the right password) that the
     # account exists but is suspended. The password is verified first either
     # way, so timing can't separate the two cases.
-    if not password_ok or user is None or user["disabled"]:
-        _login_throttle.record_failure(username)
+    # On the public listener only PUBLIC_LISTENER_ROLES may sign in. Refused
+    # with the same generic message as a wrong password: saying "use the
+    # tailnet" would confirm to an internet caller that they hold a valid
+    # admin/user password. The operator gets the real reason in the log.
+    role_refused = (
+        public and password_ok and user is not None
+        and user["role"] not in webauth.PUBLIC_LISTENER_ROLES
+    )
+    if role_refused:
+        log.warning(
+            "refused public-listener sign-in for %r: role %r may only sign "
+            "in over the private listener", user["username"], user["role"])
+    if not password_ok or user is None or user["disabled"] or role_refused:
+        throttle.record_failure(username)
         return templates.TemplateResponse(
             request,
             "login.html",
             {"ui_enabled": True, "error": "Incorrect username or password."},
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
-    _login_throttle.record_success(username)
+    throttle.record_success(username)
     request.session.clear()
     request.session["authed"] = True
     request.session["user_id"] = user["id"]

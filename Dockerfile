@@ -70,7 +70,7 @@ RUN /opt/venv/bin/playwright install --with-deps --only-shell chromium \
 # parses what it sends back, so the two must be one file copied twice rather
 # than two files kept in step by hand.
 WORKDIR /app
-COPY --chown=seekr:seekr matching.py dedupe.py artistmerge.py artistresolve.py artistsplit.py identityproof.py referenceset.py trackbridge.py migrations.py settings.py db.py sync.py webauth.py web.py main.py art_cache.py art_migrate.py zipstream.py downloader.py fleet.py notify.py storage.py pathsafe.py collectioninv.py collectionscan.py sourcelookup.py artistquery.py ./
+COPY --chown=seekr:seekr matching.py dedupe.py artistmerge.py artistresolve.py artistsplit.py identityproof.py referenceset.py trackbridge.py migrations.py settings.py db.py sync.py webauth.py web.py main.py serve.py art_cache.py art_migrate.py zipstream.py downloader.py fleet.py notify.py storage.py pathsafe.py collectioninv.py collectionscan.py sourcelookup.py artistquery.py ./
 COPY --chown=seekr:seekr sources/ ./sources/
 COPY --chown=seekr:seekr templates/ ./templates/
 COPY --chown=seekr:seekr static/ ./static/
@@ -111,12 +111,9 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)" || exit 1
 
-# tini → uvicorn. Single worker because the in-process write lock and
-# APScheduler-less BackgroundTasks both assume one process.
+# tini → serve.py → uvicorn. Single worker because the in-process write lock
+# and APScheduler-less BackgroundTasks both assume one process. serve.py runs
+# uvicorn on 8000 and, when SEEKR_PUBLIC_PORT is set, on that port too (the
+# restricted public listener -- see serve.py and the Caddyfile).
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["uvicorn", "main:app", \
-     "--host", "0.0.0.0", \
-     "--port", "8000", \
-     "--workers", "1", \
-     "--access-log", \
-     "--log-level", "info"]
+CMD ["python", "serve.py"]

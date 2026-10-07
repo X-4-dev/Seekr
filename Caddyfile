@@ -1,16 +1,45 @@
 # Caddyfile for seekr — TLS termination, security headers, and access logging
-# in front of the seekr container.
+# in front of the seekr container. Two sites, one per seekr listener:
 #
-# BEFORE USE, edit the two placeholders:
-#   1. `seekr.example.com`  -> your real domain (Caddy gets a TLS cert for it).
-#   2. the `email` below    -> your address (Let's Encrypt expiry notices).
+#   PUBLIC   seekr.example.com          -> 127.0.0.1:8080 (SEEKR_PUBLIC_PORT)
+#            The internet. seekr admits ONLY downloader sessions there: no
+#            admin/user sign-in, no API key (README "Public listener").
+#   PRIVATE  seekr.private.example.net  -> 127.0.0.1:8000
+#            The tailnet. Every role and the API key. Reached through private
+#            DNS on the tailnet (a split-horizon override of a name whose
+#            PUBLIC DNS points somewhere else entirely).
 #
-# Upstream: `seekr:8000` assumes Caddy and seekr share a Docker network and
-# seekr's compose service is named `seekr` (the default in this repo). If you
-# instead publish seekr on the host loopback (127.0.0.1:8000) and run Caddy on
-# the host, change the reverse_proxy target to `127.0.0.1:8000`. Either way,
-# do NOT also publish seekr's port on a public interface — only Caddy should be
-# reachable from the internet.
+# DNS IS NOT THE BOUNDARY. Anyone on the internet can connect to this host's
+# public IP and send SNI/Host "seekr.private.example.net" (curl --resolve does
+# it in one flag). What keeps them out of the private site is, in order:
+#   1. `bind` — the private site listens ONLY on the tailnet address, so it
+#      doesn't exist on the public interface at all;
+#   2. the remote_ip guard — anything not from the tailnet range is dropped,
+#      in case 1 is ever misconfigured;
+#   3. seekr itself — 8000 is published on loopback only (docker-compose.yaml),
+#      so the only way to it from outside the host is through this site.
+# Tailscale ACLs then decide WHICH tailnet devices reach the tailnet address.
+#
+# BEFORE USE, edit the placeholders:
+#   seekr.example.com          your public domain (Let's Encrypt cert, auto).
+#   you@example.com            ACME account email (expiry notices).
+#   203.0.113.10 / 2001:db8::10  this host's PUBLIC addresses (drop the v6 one
+#                              if the host has none). They must be on one of
+#                              its interfaces (`ip -br addr`): on a NAT'd cloud
+#                              VM, where the public IP lives on the provider's
+#                              gateway, bind the private interface address the
+#                              provider forwards to, or Caddy won't start.
+#   seekr.private.example.net  the name your tailnet DNS overrides.
+#   100.64.0.1                 this host's Tailscale IPv4 (`tailscale ip -4`).
+#
+# Caddy must see the host's interfaces for `bind` to mean anything: run it on
+# the host, or in Docker with `network_mode: host`. On a Docker bridge network
+# Caddy can't bind the tailnet address, and every client looks like the bridge
+# gateway — so the remote_ip guard would (correctly, but totally) refuse the
+# private site. The upstreams are 127.0.0.1 for the same reason: seekr
+# publishes 8000 and 8080 on the host loopback.
+#
+# CrowdSec reads ONLY the public site's log — see crowdsec/README.md.
 
 {
 	# ACME account email for Let's Encrypt. Required for automatic HTTPS.
@@ -25,20 +54,13 @@
 	# }
 }
 
-seekr.example.com {
-	# --- Transport ---------------------------------------------------------
-	# Automatic HTTPS is on by default for a real domain; Caddy provisions and
-	# renews the certificate. Compress responses (HTMX fragments, JSON, text).
+# Shared by both sites: compression and the response headers that don't depend
+# on which site is answering. HSTS is per-site (see each site's comment).
+(seekr_common) {
+	# Compress responses (HTMX fragments, JSON, text).
 	encode zstd gzip
 
-	# --- Security response headers ----------------------------------------
 	header {
-		# Force HTTPS for a year, including subdomains. `preload` opts into
-		# the browser preload list — only keep it if you're prepared to
-		# commit (removal is slow). Drop `preload` and/or `includeSubDomains`
-		# if this domain shares a parent with non-HTTPS subdomains.
-		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
-
 		# Clickjacking: seekr is never meant to be framed.
 		X-Frame-Options "DENY"
 
@@ -70,29 +92,66 @@ seekr.example.com {
 		# Remove Caddy's own Server header from proxied responses.
 		-Server
 	}
+}
 
-	# --- Access log (the IP source for CrowdSec) ---------------------------
-	# JSON access log including the true client IP (request>remote_ip). Point
-	# your CrowdSec acquisition at this file and use the Caddy collection so
-	# bans apply to the real attacker, NOT to Caddy's address as would happen
-	# if CrowdSec parsed seekr/uvicorn's logs (every request there shows the
-	# proxy's IP). A scenario on repeated 401s to POST /login backs the
-	# login-bruteforce protection. (seekr also throttles failed logins
-	# in-app — 5/username and 50 global per 5 minutes — but only an edge ban
-	# can cut off the offending IP itself.)
+# JSON access log to the file named by the argument. Caddy already writes
+# Cookie, Set-Cookie and Authorization as "REDACTED", but NOT X-API-Key: seekr's
+# API key (sent by Soularr, the collection agents, any scripted caller) would
+# land in the log in plain text -- measured with caddy:2, 2026-10-07. The
+# filter masks it in BOTH logs: the public one is read by CrowdSec, and a
+# misconfigured client can send the key to the public site even though seekr
+# refuses it there. Masked rather than deleted, so key-authenticated calls stay
+# visible.
+(seekr_access_log) {
 	log {
-		output file /var/log/caddy/seekr-access.log {
+		output file {args[0]} {
 			roll_size 10MiB
 			roll_keep 5
 			roll_keep_for 336h
 		}
-		format json
+		format filter {
+			wrap json
+			fields {
+				request>headers>X-Api-Key replace REDACTED
+			}
+		}
 	}
+}
+
+# =============================================================================
+# PUBLIC — the internet. Downloader sign-ins only (enforced by seekr, by port).
+# =============================================================================
+seekr.example.com {
+	# Public interfaces only. Binding explicitly (rather than every interface)
+	# keeps this site and the private one on disjoint addresses, so neither
+	# shadows the other on :443.
+	bind 203.0.113.10 2001:db8::10
+
+	import seekr_common
+
+	# Force HTTPS for a year, including subdomains. `preload` opts into the
+	# browser preload list — only keep it if you're prepared to commit
+	# (removal is slow). Drop `preload` and/or `includeSubDomains` if this
+	# domain shares a parent with non-HTTPS subdomains.
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+
+	# --- Access log (the IP source for CrowdSec) ---------------------------
+	# JSON access log including the true client IP (request>client_ip). Point
+	# CrowdSec at THIS file (crowdsec/acquis.d/seekr.yaml) and use the Caddy
+	# collection, so bans apply to the real attacker, NOT to Caddy's address
+	# as would happen if CrowdSec parsed seekr/uvicorn's logs (every request
+	# there shows the proxy's IP). crowdsec/scenarios/seekr-login-bf.yaml bans
+	# on repeated failed POST /login here. (seekr also throttles failed logins
+	# in-app — 5/username and 50 global per 5 minutes, counted separately for
+	# this site — but only an edge ban can cut off the offending IP itself.)
+	import seekr_access_log /var/log/caddy/seekr-access.log
 
 	# --- Reverse proxy -----------------------------------------------------
-	# Caddy adds X-Forwarded-For / X-Forwarded-Proto automatically. seekr trusts
-	# the session cookie + API key for auth, so no extra headers are needed.
-	reverse_proxy seekr:8000 {
+	# The RESTRICTED listener (SEEKR_PUBLIC_PORT=8080 in seekr's .env). seekr
+	# tells the listeners apart by port alone, so this must NEVER be 8000.
+	# Caddy sets X-Forwarded-For / X-Forwarded-Proto itself (overwriting any a
+	# client sent); seekr uses XFF for the download audit log only.
+	reverse_proxy 127.0.0.1:8080 {
 		# Surface upstream-down as a clean 502 rather than hanging.
 		health_uri /health
 		health_interval 30s
@@ -103,13 +162,62 @@ seekr.example.com {
 	# Enforcing CrowdSec decisions inside Caddy (not just logging for it)
 	# requires a Caddy build with the crowdsec-bouncer plugin
 	# (github.com/hslatman/caddy-crowdsec-bouncer). With that build, add the
-	# bouncer to the global block and a `crowdsec` handler here, e.g.:
+	# bouncer to the global block and wrap the proxy here, e.g.:
 	#
 	#   route {
 	#       crowdsec
-	#       reverse_proxy 127.0.0.1:8001
+	#       reverse_proxy 127.0.0.1:8080
 	#   }
 	#
-	# Stock Caddy doesn't ship it, so it's left commented; the JSON access log
-	# above is enough for a log-watching CrowdSec setup with an IPS bouncer.
+	# Do NOT add it to the private site (see crowdsec/README.md). Stock Caddy
+	# doesn't ship it, so it's left commented; the JSON access log above is
+	# enough for a log-watching CrowdSec setup with a firewall bouncer.
+}
+
+# =============================================================================
+# PRIVATE — the tailnet. Every role. Reachable only on the Tailscale address.
+# =============================================================================
+seekr.private.example.net {
+	# The tailnet address ONLY (`tailscale ip -4`; add `tailscale ip -6` too if
+	# your tailnet DNS returns AAAA). This is the line that makes the site
+	# unreachable from the internet whatever Host/SNI a client sends.
+	bind 100.64.0.1
+
+	# Belt and braces for the bind above: anything not from the tailnet
+	# ranges (Tailscale's CGNAT v4 block and its ULA v6 block) gets the
+	# connection closed with no response at all.
+	@not_tailnet not remote_ip 100.64.0.0/10 fd7a:115c:a1e0::/48
+	abort @not_tailnet
+
+	# TLS: Let's Encrypt can't issue for this name — its PUBLIC DNS points at
+	# someone else's server, so the HTTP/TLS-ALPN challenge lands there.
+	# Pick one:
+	#   (a) `tls internal` (below): Caddy's own CA. Install its root
+	#       (/data/caddy/pki/authorities/local/root.crt in Caddy's data dir) on
+	#       every tailnet device, or browsers will refuse the certificate —
+	#       and if the name is HSTS-preloaded, there's no click-through at all.
+	#   (b) If you control the domain's PUBLIC DNS: a DNS-01 cert via a Caddy
+	#       DNS-provider plugin build, e.g. `tls { dns cloudflare {env.CF_API_TOKEN} }`.
+	#       No root to distribute, and the cert is publicly trusted.
+	tls internal
+
+	import seekr_common
+
+	# HSTS deliberately WITHOUT includeSubDomains or preload: a browser applies
+	# this header to the name everywhere, including on the real public site
+	# when the device is off the tailnet. Scoping it to this one host, and not
+	# preloading it, keeps the private name from changing how the public
+	# domain behaves.
+	header Strict-Transport-Security "max-age=31536000"
+
+	# Kept apart from the public log, and NOT read by CrowdSec: Tailscale ACLs
+	# are this site's gate, and a crawl ban here would lock admins out.
+	import seekr_access_log /var/log/caddy/seekr-private-access.log
+
+	# The private listener: every role, API key honoured.
+	reverse_proxy 127.0.0.1:8000 {
+		health_uri /health
+		health_interval 30s
+		health_timeout 5s
+	}
 }
