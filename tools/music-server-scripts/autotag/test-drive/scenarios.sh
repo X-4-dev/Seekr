@@ -141,5 +141,62 @@ check "3 beet lyrics calls" '[[ $(calls "^lyrics") == 3 ]]'
 check "every id asked once" '[[ $(grep "^lyrics" /ctl/calls | grep -o "id:[0-9]*" | sort -u | wc -l) == 1002 ]]'
 check "nothing owed" '[[ ! -e $P ]]'
 
+L=/var/lib/autotag/lrclib-started
+order() { grep -n -- "$1" /ctl/calls | head -1 | cut -d: -f1; }
+
+echo "== 12. lrclib stopped: started for the lyrics step, stopped after"
+echo false > /ctl/lrclib
+drop Theta 4
+run
+check "exit 0" '[[ $(rc) == 0 ]]'
+check "started, ready, lyrics, stopped - in that order" \
+    '(( $(order "docker start lrclib") < $(order "curl ") && $(order "curl ") < $(order "^lyrics") && $(order "^lyrics") < $(order "docker stop -t 30 lrclib") ))'
+check "stopped at the end, marker gone" '[[ $(cat /ctl/lrclib) == false && ! -e $L ]]'
+check "nothing owed" '[[ ! -e $P ]]'
+
+echo "== 13. lrclib already running (bulk run): left running"
+echo true > /ctl/lrclib
+drop Iota 2
+run
+check "exit 0" '[[ $(rc) == 0 ]]'
+check "not started, not stopped" '[[ $(calls "docker start lrclib") == 0 && $(calls "docker stop") == 0 && $(cat /ctl/lrclib) == true ]]'
+
+echo "== 14. lrclib never answers: blocked, and stopped again"
+echo false > /ctl/lrclib
+printf 'lyrics=ok\nlrclib=noready\n' > /ctl/mode
+drop Kappa 2
+AUTOTAG_LRCLIB_READY_SEC=3 run
+check "exit 1" '[[ $(rc) == 1 ]]'
+check "says it did not answer" 'grep -q "lrclib search did not answer 200 within 3s (last: HTTP 000)" /ctl/out'
+check "says BLOCKED" 'grep -q "imports are BLOCKED" /ctl/out'
+check "no beet lyrics call" '[[ $(calls "^lyrics") == 0 ]]'
+check "stopped, marker gone" '[[ $(cat /ctl/lrclib) == false && ! -e $L ]]'
+
+echo "== 15. lrclib will not start: blocked, ids owed"
+printf 'lyrics=ok\nlrclib=nostart\n' > /ctl/mode
+run
+check "exit 1" '[[ $(rc) == 1 ]]'
+check "says it could not start" 'grep -q "could not start lrclib" /ctl/out'
+check "ids still owed" '[[ -s $P ]]'
+check "marker gone after the stop at exit" '[[ ! -e $L ]]'
+
+echo "== 16. a killed run left lrclib running: the next run stops it"
+echo lyrics=ok > /ctl/mode
+run    # fetches the owed ids, starts and stops lrclib
+check "owed ids fetched" '[[ $(rc) == 0 && ! -e $P ]]'
+echo true > /ctl/lrclib; : > $L
+run    # nothing owed, nothing new
+check "exit 0" '[[ $(rc) == 0 ]]'
+check "stopped, no lyrics call, marker gone" '[[ $(cat /ctl/lrclib) == false && $(calls "^lyrics") == 0 && ! -e $L ]]'
+
+echo "== 17. second run refused by the lock leaves lrclib alone"
+echo true > /ctl/lrclib; : > $L
+exec 8>/run/lock/autotag.lock; flock -n 8
+run
+check "exit 1, another run in progress" '[[ $(rc) == 1 ]] && grep -q "another run is already in progress" /ctl/out'
+check "lrclib not stopped" '[[ $(calls "docker stop") == 0 && $(cat /ctl/lrclib) == true && -e $L ]]'
+exec 8>&-
+rm -f $L
+
 echo
 [[ $fail == 0 ]] && echo "ALL PASS" || echo "SOME FAILED"

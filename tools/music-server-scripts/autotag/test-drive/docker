@@ -1,8 +1,18 @@
 #!/bin/sh
-# Stub docker: every container is running; exec calls are recorded.
+# Stub docker: every container is running, except lrclib, whose state is
+# /ctl/lrclib (true/false; running when missing). exec calls are recorded.
+# /ctl/mode lrclib=nostart makes `docker start lrclib` fail.
 echo "docker $*" >> /ctl/calls
+for last; do :; done
 case "$1" in
-    inspect) echo true ;;
+    inspect)
+        if [ "$last" = lrclib ]; then cat /ctl/lrclib 2>/dev/null || echo true
+        else echo true; fi ;;
+    start)
+        grep -qx lrclib=nostart /ctl/mode && exit 1
+        [ "$last" = lrclib ] && echo true > /ctl/lrclib ;;
+    stop)
+        [ "$last" = lrclib ] && echo false > /ctl/lrclib ;;
     exec) cat > /dev/null 2>&1; echo '{"cancelled": false}' ;;
 esac
 exit 0

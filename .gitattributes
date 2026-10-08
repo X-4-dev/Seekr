@@ -22,3 +22,5 @@ tools/music-server-scripts/autotag/systemd/autotag.default text eol=lf
 # The autotag test drive's stub executables (no extension) run in a Linux
 # container; a CRLF shebang line fails there.
 tools/music-server-scripts/autotag/test-drive/* text eol=lf
+# Patches applied with `git am` on a Linux server; CRLF context lines don't match.
+*.patch text eol=lf

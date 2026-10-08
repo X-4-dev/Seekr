@@ -1,0 +1,33 @@
+From 0e99268d150a5c28516dd664723b62e84f4a0d3b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 8 Oct 2026 16:03:09 +0000
+Subject: [PATCH] Keep the recent-lyrics counter off the source index
+
+The counter runs every minute. sqlite_stat1 has idx_lyrics_source at
+about 2,000 rows per value; in a full dump nearly all ~38M rows are
+'lrclib'. So SQLite searches by source, looks up every row in a 243 GB
+file, and never finishes within the minute. The counter then reads the
+disk without a break, even with no requests.
+
+The unary + hides source from the planner, so it searches the
+created_at range instead (39 ms on the full dump).
+---
+ server/src/repositories/lyrics_repository.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/server/src/repositories/lyrics_repository.rs b/server/src/repositories/lyrics_repository.rs
+index 90d10d6..84bf251 100644
+--- a/server/src/repositories/lyrics_repository.rs
++++ b/server/src/repositories/lyrics_repository.rs
+@@ -108,7 +108,7 @@ pub fn get_last_10_mins_lyrics_count(conn: &mut Connection) -> Result<i64> {
+     let query = indoc! {"
+     SELECT COUNT(*) FROM lyrics
+     WHERE created_at > DATETIME('now', '-10 minute')
+-    AND source = 'lrclib'
++    AND +source = 'lrclib'
+   "};
+     let mut statement = conn.prepare(query)?;
+     let count = statement.query_row([], |row| row.get(0))?;
+-- 
+2.47.3
+

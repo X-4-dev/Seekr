@@ -1,0 +1,12 @@
+#!/bin/sh
+# Stub curl for autotag.sh's lrclib readiness check: prints 200 while the
+# stub lrclib container runs (see docker), 000 otherwise or while /ctl/mode
+# says lrclib=noready. Calls are recorded.
+echo "curl $*" >> /ctl/calls
+if [ "$(cat /ctl/lrclib 2>/dev/null || echo true)" = true ] &&
+        ! grep -qx lrclib=noready /ctl/mode; then
+    printf 200
+    exit 0
+fi
+printf 000
+exit 7

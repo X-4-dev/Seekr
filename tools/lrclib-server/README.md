@@ -9,7 +9,8 @@ load on the public service.
 |---|---|
 | Host | music server, `/srv/lrclib` (one filesystem: RAID0 over 4 × 8 TB HDDs) |
 | Listens on | `127.0.0.1:3300` only. Soularr's stacks cannot reach it |
-| Container | `lrclib`, image `lrclib-rs:05ad859` (built from upstream `05ad8590`, 2026-08-07) |
+| Container | `lrclib`, image `lrclib-rs:0e99268`: upstream `05ad8590` (2026-08-07) plus `patches/0001` |
+| Runs | **On demand.** Stopped by default; autotag's lyrics step starts and stops it. Start it by hand for a bulk run |
 | Database | dump `lrclib-db-dump-20260923T042405Z`, 243 GB, ~38.9M tracks |
 | Deployed | 2026-10-06. Background: `docs/handoff-2026-10-01-lrclib-local-mirror.md` |
 
@@ -20,6 +21,7 @@ load on the public service.
 | `download-dump.sh` | `/srv/lrclib/download-dump.sh` | Fetch a dump (newest by default), resuming until complete |
 | `run-container.sh` | `/srv/lrclib/run-container.sh` | (Re)create the `lrclib` container with the deployed settings |
 | `lrclib.slice` | `/etc/systemd/system/lrclib.slice` | The container's cgroup: no swap (`MemorySwapMax=0`) |
+| `patches/*.patch` | committed in `/srv/lrclib/src` | Our changes to upstream, applied with `git am` ([Our patches](#our-patches)) |
 | `bulk/overlay.yaml` | `/srv/lrclib/bulk/overlay.yaml` | beets config overlay for the bulk run (mirror as the only source) |
 | `bulk/run-bulk.sh` | `/srv/lrclib/bulk/run-bulk.sh` | The bulk `beet lyrics` run itself |
 | `bulk/start-bulk.sh` | `/srv/lrclib/bulk/start-bulk.sh` | Start or resume it as the systemd unit `lyrics-bulk` |
@@ -92,7 +94,8 @@ Measured times are from the 2026-10-06 deployment.
    grep -q '^vm.swappiness' /etc/sysctl.conf  # set to 1 there on 2026-10-07 (was 10)
    ```
    `run-container.sh` starts the container in that slice (`--cgroup-parent`).
-6. **Run it:** `/srv/lrclib/run-container.sh`
+6. **Apply our patches** in `src` (`git am /path/to/patches/*.patch`, [Our patches](#our-patches)),
+   build again, then **run it:** `/srv/lrclib/run-container.sh`
 7. **Wait for the search index** (10 min for 38.9M tracks, 6-7 cores busy). `/api/get`
    works at once; `/api/search` answers **500** until the log says
    `search index caught up with the database`:
@@ -127,17 +130,28 @@ docker logs --since 10m lrclib 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'metri
 - Both GET endpoints cache hits and misses in memory for 24 h.
 - `/api/get` rejects a `duration` outside 1-3600 s with **400** (`"duration: must be
   between 1 and 3600"`); the fork skips `/get` for such tracks since `b9a29d58`.
-- Memory: `docker stats` shows ~6-7 GB, mostly the page cache behind the 8 GB mmap.
+- Memory: 51 MB idle after a start on the patched image (2026-10-08). The 8.4 GB seen
+  before was the unpatched counter's endless scan (see [Our patches](#our-patches)).
 
-**Start, stop, restart:** `docker restart lrclib` / `docker stop lrclib` /
-`docker start lrclib`. It comes back by itself after a reboot (`--restart unless-stopped`).
-Stop the bulk run first, or its requests fail while the server is down (they are logged
+**Start, stop:** the mirror runs only while something needs it.
+- autotag's lyrics step runs `docker start lrclib`, waits until search answers 200, and
+  stops it afterwards. It leaves a container it did not start running
+  (`tools/music-server-scripts/autotag/README.md`, "The lrclib mirror is started for
+  the step").
+- By hand: `docker start lrclib` before a bulk run or manual `beet lyrics`, then
+  `docker stop -t 30 lrclib`. `--restart unless-stopped` keeps a stopped container stopped
+  across reboots.
+- While it is stopped, any lyrics lookup through the mirror fails (`failed`, retried
+  later), so start it first.
+
+**Restart:** `docker restart lrclib`. Stop the bulk run first, or its requests fail while the server is down (they are logged
 `failed`, kept out of the skip file and retried by the next run). After a restart the index
 is reused, so search works within seconds.
 
 **Settings** live in `run-container.sh` (environment variables documented in the upstream
 README): `LRCLIB_MMAP_SIZE` 8 GB, `LRCLIB_LOG=info,tantivy=warn`. To change one, edit
-the script, copy it to the server, and rerun it.
+the script, copy it to the server, and rerun it. The script **starts** the container:
+`docker stop -t 30 lrclib` afterwards unless something needs it now.
 
 ## Updating
 
@@ -166,15 +180,33 @@ you can.
 
 ```sh
 cd /srv/lrclib/src && git fetch && git log --oneline HEAD..origin/main   # what changed
-git pull
+git rebase origin/main     # replays our patches on top; check each still applies and is still needed
 docker build -t lrclib-rs:$(git rev-parse --short=7 HEAD) . > ../build.log 2>&1
 /srv/lrclib/run-container.sh               # uses the new tag; stop the bulk run first
 docker logs -f lrclib                      # migrations, then the index catch-up
 ```
 Read upstream's `ARCHITECTURE.md` changes first: the server runs **database migrations on
 start**, so a new version can change the DB in place. Rollback:
-`/srv/lrclib/run-container.sh lrclib-rs:05ad859` (if a migration changed the DB, that
-may need the previous dump as well). Remove old images with `docker image rm`.
+`/srv/lrclib/run-container.sh lrclib-rs:0e99268` (if a migration changed the DB, that
+may need the previous dump as well). Never roll back to `05ad859`: it lacks patch 0001. Remove old images with `docker image rm`.
+
+### Our patches
+
+`patches/` holds every change we make to upstream, as `git format-patch` output. They
+are committed in `/srv/lrclib/src` on the server, so the image tag (the short hash of
+`src` HEAD) changes with them.
+
+- **0001: keep the recent-lyrics counter off the source index** (`0e99268`,
+  2026-10-08). A background task counts the lyrics created in the last 10 minutes,
+  every minute. `sqlite_stat1` puts `idx_lyrics_source` at about 2,000 rows per
+  value, but nearly all 38.9M rows are `lrclib`. So SQLite searched by source and
+  looked up every row of the 243 GB file. The count never finished inside the minute
+  and ran back to back. With 0 requests, the idle mirror read ~350 random 4-8 KB
+  pages a second (2.76 TB in 47 h) and grew to 8.4 GB of memory. That pushed
+  Navidrome's database out of the page cache (0.3 GB of 7.8 GB cached), so Navidrome
+  requests took 30-60 s. `+source` makes it search the `created_at` range instead:
+  39 ms. Measured after the fix: 4 MB read in 150 s idle, 51 MB of memory, and a
+  clean `docker stop` (it needed SIGKILL before).
 
 ## How beets uses it
 
@@ -201,9 +233,11 @@ for a later pass with lrcmux and Genius, which uses the normal
 `lyrics.skip_file` (`skips-lyrics.txt`).
 
 ```sh
+docker start lrclib                                     # first: the mirror is stopped by default
 /srv/lrclib/bulk/start-bulk.sh                          # start or resume (as root)
 grep -a Progress /srv/lrclib/bulk/bulk.log | tail -1    # N/M processed, found, rate, time left
 systemctl kill -s INT lyrics-bulk                       # stop cleanly (NOT systemctl stop)
+docker stop -t 30 lrclib                                # once the run has stopped
 ```
 Resuming is just starting again: items with lyrics are no longer selected, misses are in
 the skip file, and items whose tag write had not finished carry `lyrics_write_failed`, so
@@ -230,7 +264,7 @@ writers are the limit now. Details and profiles:
 
 ```sh
 systemctl kill -s INT lyrics-bulk 2>/dev/null; docker rm -f lrclib
-docker image rm lrclib-rs:05ad859
+docker image rm lrclib-rs:05ad859 lrclib-rs:0e99268
 rm -rf /srv/lrclib
 ```
 Then set `lyrics.lrclib.url` back to `https://lrclib.net/api` (or delete it) in the beets

@@ -17,8 +17,8 @@ chmod +x /opt/autotag/*.sh
 SP=$(python -c 'import site; print(site.getsitepackages()[0])')
 mkdir -p "$SP/beets"
 cp /drive/fake_beets.py "$SP/beets/__init__.py"
-cp /drive/docker /drive/rclone /usr/local/bin/
-chmod +x /usr/local/bin/docker /usr/local/bin/rclone
+cp /drive/docker /drive/rclone /drive/curl /usr/local/bin/
+chmod +x /usr/local/bin/docker /usr/local/bin/rclone /usr/local/bin/curl
 python - <<'PY'
 import sqlite3
 con = sqlite3.connect("/home/debian/beets/library.db")

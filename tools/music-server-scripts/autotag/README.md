@@ -27,7 +27,7 @@ Everything here runs on the music server, as root, out of
 | `systemd/autotag.service` | Oneshot unit: runs the gate, then `autotag.sh`. |
 | `systemd/autotag.timer` | Starts the service every 15 minutes. |
 | `systemd/autotag.default` | Settings, installed as `/etc/default/autotag`. All three scripts read it. |
-| `test-drive/` | A container harness that drives the real scripts with stub `beet`/`docker`/`rclone` ([Testing](#testing)). |
+| `test-drive/` | A container harness that drives the real scripts with stub `beet`/`docker`/`rclone`/`curl` ([Testing](#testing)). |
 
 The unit tests for `lyrics-gate.py` are in `tests/test_autotag_lyrics_gate.py`. The
 beets plugins the import uses (`discard_weak`, `beettiming`, `indexedpaths`, the
@@ -242,6 +242,26 @@ kept apart from the configured `lyrics.skip_file` on purpose: a later pass with
 other sources (lrcmux, Genius) that uses the configured one still tries those
 tracks. `failed` tracks never go into a skip file.
 
+### The lrclib mirror is started for the step
+
+beets asks the local lrclib mirror (`tools/lrclib-server`) first. The mirror stays
+stopped between runs, so its 243 GB database is not read while nobody needs it. The
+step starts the `lrclib` container, waits until its search answers 200 (a few
+seconds; at most `AUTOTAG_LRCLIB_READY_SEC`, 300), runs `beet lyrics`, and stops it
+again (`docker stop -t 30`). With lyrics owed, a run starts it twice: once for the
+catch-up, once after the import.
+
+- **Already running** (a bulk run, a manual `docker start lrclib`): the step uses it
+  and leaves it running.
+- **It won't start or answer:** the step fails like any other lyrics failure. The
+  ids stay owed and imports are blocked ([What a failure blocks](#what-a-failure-blocks-and-how-it-clears)).
+- **The marker** `/var/lib/autotag/lrclib-started` exists while a container that
+  autotag started may still be running. A run that is killed during the step leaves
+  it behind, and the next run stops the container before it does anything else.
+  A container you started by hand while the marker exists gets stopped too.
+- `LRCLIB_CONTAINER=""` in `autotag.sh` turns this off (for a beets config without
+  the mirror).
+
 ### Turning it off
 
 `LYRICS_STEP=0` in `autotag.sh` turns off the step, the tracking and the blocking.
@@ -334,6 +354,8 @@ applies from the next tick without a daemon-reload. Keep it plain `KEY=value`.
 | `AUTOTAG_LYRICS_WINDOW_FILE` | `/var/lib/autotag/lyrics-window` | all | import window not yet turned into ids |
 | `AUTOTAG_LYRICS_PENDING_FILE` | `/var/lib/autotag/lyrics-pending-ids` | all | item ids whose lyrics are owed |
 | `AUTOTAG_NAVIDROME_PENDING_FILE` | `/var/lib/autotag/navidrome-pending` | autotag.sh, ctl | exists while Navidrome owes a scan |
+| `AUTOTAG_LRCLIB_STARTED_FILE` | `/var/lib/autotag/lrclib-started` | autotag.sh | exists while an lrclib that autotag started may be running |
+| `AUTOTAG_LRCLIB_READY_SEC` | 300 | autotag.sh | how long the lyrics step waits for lrclib's search to answer 200 |
 
 ### In `autotag.sh`
 
@@ -353,6 +375,7 @@ The `Configuration` block at the top of the script. These change rarely:
 | `LYRICS_SKIP_FILE` | `$BEETS_DIR/skips-lyrics-import.txt` | the import pass's own skip file |
 | `LYRICS_MAX_FAILED_PCT`, `LYRICS_MIN_ITEMS`, `LYRICS_MAX_SOURCE_STREAK` | 20, 10, 5 | when the lyrics step fails |
 | `SEEKR_CONTAINER`, `NAVIDROME_CONTAINER` | `collection-agent`, `navidrome` | containers to scan |
+| `LRCLIB_CONTAINER`, `LRCLIB_URL` | `lrclib`, `http://127.0.0.1:3300` | the lyrics mirror the lyrics step starts and stops; `""` = leave it alone ([The lrclib mirror](#the-lrclib-mirror-is-started-for-the-step)) |
 | `KEEP_LOGS_DAYS` | 30 | prune run logs and lyrics logs after this |
 | `FIX_OWNERSHIP`, `PRUNE_EMPTY_DIRS` | 1, 1 | chown the inbox; delete its empty folders after the import |
 
@@ -457,8 +480,8 @@ Unit tests for `lyrics-gate.py`, from the repo root:
     .venv/Scripts/python.exe -m pytest -q tests/test_autotag_lyrics_gate.py
 
 The container drive runs the real `autotag.sh`, `autotag-gate.sh` and
-`autotag-ctl.sh` in a throwaway `python:3.14-slim` container. `beet`, `docker` and
-`rclone` are stubs, and `beets` is a fake module, so nothing outside the container
+`autotag-ctl.sh` in a throwaway `python:3.14-slim` container. `beet`, `docker`,
+`rclone` and `curl` are stubs, and `beets` is a fake module, so nothing outside the container
 is touched. It needs Docker:
 
     bash tools/music-server-scripts/autotag/test-drive/run.sh
@@ -472,7 +495,10 @@ folders); a dry run with lyrics owed; a crashing query helper (the owed ids stay
 a small import whose tracks all fail on one source (blocked); a catch-up that
 passes followed by a failed scrub (Navidrome's scan stays owed, and the next run
 does it); more than 500 id ranges (split across several `beet lyrics` calls, each
-id asked).
+id asked); lrclib stopped (started, ready, lyrics, stopped, in that order); lrclib
+already running (left running); lrclib never answering or not starting (blocked,
+stopped again); a killed run's lrclib (stopped by the next run); a run refused by
+the lock (leaves lrclib alone).
 It ends with `ALL PASS` or `SOME FAILED`.
 
 What it cannot cover: real beets and real lyrics sources, systemd itself (the

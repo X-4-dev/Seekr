@@ -114,6 +114,18 @@ ABORT_ON_SCRUB_FAILURE=1    # 0 = tag and import anyway if the scrub errors
 SEEKR_CONTAINER="collection-agent"
 NAVIDROME_CONTAINER="navidrome"
 
+# The local lrclib mirror (tools/lrclib-server) stays stopped between runs, so
+# its 243 GB database is not read while nobody needs it. The lyrics step
+# starts it, waits until search answers 200, and stops it again afterwards.
+# A container that was already running (a bulk run, a manual start) is left
+# running. The marker file records that autotag started it, so a run that
+# was killed before it could stop it gets stopped by the next run. Set
+# LRCLIB_CONTAINER="" when beets does not use the mirror.
+LRCLIB_CONTAINER="lrclib"
+LRCLIB_URL="http://127.0.0.1:3300"     # must match lyrics.lrclib.url in the beets config
+LRCLIB_READY_SEC="${AUTOTAG_LRCLIB_READY_SEC:-300}"
+LRCLIB_STARTED_FILE="${AUTOTAG_LRCLIB_STARTED_FILE:-/var/lib/autotag/lrclib-started}"
+
 GENRE_LIMIT=5
 
 # Hard ceilings, as a backstop to the socket timeout in the venv's
@@ -235,6 +247,9 @@ summarise() {
         say "Timings:"
         for row in "${TIMINGS[@]}"; do say "  $row"; done
     fi
+    # Only a run that started lrclib stops it here: a run refused by the
+    # lock must not stop the mirror under the run that holds it.
+    if (( LRCLIB_TOUCHED )); then lrclib_down; fi
     say "Started $START_TIME, finished $(ts), total $(hms "$SECONDS")"
     if [[ -e "$HOLD_FILE" ]]; then
         say "Timer STOPPED since $(head -n 1 -- "$HOLD_FILE" 2>/dev/null) - no new run starts until autotag-ctl.sh start"
@@ -253,6 +268,7 @@ summarise() {
     fi
 }
 TEE_PID=""
+LRCLIB_TOUCHED=0
 trap summarise EXIT
 
 on_error() {
@@ -291,6 +307,11 @@ if (( LYRICS_STEP )); then
     [[ -r "$LYRICS_GATE" ]] || die "missing or not readable: $LYRICS_GATE"
     [[ "$LYRICS_THREADS" =~ ^[1-9][0-9]*$ ]] ||
         die "LYRICS_THREADS must be at least 1, got '$LYRICS_THREADS'"
+    if [[ -n "$LRCLIB_CONTAINER" ]]; then
+        command -v curl >/dev/null || die "curl is not in PATH"
+        [[ "$LRCLIB_READY_SEC" =~ ^[1-9][0-9]*$ ]] ||
+            die "AUTOTAG_LRCLIB_READY_SEC must be whole seconds, at least 1, got '$LRCLIB_READY_SEC'"
+    fi
 fi
 
 # One run at a time - two concurrent beets imports will fight over the db.
@@ -597,7 +618,7 @@ lyrics_collect_window() {
 # $LOG_DIR/lyrics-<run>-<label>.tsv.
 lyrics_fetch() {
     [[ -s "$LYRICS_PENDING_FILE" ]] || return 0
-    local count rc=0 t0=$SECONDS query=() terms item_log batches batch
+    local count rc=0
     count="$(grep -c . -- "$LYRICS_PENDING_FILE" || true)"
     if (( DRY_RUN )); then
         log "[dry run] would fetch lyrics for $count item(s) in $LYRICS_PENDING_FILE"
@@ -610,6 +631,65 @@ lyrics_fetch() {
         rm -f -- "$LYRICS_PENDING_FILE"
         return 0
     fi
+    lrclib_up || return 1
+    lyrics_fetch_batches "$1" || rc=$?
+    lrclib_down
+    return "$rc"
+}
+
+# lrclib_up - make sure the lrclib mirror is running and answering search.
+# Starts it (and writes the marker) when it is stopped; leaves one that was
+# already running alone. Returns 1 when it cannot be started or does not
+# answer within LRCLIB_READY_SEC (search answers 500 while its index builds).
+lrclib_up() {
+    [[ -n "$LRCLIB_CONTAINER" ]] || return 0
+    local t0=$SECONDS code deadline
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$LRCLIB_CONTAINER" 2>/dev/null || true)" == "true" ]]; then
+        [[ -e "$LRCLIB_STARTED_FILE" ]] ||
+            log "$LRCLIB_CONTAINER is already running - it stays running after the lyrics step"
+    else
+        # Marker first: a run killed right after the start still gets its
+        # container stopped by the next run.
+        install -d -m 0755 "$(dirname -- "$LRCLIB_STARTED_FILE")"
+        : > "$LRCLIB_STARTED_FILE"
+        LRCLIB_TOUCHED=1
+        log "Starting $LRCLIB_CONTAINER for the lyrics step ..."
+        if ! docker start "$LRCLIB_CONTAINER" > /dev/null; then
+            warn "could not start $LRCLIB_CONTAINER - the ids stay owed"
+            return 1
+        fi
+    fi
+    deadline=$(( SECONDS + LRCLIB_READY_SEC ))
+    while :; do
+        code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+            "$LRCLIB_URL/api/search?q=autotag" || true)"
+        [[ "$code" == 200 ]] && break
+        if (( SECONDS >= deadline )); then
+            warn "$LRCLIB_CONTAINER search did not answer 200 within ${LRCLIB_READY_SEC}s (last: HTTP $code) - the ids stay owed"
+            return 1
+        fi
+        sleep 2
+    done
+    took "$LRCLIB_CONTAINER start" "$t0"
+}
+
+# lrclib_down - stop the lrclib mirror if autotag started it (the marker
+# exists). A failed stop keeps the marker, so the next run tries again.
+lrclib_down() {
+    [[ -n "$LRCLIB_CONTAINER" && -e "$LRCLIB_STARTED_FILE" ]] || return 0
+    log "Stopping $LRCLIB_CONTAINER ..."
+    if docker stop -t 30 "$LRCLIB_CONTAINER" > /dev/null; then
+        rm -f -- "$LRCLIB_STARTED_FILE"
+    else
+        warn "could not stop $LRCLIB_CONTAINER - the next run tries again"
+    fi
+}
+
+# lyrics_fetch_batches <label> - the beet lyrics calls and the gate check of
+# lyrics_fetch, with lrclib already up. Same return codes.
+lyrics_fetch_batches() {
+    local count rc=0 t0=$SECONDS query=() terms item_log batches batch
+    count="$(grep -c . -- "$LYRICS_PENDING_FILE" || true)"
     # One `beet lyrics` per batch of id ranges (lyrics-gate.py MAX_RANGES):
     # beets turns the query's ORs into one SQL expression, and SQLite
     # refuses one nested deeper than 1000. Usually a single batch.
@@ -824,6 +904,13 @@ scan() {
 # --- Work -----------------------------------------------------------------
 (( DRY_RUN )) && log "DRY RUN - no files or libraries will be modified"
 log "Run started at $START_TIME"
+
+# A run killed during its lyrics step left lrclib running: stop it now. The
+# lyrics step below starts it again if this run fetches any.
+if (( ! DRY_RUN )) && [[ -n "$LRCLIB_CONTAINER" && -e "$LRCLIB_STARTED_FILE" ]]; then
+    LRCLIB_TOUCHED=1
+    lrclib_down
+fi
 
 # Lyrics an earlier run still owes come first: until they pass, nothing new
 # is imported. Their tracks were imported and never shown to Navidrome (the
