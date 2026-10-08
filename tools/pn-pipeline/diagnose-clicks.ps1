@@ -163,6 +163,13 @@ public class PnClickProbe {
         Say "  pid               : $($win.Process.Id)"
         Say "  window rect       : L=$($geo.Left) T=$($geo.Top) R=$($geo.Right) B=$($geo.Bottom)  ($($geo.Width)x$($geo.Height) px)"
         Say ("  DPI scale         : {0}  ->  window is {1:N0} x {2:N0} DIP" -f $geo.Scale, ($geo.Width / $geo.Scale), ($geo.Height / $geo.Scale))
+        # The click scale is the MONITOR's (Resolve-PnClickScale). Both readings, because a
+        # window that disagrees with its monitor is exactly what broke the clicks on 10-08.
+        $dpiNote = ''
+        if ($geo.MonitorDpi -gt 0 -and $geo.WindowDpi -gt 0 -and $geo.MonitorDpi -ne $geo.WindowDpi) {
+            $dpiNote = '   (differ: the clicks use the monitor''s)'
+        }
+        Say "  DPI monitor/window: $($geo.MonitorDpi) / $($geo.WindowDpi)$dpiNote"
         Say "  minimised         : $([PnClickProbe]::IsIconic($win.Handle))"
         Say "  maximised         : $([PnClickProbe]::IsZoomed($win.Handle))"
         # Informational, not a verdict. This probe never brings Platinum Notes forward -- the

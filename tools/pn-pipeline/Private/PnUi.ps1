@@ -19,6 +19,8 @@ public class PnUi {
     [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int v);
     [DllImport("shcore.dll")] public static extern int GetProcessDpiAwareness(IntPtr h, out int v);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+    // The click scale comes from the MONITOR, not the window -- see Resolve-PnClickScale.
+    [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr m, int type, out uint x, out uint y);
 
     // --- windows -----------------------------------------------------------
     public delegate bool EnumProc(IntPtr h, IntPtr l);
@@ -211,15 +213,48 @@ function Get-PnWindowGeometry {
     $r = New-Object PnUi+RECT
     [void][PnUi]::GetWindowRect($Handle, [ref]$r)
 
-    $dpi = 96
-    try { $dpi = [PnUi]::GetDpiForWindow($Handle) } catch { }
-    if ($dpi -le 0) { $dpi = 96 }
+    $windowDpi = 0
+    try { $windowDpi = [int][PnUi]::GetDpiForWindow($Handle) } catch { }
+
+    # MONITOR_DEFAULTTONEAREST = 2, MDT_EFFECTIVE_DPI = 0. 0 = could not be read.
+    $monitorDpi = 0
+    try {
+        $m = [PnUi]::MonitorFromWindow($Handle, 2)
+        $dx = [uint32]0; $dy = [uint32]0
+        if ($m -ne [IntPtr]::Zero -and [PnUi]::GetDpiForMonitor($m, 0, [ref]$dx, [ref]$dy) -eq 0) { $monitorDpi = [int]$dx }
+    } catch { }
 
     return [PSCustomObject]@{
         Left = $r.L; Top = $r.T; Right = $r.R; Bottom = $r.B
         Width = ($r.R - $r.L); Height = ($r.B - $r.T)
-        Scale = ($dpi / 96.0)
+        Scale = (Resolve-PnClickScale -MonitorDpi $monitorDpi -WindowDpi $windowDpi)
+        # Both raw readings, for diagnose-clicks.ps1: when they differ, Scale is the monitor's.
+        MonitorDpi = $monitorDpi; WindowDpi = $windowDpi
     }
+}
+
+function Resolve-PnClickScale {
+    <#
+        The factor that turns the DIP click offsets into physical pixels: the DPI of the
+        MONITOR Platinum Notes is shown on, over 96. The window's own DPI only when the
+        monitor's cannot be read, and 1.0 when neither can.
+
+        WHY NOT THE WINDOW'S DPI (2026-10-08, WIN-21GIN19L4E0). MEASURED: at the 1024x768
+        console, at 100%, GetDpiForWindow said 144 for Platinum Notes, while the click
+        probe's screenshot had both buttons exactly at the offsets times 1.0. The 1.5 put
+        ADD FOLDER on the empty queue below the button and START beside OPEN OUTPUT
+        FOLDER; every handover in that session missed. PROBABLE MECHANISM (not measured):
+        PN is not per-monitor DPI aware, so its window reports the session's SYSTEM DPI,
+        fixed when the session signed in -- over RDP, from a client at 150% -- and Windows
+        scales the window to whatever monitor it is shown on after tscon. Where window and
+        monitor agree (a session signed in at the console, or a per-monitor-aware PN),
+        this gives the same answer as before.
+    #>
+    [CmdletBinding()]
+    param([int]$MonitorDpi, [int]$WindowDpi)
+    if ($MonitorDpi -gt 0) { return ($MonitorDpi / 96.0) }
+    if ($WindowDpi  -gt 0) { return ($WindowDpi  / 96.0) }
+    return 1.0
 }
 
 function Assert-PnForegroundWindow {

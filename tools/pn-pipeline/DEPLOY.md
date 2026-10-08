@@ -1075,6 +1075,18 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.52.1.** Nothing to do, and no new keys. One fix:
+
+- **The clicks are scaled by the monitor's DPI, not Platinum Notes' window DPI.** On
+  2026-10-08 on WIN-21GIN19L4E0, at the 1024x768 console at 100%, PN's window reported
+  144 DPI (150%). The probable cause is that the session had signed in over RDP from a client at 150%.
+  The buttons were at the offsets times 1.0. Scaling them by 1.5 put ADD FOLDER on the
+  empty queue below the button and START beside OPEN OUTPUT FOLDER, so every handover in
+  that session missed. Where the two agree (a session that signed in at the console), the
+  clicks are unchanged. `diagnose-clicks.ps1` now prints both (`DPI monitor/window`) and
+  says when they differ. After upgrading, run `diagnose-clicks.ps1` and
+  `Test-PnHandover.ps1` at the console (step 11) with nobody connected.
+
 **Upgrading to 2.52.0.** Nothing to do. Two optional keys, both reload live:
 `MaxBatchQuarantines` (default 10) and `FailedMaxAgeHours` (default 72, 0 = off). Changes
 (operator, 2026-10-07):

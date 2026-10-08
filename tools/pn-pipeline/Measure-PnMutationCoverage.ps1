@@ -193,6 +193,9 @@ $AT = Join-Path $mod 'Private\Atomic.ps1'
 # here; Fleet is wholly unreviewed and memory records a defect in every fleet phase.
 $PWK = Join-Path $mod 'Private\PnWorker.ps1'
 $FL  = Join-Path $mod 'Private\Fleet.ps1'
+# The click scale (2.52.1): the monitor's DPI, not the window's. Its own file, ~2s.
+$PUI = Join-Path $mod 'Private\PnUi.ps1'
+$tClickScale = @(Join-Path $mod 'tests\PnClickScale.Tests.ps1')
 
 # Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
 # The 2.45.0 review fixes, and the seam-parity contract that kills the ClaimsLocal /
@@ -309,7 +312,7 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 # undone with git. Keep this list and the $orig list below in step -- an omission from
 # EITHER is silent, and from $orig it also makes every anchor in that file report 0
 # matches, which reads exactly like a mutation that cannot be expressed.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP $SV $LG $AT $PWK $FL $DL 2>$null)
+$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP $SV $LG $AT $PWK $FL $DL $PUI 2>$null)
 if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -324,7 +327,7 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $PT, $PE, $WP, $SV, $LG, $AT, $PWK, $FL, $DL)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $PT, $PE, $WP, $SV, $LG, $AT, $PWK, $FL, $DL, $PUI)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -1088,6 +1091,15 @@ $mutations = @(
                 $e = $e.InnerException
             }'
        To  ='            $e = $e'; Tests=$tAtomic }
+
+    # ---------------------------- PnUi.ps1: the click scale (2026-10-08, 2.52.1)
+    # The 10-08 defect: PN's window said 144 DPI on a 96 DPI console and both clicks missed.
+    @{ F=$PUI; N='clicks: the scale ignores the monitor and takes the window DPI'
+       From='    if ($MonitorDpi -gt 0) { return ($MonitorDpi / 96.0) }'
+       To  ='    if ($false) { return ($MonitorDpi / 96.0) }'; Tests=$tClickScale }
+    @{ F=$PUI; N='clicks: an unreadable DPI scales by 0 instead of 1'
+       From='    return 1.0'
+       To  ='    return 0.0'; Tests=$tClickScale }
 
     # ---------------------------- PnWorker.ps1: the Platinum Notes boundary (2026-09-22)
     # §11e ranks this second for "where the next defect is": the most timing-dependent
