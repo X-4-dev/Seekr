@@ -1,0 +1,15 @@
+# CrowdSec acquisition for seekr's PUBLIC Caddy site.
+# Install: copy to /etc/crowdsec/acquis.d/seekr.yaml, then
+#   cscli collections install crowdsecurity/caddy
+#   systemctl reload crowdsec
+#
+# Only the public log. The private site's log
+# (/var/log/caddy/seekr-private-access.log) is deliberately NOT acquired:
+# Tailscale ACLs gate that site, its clients are trusted admins and users, and
+# an admin's Library polling would eventually trip the stock crawl scenario
+# and ban a tailnet address -- locking an admin out to stop nobody.
+filenames:
+  - /var/log/caddy/seekr-access.log
+labels:
+  # Routes the lines to crowdsecurity/caddy-logs (from the caddy collection).
+  type: caddy

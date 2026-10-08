@@ -1804,9 +1804,10 @@ seekr speaks plain HTTP and expects a reverse proxy to handle HTTPS — its sess
 
 - Automatic Let's Encrypt certificates and HTTP→HTTPS redirect.
 - A hardened response-header set: HSTS, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, a tuned `Referrer-Policy` / `Permissions-Policy`, and a **Content-Security-Policy** matched to the current templates (the CSP comments explain each relaxation and how to tighten it).
-- A JSON access log carrying the real client IP, ready for a log-watching CrowdSec setup.
+- A JSON access log carrying the real client IP, read by the CrowdSec config in [`crowdsec/`](crowdsec/README.md).
+- A second, tailnet-only site for the private listener (see [§5](#5-public-listener-only-downloaders-from-the-internet)).
 
-Before use, edit the two placeholders — the domain (`seekr.example.com`) and the ACME `email`. Point `reverse_proxy` at the seekr container (`seekr:8000` on a shared Docker network, or `127.0.0.1:8000` if you publish seekr on the host loopback). **Do not also publish seekr's `8000` on a public interface** — only the proxy should be reachable from the internet. Caddy is one option; any TLS-terminating proxy (nginx, Traefik, HAProxy) works as long as it forwards to seekr's HTTP port.
+Before use, edit the placeholders listed at the top of the file: public domain, ACME `email`, the host's public and Tailscale addresses, and the private (tailnet) name. The file has two sites, public → `127.0.0.1:8080` (`SEEKR_PUBLIC_PORT`) and private → `127.0.0.1:8000`, and expects Caddy on the host or on Docker `network_mode: host`. For a public-only deployment, delete the private site, drop the public site's `bind`, and point it at `8000`. **Do not publish seekr's ports on a public interface**; only the proxy should be reachable from the internet. Caddy is one option; any TLS-terminating proxy (nginx, Traefik, HAProxy) works as long as it forwards to the right seekr port (see [§5](#5-public-listener-only-downloaders-from-the-internet)).
 
 ### 2. Authenticate the JSON API
 
@@ -1823,7 +1824,26 @@ The browser UI is opt-in via **`SEEKR_UI_PASSWORD`**, which seeds the bootstrap 
 - **Cookies are `Secure` by default.** Only set `SEEKR_INSECURE_COOKIES=1` for local plain-HTTP testing — never on a network-exposed instance.
 - **Session lifetime** is 7 days; shorten it with `SEEKR_SESSION_MAX_AGE` (seconds) on shared or higher-risk deployments. The signing secret is auto-generated and persisted next to the DB (`.seekr_session_secret`); set `SEEKR_SESSION_SECRET` only to control it.
 - **Live revocation.** Sessions are revalidated against the user table on every request, so deleting a user, changing a role, or resetting a password takes effect on that user's next request — not at cookie expiry.
-- **Failed logins are throttled in-app**: 5 attempts per username and 50 across all usernames per 5-minute sliding window, after which `/login` returns `429` until the window drains. This bounds online password guessing and the CPU an attacker can burn (each unthrottled failure costs a full PBKDF2 verification). It can't ban the offending IP — the app can't trust client IPs behind a proxy — so pair it with an **edge ban**: the `Caddyfile`'s access log is set up for a CrowdSec scenario on repeated `401`s to `POST /login`.
+- **Failed logins are throttled in-app**: 5 attempts per username and 50 across all usernames per 5-minute sliding window, after which `/login` returns `429` until the window drains. This bounds online password guessing and the CPU an attacker can burn (each unthrottled failure costs a full PBKDF2 verification). It can't ban the offending IP — the app can't trust client IPs behind a proxy — so pair it with an **edge ban**: the `Caddyfile`'s public access log feeds the CrowdSec scenario in [`crowdsec/`](crowdsec/README.md), which bans repeated failed `POST /login` on the public site.
+
+### 5. Public listener: only downloaders from the internet
+
+To serve the internet *and* a private network (e.g. a Tailscale tailnet) from one instance while keeping admins and users private, set **`SEEKR_PUBLIC_PORT`** (e.g. `8080`). The container then listens on two ports:
+
+| Port | Who reaches it | What it allows |
+|---|---|---|
+| `8000` (private) | the tailnet, Soularr, collection agents | everything, as before: every role, `X-API-Key` |
+| `SEEKR_PUBLIC_PORT` | **only** the internet-facing proxy | **downloader sessions only**; no API key, no open API |
+
+On the public port, an admin or user who enters the right password gets the same generic "Incorrect username or password", so the page never confirms a privileged password; the log records the real reason. A session cookie minted on the tailnet and replayed through the public edge is dropped on every request, not just at login. A downloader who is promoted loses their public session on their next request. Failed public logins have their own throttle, so a password spray from the internet can't lock tailnet admins out of signing in.
+
+The listener is identified by the **local port** the connection arrived on, never by client IP or headers: behind Docker every client shows up as the bridge gateway. So the restriction is only as good as the routing. Point the public proxy at `SEEKR_PUBLIC_PORT` and **only** there, and make sure `8000` can't be reached from the internet (publish it on loopback or the tailnet address only). A malformed `SEEKR_PUBLIC_PORT` refuses to boot.
+
+The bundled `Caddyfile` is set up for this split. Its **public** site serves the internet from `127.0.0.1:8080`, and its **private** site serves the tailnet from `127.0.0.1:8000`. The private site's name can be resolved only by the tailnet's private DNS, but DNS is not the barrier: anyone can send that hostname to the public IP. The private site is protected by binding it to the Tailscale address only, plus a `remote_ip` guard that drops non-tailnet clients. Both were verified with a live Caddy: the private name sent to the public IP never reaches the upstream, and a non-tailnet source sent to the tailnet IP is dropped. That needs Caddy to see the host's interfaces, so run it on the host or with Docker `network_mode: host`. CrowdSec reads only the public site's log ([`crowdsec/README.md`](crowdsec/README.md) explains why).
+
+If the private name's **public** DNS belongs to someone else's live site:
+- **Certificates:** Let's Encrypt can't issue a certificate for it. Use `tls internal` and install Caddy's root on every tailnet device, or use DNS-01 if you control that domain's DNS.
+- **Lapsed overrides:** any device where the tailnet DNS override lapses resolves the name to the real site. That happens with Tailscale off, or with the browser's own Secure DNS / DNS-over-HTTPS bypassing the system resolver. The browser then shows that site with a valid certificate and sends it seekr's session cookie for that hostname. The cookie is useless off the tailnet, because the private listener is unreachable and the public one drops admin sessions. But a user who doesn't notice may type their seekr password into someone else's page. A name under a domain you own avoids both problems.
 
 ### Pre-exposure checklist
 
@@ -1833,6 +1853,7 @@ The browser UI is opt-in via **`SEEKR_UI_PASSWORD`**, which seeds the bootstrap 
 - [ ] `SEEKR_INSECURE_COOKIES` unset (cookies stay `Secure`).
 - [ ] A strong `SEEKR_UI_PASSWORD`, and the `admin` password rotated if it was ever set to something weak.
 - [ ] `./data` writable by UID 1000 (the container's user) so the DB and art cache persist.
+- [ ] Serving both the internet and a tailnet? `SEEKR_PUBLIC_PORT` set, the public proxy pointed at it (not `8000`), and `8000` unreachable from the internet. Then sign in publicly as an admin and confirm it's refused.
 
 ---
 
@@ -1974,8 +1995,10 @@ There's no separate config to back up — settings live in environment variables
 ├── Dockerfile            # Multi-stage Alpine build, non-root user, tini PID 1
 ├── docker-compose.yaml   # Single-service compose with /data volume + healthcheck
 ├── Caddyfile             # Example TLS-terminating reverse proxy (HTTPS, security
-│                         #   headers/CSP, JSON access log for CrowdSec). Edit the
-│                         #   domain + ACME email before use. See Deployment & security.
+│                         #   headers/CSP, JSON access log for CrowdSec). Public +
+│                         #   tailnet-only sites; edit the placeholders before use.
+├── crowdsec/             # CrowdSec acquisition + login-bruteforce scenario
+│                         #   for the public Caddy site. See crowdsec/README.md.
 ├── build_seekr.sh        # Build & push to a private registry
 ├── env.example           # Annotated env-var template
 ├── requirements.txt      # Server runtime dependencies

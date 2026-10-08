@@ -24,10 +24,12 @@ from pathlib import Path
 
 _REPO = Path(__file__).resolve().parent.parent
 
-#: Modules each image actually starts from. The server runs `main:app` under
-#: uvicorn; the collection agent runs `collection_agent:app`.
+#: Modules each image actually starts from. The server's CMD is `python
+#: serve.py`, which hands uvicorn `main:app` as a string (invisible to the
+#: import walk, so main.py is listed too); the collection agent runs
+#: `collection_agent:app`.
 ENTRYPOINTS = {
-    "server": ["main.py"],
+    "server": ["serve.py", "main.py"],
     "agent": ["collection_agent.py"],
 }
 

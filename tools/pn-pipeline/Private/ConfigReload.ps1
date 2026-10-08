@@ -28,7 +28,7 @@ $script:PnLiveConfigKeys = @(
     'NtfyUrl', 'NtfyTimeoutSeconds', 'SummaryTime', 'LogRetentionDays',
     'DiskMarginGB', 'OutputSizeRatio',
     'StallTimeoutSeconds', 'PnBatchCeilingHours', 'DrainWaitMinutes', 'HeartbeatStaleMinutes',
-    'HandoverRetrySeconds', 'HandoverRetryMinutes', 'MaxHandoverLadders',
+    'HandoverRetrySeconds', 'HandoverRetryMinutes', 'MaxHandoverLadders', 'MaxBatchQuarantines', 'FailedMaxAgeHours',
     'ClaimReleaseMinutes', 'StackFailedRetentionDays', 'SourceDownCedeMinutes', 'PullCoolOffHours',
     'SeekrApiKey', 'SeekrTimeoutSeconds'
 )

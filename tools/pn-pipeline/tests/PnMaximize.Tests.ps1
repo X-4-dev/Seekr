@@ -64,6 +64,94 @@ Describe 'Assert-PnWindowMaximized' {
     }
 }
 
+Describe 'Assert-PnWindowMaximized: zoomed is not the same as filling the screen' {
+    # 2026-10-07: PN reported IsZoomed with a settled rect smaller than the screen, and the
+    # operator had to maximise it twice by hand. Every ADD FOLDER click missed for three days.
+
+    It 'restores and maximises again when a zoomed window settles short of the work area' {
+        $r = InModuleScope PnPipeline {
+            $script:maxCalls = 0; $script:restores = 0
+            Assert-PnWindowMaximized `
+                -IsZoomed { $script:maxCalls -gt 0 } `
+                -Maximize { $script:maxCalls++ } `
+                -Restore  { $script:restores++ } `
+                -GetRect  { if ($script:maxCalls -ge 2) { '-8,-8,1032,744' } else { '-8,-8,700,500' } } `
+                -GetArea  { '0,0,1024,738' } `
+                -Sleep    { }
+        }
+        $r.Maximized | Should -BeTrue
+        $r.Cycles | Should -Be 2
+        InModuleScope PnPipeline { $script:restores } | Should -Be 1
+    }
+
+    It 'does not trust an ALREADY-zoomed window that is short: restores it first' {
+        # The old early return accepted IsZoomed and never looked at the size.
+        $r = InModuleScope PnPipeline {
+            $script:maxCalls = 0; $script:order = New-Object System.Collections.ArrayList
+            Assert-PnWindowMaximized `
+                -IsZoomed { $true } `
+                -Maximize { $script:maxCalls++; [void]$script:order.Add('max') } `
+                -Restore  { [void]$script:order.Add('restore') } `
+                -GetRect  { if ($script:maxCalls -ge 1) { '-8,-8,1032,744' } else { '0,0,640,480' } } `
+                -GetArea  { '0,0,1024,738' } `
+                -Sleep    { }
+        }
+        $r.Maximized | Should -BeTrue
+        $r.Changed | Should -BeTrue
+        InModuleScope PnPipeline { @($script:order)[0..1] } | Should -Be @('restore', 'max')
+    }
+
+    It 'gives up after MaxCycles and reports NOT maximised, with the rect and area' {
+        $r = InModuleScope PnPipeline {
+            $script:maxCalls = 0
+            Assert-PnWindowMaximized -IsZoomed { $script:maxCalls -gt 0 } -Maximize { $script:maxCalls++ } `
+                -GetRect { '0,0,700,500' } -GetArea { '0,0,1024,738' } -Sleep { } -MaxCycles 3
+        }
+        $r.Maximized | Should -BeFalse
+        $r.Cycles | Should -Be 3
+        $r.Rect | Should -Be '0,0,700,500'
+        $r.Area | Should -Be '0,0,1024,738'
+        InModuleScope PnPipeline { $script:maxCalls } | Should -Be 3
+    }
+
+    It 'leaves a zoomed window that fills the screen alone' {
+        $r = InModuleScope PnPipeline {
+            $script:calls = 0
+            Assert-PnWindowMaximized -IsZoomed { $true } -Maximize { $script:calls++ } -Restore { $script:calls++ } `
+                -GetRect { '-8,-8,1032,744' } -GetArea { '0,0,1024,738' } -Sleep { }
+        }
+        $r.Maximized | Should -BeTrue
+        $r.Changed | Should -BeFalse
+        InModuleScope PnPipeline { $script:calls } | Should -Be 0
+    }
+}
+
+Describe 'Test-PnRectFillsArea' {
+    It 'accepts a frame overhang on every side'      { InModuleScope PnPipeline { Test-PnRectFillsArea -Rect '-8,-8,1032,744' -Area '0,0,1024,738' } | Should -BeTrue }
+    It 'accepts a window exactly on the work area'   { InModuleScope PnPipeline { Test-PnRectFillsArea -Rect '0,0,1024,738' -Area '0,0,1024,738' } | Should -BeTrue }
+    It 'rejects a window short on the right'         { InModuleScope PnPipeline { Test-PnRectFillsArea -Rect '-8,-8,900,744' -Area '0,0,1024,738' } | Should -BeFalse }
+    It 'rejects a window short at the bottom'        { InModuleScope PnPipeline { Test-PnRectFillsArea -Rect '-8,-8,1032,600' -Area '0,0,1024,738' } | Should -BeFalse }
+    It 'rejects a window inset from the top left'    { InModuleScope PnPipeline { Test-PnRectFillsArea -Rect '100,80,1032,744' -Area '0,0,1024,738' } | Should -BeFalse }
+    It 'works on a second monitor to the right'      { InModuleScope PnPipeline { Test-PnRectFillsArea -Rect '1912,-8,3848,1048' -Area '1920,0,3840,1040' } | Should -BeTrue }
+    It 'passes when the work area is unknown'        { InModuleScope PnPipeline { Test-PnRectFillsArea -Rect '0,0,10,10' -Area '' } | Should -BeTrue }
+    It 'fails an unreadable rect against a known area' { InModuleScope PnPipeline { Test-PnRectFillsArea -Rect '' -Area '0,0,1024,738' } | Should -BeFalse }
+}
+
+Describe 'The maximise log line says where the window actually was' {
+    It 'WARN names the window rect, the work area and the cycles' {
+        $msg = InModuleScope PnPipeline {
+            Mock Set-PnMaximized { [PSCustomObject]@{ Maximized = $false; Changed = $true; WaitedMs = 1200; Cycles = 3; Rect = '0,0,700,500'; Area = '0,0,1024,738' } }
+            Mock Write-PnLog { $script:logged = $Message }
+            $script:logged = ''
+            Invoke-PnEnsureMaximized -Handle ([IntPtr]42) -Config @{ LogDir = $TestDrive } -Button 'ADD FOLDER'
+            $script:logged
+        }
+        $msg | Should -Match 'fill the screen'
+        $msg | Should -Match 'window 0,0,700,500, screen work area 0,0,1024,738'
+        $msg | Should -Match '3 maximise cycles'
+    }
+}
+
 Describe 'The clicks read the window only after it is maximised' {
     BeforeEach {
         InModuleScope PnPipeline {

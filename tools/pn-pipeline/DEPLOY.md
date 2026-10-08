@@ -1075,6 +1075,49 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.52.0.** Nothing to do. Two optional keys, both reload live:
+`MaxBatchQuarantines` (default 10) and `FailedMaxAgeHours` (default 72, 0 = off). Changes
+(operator, 2026-10-07):
+
+- **A Platinum Notes outage stops the pipeline and touches nothing.** When PN cannot be
+  driven ("pn control failed") or keeps vanishing, the batch stays staged and the watcher
+  stops. Nothing is copied to `failed\` and no album spends a retry, however many handover
+  ladders pass. Before this, MaxHandoverLadders quarantined the whole batch: 466 albums on
+  10-05 and 620 on 10-07 (74 GB copied to `failed\` until C: filled).
+- **More than a few albums is a pipeline failure.** If Process, Collect or Ship would
+  quarantine more than `MaxBatchQuarantines` albums from one batch, it stops instead, and
+  the albums stay in `PnInputDir` / `PnOutputDir`. So does a WHOLE batch failing at once
+  when it holds more than two albums, whatever `MaxBatchQuarantines` says. A destination
+  that refuses the whole batch leaves it in the outbox, and the first pass that ships
+  anything carries on. One or two albums are still quarantined, retried and deleted as
+  before.
+- **`failed\` entries are deleted after `FailedMaxAgeHours`** even with a retry left, but
+  only when the batch just retired took no retry albums, which means nothing is picking
+  them up. While the retry source is still working through a backlog, age deletes nothing.
+- **`retry -Batch` on a batch not yet collected** returns albums the Process phase
+  quarantined to pending when their staged input is still whole. It also removes their
+  `failed\` copy and takes back the outage's strike. A batch Collect stopped is rewound to
+  Process. First, the outputs of the albums Collect found short or still open are deleted,
+  so a half-written file cannot survive the re-run. If PN still holds one, the command
+  refuses and says to close PN. PN then masters those albums again from the inbox. **For batch `2026-10-07T123953`:**
+  stop the watcher, deploy, check PN with `Test-PnHandover.ps1`, then
+  `pn-pipeline.ps1 retry -Batch '2026-10-07T123953'` and start. Its 619 albums come back
+  from `C:\pn\in`. The MAX_PATH album stays quarantined. The copy of `failed\` moved off
+  the box can be deleted once the batch ships.
+
+**Upgrading to 2.51.1.** Nothing to do, and no new keys. One fix:
+
+- **"Maximised" now means it fills the screen.** Before a click, Platinum Notes counted as
+  maximised once Windows said it was zoomed and its size had stopped changing, but PN can
+  report zoomed at less than full size. From 2026-10-05 to 10-07 on WIN-21GIN19L4E0 every
+  ADD FOLDER click missed after "maximised it (400 ms)". The only handovers that worked
+  were the ones where the operator maximised PN by hand, often twice. The window must now
+  cover its monitor's work area. A zoomed window that falls short is restored and maximised
+  again, up to 3 times, which is what the operator did by hand. The `maximised it` and
+  `could not maximise` lines now give the window rect and the work area, so a short window
+  shows up in the log. After upgrading, run `Test-PnHandover.ps1` at the console (step 11)
+  with nobody connected.
+
 **Upgrading to 2.51.0.** Nothing to do. Two optional keys, `SourceDownCedeMinutes`
 (default 30) and `PullCoolOffHours` (default `@(1, 6, 24)`), both reload live. Changes:
 
