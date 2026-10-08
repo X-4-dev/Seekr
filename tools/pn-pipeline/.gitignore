@@ -6,3 +6,7 @@ PlatinumNotesErrorLog.xml
 
 # Temporary copies of the live logs/batches/state trees, same reasoning.
 production-logs/
+
+# diagnose-ship.ps1's output: WinSCP session logs naming the host, banner and host key,
+# and listings of the remote music tree.
+diagnose-ship-*/
