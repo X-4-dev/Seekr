@@ -1,0 +1,25 @@
+# Minimal config for library-maintenance runs on the music server:
+#   beet update          (read changed tags, e.g. genre, from the files into the DB)
+#   beet write -f ...    (rewrite tags; zero blanks the comments)
+# Derived from music-server-beets-config.yml. Use it on its own via BEETSDIR
+# so the full config (and its plugin list) is not loaded underneath it.
+
+directory: /mnt/data/music
+library: /home/debian/beets/library.db
+
+plugins: zero
+
+# update moves files that don't match `paths` unless import.move/copy are
+# both off; keep them off so a maintenance run never relocates anything.
+import:
+    move: no
+    copy: no
+
+zero:
+    fields: comments
+    update_database: true
+
+per_disc_numbering: yes
+
+paths:
+    default: $albumartist/$album%if{$original_year, ($original_year),%if{$year, ($year)}}/$disc-$track $title
