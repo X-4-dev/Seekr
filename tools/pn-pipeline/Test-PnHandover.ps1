@@ -30,6 +30,14 @@
 .PARAMETER OutputTimeoutSeconds
     How long to wait for Platinum Notes to master both probe tracks once it has started.
 
+.PARAMETER ConsoleWaitSeconds
+    How long to wait for this session to become the console before failing the first check.
+    Lets you start the test from an RDP prompt and then close the RDP window with the X:
+    Reconnect-PnConsole.ps1 waits about 20 seconds after the disconnect before it tscon's the
+    session to the console, so checking at once always failed. Polled every 2 seconds, so a
+    run that is already in the console (the scheduled task in step 11) does not wait at all.
+    0 checks once.
+
 .EXAMPLE
     .\Test-PnHandover.ps1 -TrackPath 'D:\music\Artist\01 Track.flac' -ReportPath C:\pn-handover-test.txt
 #>
@@ -42,7 +50,8 @@ param(
     [string]$ConfigPath,
     [string]$ReportPath,
     [switch]$Append,
-    [int]$OutputTimeoutSeconds = 600
+    [int]$OutputTimeoutSeconds = 600,
+    [int]$ConsoleWaitSeconds = 90
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,7 +64,7 @@ Import-Module (Join-Path $PSScriptRoot 'PnPipeline.psd1') -Force
 $pnModule = @(Get-Module PnPipeline)[-1]
 
 $fails = & $pnModule {
-    param($TrackPath, $ConfigPath, $ReportPath, $Append, $OutputTimeoutSeconds)
+    param($TrackPath, $ConfigPath, $ReportPath, $Append, $OutputTimeoutSeconds, $ConsoleWaitSeconds)
 
     $out = New-Object System.Collections.Generic.List[string]
     function Say { param([string]$m) $out.Add($m); Write-Host $m }
@@ -81,12 +90,23 @@ public class PnHandoverSession {
     # Every early exit is a `return` from THIS function, so the cleanup and the report below
     # always run and the failure count is always what the script exits with.
     function Invoke-HandoverTest {
+        # The session id does not change when tscon moves it; the console's id does.
         $mySession = (Get-Process -Id $PID).SessionId
         $console   = [PnHandoverSession]::WTSGetActiveConsoleSessionId()
+        if ($mySession -ne $console -and $ConsoleWaitSeconds -gt 0) {
+            Say "  not in the console yet (session $mySession, console $console). Close the RDP window with the X now;"
+            Say "  waiting up to $ConsoleWaitSeconds s for Reconnect-PnConsole.ps1 to move this session to the console."
+            $consoleDeadline = (Get-Date).AddSeconds($ConsoleWaitSeconds)
+            while ($mySession -ne $console -and (Get-Date) -lt $consoleDeadline) {
+                Start-Sleep -Seconds 2
+                $console = [PnHandoverSession]::WTSGetActiveConsoleSessionId()
+            }
+        }
         Verdict ($mySession -eq $console) "running in the console session (this is session $mySession, the console is $console)"
         if ($mySession -ne $console) {
-            Say '  The clicks are only right at the console''s screen size. Register this as a task and'
-            Say '  close the RDP window with the X before it fires -- DEPLOY.md step 11.'
+            Say '  The clicks are only right at the console''s screen size. Close the RDP window with the X'
+            Say '  right after starting this (Reconnect-PnConsole.ps1 must be registered -- DEPLOY.md step 10),'
+            Say '  or register this as a task and close the window before it fires -- DEPLOY.md step 11.'
             return
         }
 
@@ -211,6 +231,6 @@ public class PnHandoverSession {
     }
 
     return $script:hoFails
-} $TrackPath $ConfigPath $ReportPath $Append $OutputTimeoutSeconds
+} $TrackPath $ConfigPath $ReportPath $Append $OutputTimeoutSeconds $ConsoleWaitSeconds
 
 exit ([int](@($fails)[-1]))

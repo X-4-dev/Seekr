@@ -805,7 +805,7 @@ then removes the probe albums from both staging directories. Every check must re
 
 | Check | If it fails |
 | --- | --- |
-| `running in the console session` | It fired while you were connected. Re-register, and close the RDP window with the X before it fires |
+| `running in the console session` | It fired while you were connected. Re-register, and close the RDP window with the X before it fires. Started by hand from RDP instead, it waits up to `-ConsoleWaitSeconds` (90) for the session to reach the console: close the window with the X straight away, and `Reconnect-PnConsole.ps1` (step 10) must be registered to move it there |
 | `no pipeline watcher is running` / `... is empty` | Stop the watcher, or look at what is in the staging directory before removing it: it may be the only copy of an album |
 | `Platinum Notes' settings match the config` | Step 4 |
 | `ADD FOLDER opened ...` (or `threw: ADD FOLDER did not open ...`) | The click missed. Compare the click probe's screenshot |
