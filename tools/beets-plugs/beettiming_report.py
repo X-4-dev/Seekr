@@ -141,9 +141,27 @@ def fmt_s(ms):
     return f"{s:.1f}s"
 
 
-def stats_row(label, values, wall_ms=None):
+def busy_ms(spans):
+    """How long at least one of `spans` was running: the union of their
+    [t, t + ms] intervals. Equal to their sum while they never overlap (one
+    pipeline thread per stage); less once a stage works on several albums at
+    once, where the sum would put it over 100% of wall time."""
+    total = 0.0
+    end = None
+    for start, stop in sorted((s["t"] * 1000.0, s["t"] * 1000.0 + s["ms"]) for s in spans):
+        if end is None or start >= end:
+            total += stop - start
+            end = stop
+        elif stop > end:
+            total += stop - end
+            end = stop
+    return total
+
+
+def stats_row(label, values, wall_ms=None, busy=None):
+    """`busy`: the stage's busy time for %wall, when it isn't sum(values)."""
     total = sum(values)
-    share = f"{100.0 * total / wall_ms:6.1f}%" if wall_ms else ""
+    share = f"{100.0 * (total if busy is None else busy) / wall_ms:6.1f}%" if wall_ms else ""
     return (f"  {label:<44} {len(values):>7} {fmt_s(total):>9} {share:>7} "
             f"{pct(values, .5) / 1000:>7.2f}s {pct(values, .9) / 1000:>7.2f}s "
             f"{max(values) / 1000 if values else 0:>8.2f}s")
@@ -176,18 +194,20 @@ def run_report(run_id, meta, spans, top):
     out.append(f"  wall {fmt_s(wall_ms)}, {len(albums)} albums, "
                f"{rate:.0f} albums/hour, {len(lookups)} lookups{finished}")
 
-    # 1. Pipeline stages: busy time per stage thread.
+    # 1. Pipeline stages: busy time per stage (the union of its spans).
     busy = defaultdict(list)
     for s in spans:
         if s["kind"] == "task" and s["name"] in _PIPELINE_STAGE:
-            busy[_PIPELINE_STAGE[s["name"]]].append(s["ms"])
+            busy[_PIPELINE_STAGE[s["name"]]].append(s)
         elif s["kind"] == "stage":
-            busy[f"plugin stage {s.get('plugin')}.{s['name']}"].append(s["ms"])
+            busy[f"plugin stage {s.get('plugin')}.{s['name']}"].append(s)
     out.append("")
     out.append("1. Pipeline stages (busy time; nearest 100% = bottleneck)")
     out.append(HEADER)
-    for name, values in sorted(busy.items(), key=lambda kv: -sum(kv[1])):
-        out.append(stats_row(name, values, wall_ms))
+    stage_busy = {name: busy_ms(stage_spans) for name, stage_spans in busy.items()}
+    for name, stage_spans in sorted(busy.items(), key=lambda kv: -stage_busy[kv[0]]):
+        out.append(stats_row(name, [s["ms"] for s in stage_spans], wall_ms,
+                             busy=stage_busy[name]))
 
     out.append("")
     out.append("   importer steps")
