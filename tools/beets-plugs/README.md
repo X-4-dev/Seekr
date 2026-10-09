@@ -39,8 +39,12 @@ Every beets plugin in the repo lives here, for two deploy targets:
   as `[Instrumental]`. The three file options take `~`. `beet lyrics` refuses to
   run with no usable source (a typo in `sources` used to mark every track
   `not_found`), and on the threaded path commits about once a second rather
-  than once per track. It shadows the bundled plugin, so it must be in
+  than once per track. While every source is cooling down, or has paused itself
+  (Genius after a Cloudflare streak or ban), `beet lyrics` waits instead of
+  failing items; imports never wait. It shadows the bundled plugin, so it must be in
   `pluginpath`. Tests: `tests/test_beets_lyrics.py` (run with the repo `.venv`).
+  The Genius-only backfill that relies on that wait is
+  `tools/music-server-scripts/genius-backfill/`.
 
   How it decides a source's answer is the track (2026-10-01): every source's
   artist and title must be within `dist_thresh`, where the artist may be just

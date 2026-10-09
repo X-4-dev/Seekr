@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+#
+# backfill.py - the database side of the Genius lyrics backfill (see README.md).
+#
+# Usage: backfill.py snapshot --library PROD_DB --out SNAPSHOT_DB [--replace]
+#        backfill.py preflight --overlay OVERLAY --library PROD_DB
+#        backfill.py merge --snapshot SNAPSHOT_DB --library PROD_DB
+#                          [--backend genius ...] [--report TSV]
+#                          [--ids-out FILE] [--apply]
+#        backfill.py owed --library PROD_DB IDS_FILE
+#
+#   snapshot   copy the production library to SNAPSHOT_DB with VACUUM INTO: one
+#              read transaction, so the copy is consistent even while beets
+#              writes, and production is never locked (WAL readers block no
+#              writer). The copy's highest item id and the time go to
+#              SNAPSHOT_DB.info.
+#   preflight  load the beets config the run would use (the user's config plus
+#              OVERLAY, as `beet -c OVERLAY` does) and refuse (exit 1) unless
+#              it points at a snapshot rather than PROD_DB, never writes tags
+#              and asks Genius only. Needs beets: run it with the beets venv's
+#              python.
+#   merge      copy the lyrics the run found from the snapshot into production.
+#              An item is copied only when its snapshot lyrics came from one of
+#              the --backend sources (default genius) and production still has
+#              the same item id AT THE SAME PATH with empty lyrics: beets reuses
+#              ids, and lyrics production got since the snapshot (the import's
+#              own lyrics step) always win. The lyrics_* fields go with the
+#              text, and each copied item is flagged lyrics_write_failed, which
+#              is how the lyrics fork marks "stored, not yet in the file's
+#              tags": `beet lyrics -w` on those items writes the stored text
+#              without asking any source. Dry run unless --apply. --ids-out
+#              appends the ids that owe a tag write (copied now, or copied by
+#              an earlier merge and still flagged).
+#   owed       print the ids in IDS_FILE whose tag write is still owed (still
+#              flagged lyrics_write_failed in production).
+#
+# Exit codes: 0 done, 1 refused (the reason is printed), 2 bad usage.
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import time
+from collections import Counter
+
+#: The flexible fields the lyrics fork stores with the text (its item_types,
+#: minus lyrics_write_failed, which the merge sets itself).
+LYRICS_FIELDS = (
+    "lyrics_backend",
+    "lyrics_url",
+    "lyrics_instrumental",
+    "lyrics_language",
+    "lyrics_translation_language",
+)
+WRITE_FLAG = "lyrics_write_failed"
+#: Items per production transaction: the write lock is held for one batch.
+BATCH = 500
+#: How long a production statement waits for beets' lock before failing.
+BUSY_TIMEOUT_MS = 60_000
+
+OUTCOMES = (
+    "merged",        # copied (or would be, in a dry run)
+    "owed",          # an earlier merge copied it; its tag write is still owed
+    "already",       # production has this text already, nothing owed
+    "has_lyrics",    # production has other lyrics: they win
+    "moved",         # same id, different path: not the same track any more
+    "gone",          # the id is no longer in production
+)
+
+
+class Refused(Exception):
+    """A check failed: print the reason, exit 1."""
+
+
+def connect_ro(path):
+    if not os.path.isfile(path):
+        raise Refused(f"{path}: no such database")
+    uri = "file:" + os.path.abspath(path).replace("?", "%3f") + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+    return conn
+
+
+def same_file(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.abspath(a) == os.path.abspath(b)
+
+
+def check_schema(conn, what):
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(items)")}
+    if not {"id", "path", "lyrics"} <= cols:
+        raise Refused(f"{what}: not a beets library (items lacks id/path/lyrics)")
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+        " AND name = 'item_attributes'"
+    ).fetchone():
+        raise Refused(f"{what}: not a beets library (no item_attributes)")
+
+
+# --- snapshot ----------------------------------------------------------------
+
+def snapshot(library, out, replace=False):
+    if same_file(library, out):
+        raise Refused("the snapshot cannot be the production library")
+    if os.path.exists(out) and not replace:
+        raise Refused(
+            f"{out} exists: a run may still be using it. Merge what it found"
+            " first, then pass --replace to start over"
+        )
+    src = connect_ro(library)
+    try:
+        check_schema(src, library)
+        tmp = out + ".tmp"
+        for leftover in (tmp, tmp + "-journal"):
+            if os.path.exists(leftover):
+                os.remove(leftover)
+        started = time.time()
+        src.execute("VACUUM INTO ?", (tmp,))
+    finally:
+        src.close()
+    copy = sqlite3.connect(tmp)
+    try:
+        max_id, items = copy.execute(
+            "SELECT COALESCE(MAX(id), 0), COUNT(*) FROM items"
+        ).fetchone()
+        missing = copy.execute(
+            "SELECT COUNT(*) FROM items WHERE lyrics IS NULL OR lyrics = ''"
+        ).fetchone()[0]
+        # beets opens it in WAL mode itself; set it now so the first `beet`
+        # does not need an exclusive moment for the switch.
+        copy.execute("PRAGMA journal_mode = WAL")
+    finally:
+        copy.close()
+    for stale in (out + "-wal", out + "-shm"):
+        if os.path.exists(stale):
+            os.remove(stale)
+    os.replace(tmp, out)
+    info = {
+        "library": os.path.abspath(library),
+        "taken": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(started)),
+        "max_item_id": max_id,
+        "items": items,
+        "without_lyrics": missing,
+    }
+    with open(out + ".info", "w", encoding="utf-8") as fh:
+        json.dump(info, fh, indent=1)
+        fh.write("\n")
+    print(
+        f"snapshot: {items} items, {missing} without lyrics, highest id"
+        f" {max_id}, took {time.time() - started:.0f}s -> {out}"
+    )
+
+
+# --- preflight ---------------------------------------------------------------
+
+def preflight(overlay, library):
+    try:
+        from beets import config
+    except ImportError:
+        raise Refused("preflight needs beets: run it with the beets venv's python")
+    config.read()
+    config.set_file(overlay)
+    run_lib = config["library"].as_filename()
+    problems = []
+    if same_file(run_lib, library):
+        problems.append(f"library is the production library ({run_lib})")
+    elif not os.path.isfile(run_lib):
+        problems.append(f"library {run_lib} does not exist: take the snapshot first")
+    if config["import"]["write"].get(bool):
+        problems.append("import.write is on: the run would write tags to the files")
+    plugins = config["plugins"].as_str_seq()
+    if "lyrics" not in plugins:
+        problems.append("plugins does not list lyrics")
+    lyr = config["lyrics"]
+    sources = lyr["sources"].as_str_seq() if lyr["sources"].exists() else []
+    if sources != ["genius"]:
+        problems.append(f"lyrics.sources is {sources}, expected [genius]")
+    keys_file = lyr["genius_api_keys_file"].get()
+    if keys_file and not os.path.isfile(os.path.expanduser(keys_file)):
+        problems.append(f"genius_api_keys_file {keys_file} does not exist")
+    elif not (keys_file or lyr["genius_api_key"].get()):
+        problems.append("no genius_api_keys_file / genius_api_key")
+    if lyr["auto"].get(bool):
+        problems.append("lyrics.auto is on")
+
+    proxy = (lyr["genius_proxy"].get() if lyr["genius_proxy"].exists() else None) \
+        or (lyr["proxy"].get() if lyr["proxy"].exists() else None)
+    threads = lyr["threads"].get(int) if lyr["threads"].exists() else 1
+    interval = (
+        lyr["genius_min_interval"].as_number()
+        if lyr["genius_min_interval"].exists() else None
+    )
+    print(f"library:  {run_lib}")
+    route = mask(proxy) if proxy else "DIRECT (this host's own IP)"
+    print(f"genius:   via {route}")
+    if interval:
+        print(
+            f"pace:     {threads} thread(s) x 1 request / {interval:g}s ="
+            f" at most {threads / interval:.2f} requests/s in all"
+        )
+    if problems:
+        raise Refused("; ".join(problems))
+    print("preflight: OK")
+
+
+def mask(url):
+    """http://user:pass@host:port -> http://***@host:port"""
+    if "@" in url and "://" in url:
+        scheme, rest = url.split("://", 1)
+        return f"{scheme}://***@{rest.rsplit('@', 1)[1]}"
+    return url
+
+
+# --- merge -------------------------------------------------------------------
+
+def found_ids(snap, backends):
+    """The ids of the snapshot's items whose lyrics came from one of
+    ``backends``, sorted. Only ids: the texts are read a batch at a time
+    (a full run finds hundreds of MB of them)."""
+    marks = ",".join("?" * len(backends))
+    return [r[0] for r in snap.execute(
+        "SELECT i.id FROM items i"
+        " JOIN item_attributes a ON a.entity_id = i.id"
+        f" AND a.key = 'lyrics_backend' AND a.value IN ({marks})"
+        " WHERE i.lyrics IS NOT NULL AND i.lyrics != '' ORDER BY i.id",
+        backends,
+    )]
+
+
+def found_batch(snap, batch):
+    """{id: (path, lyrics, {field: value})} for ``batch``'s ids."""
+    marks = ",".join("?" * len(batch))
+    found = {
+        item_id: (path, text, {}) for item_id, path, text in snap.execute(
+            f"SELECT id, path, lyrics FROM items WHERE id IN ({marks})", batch)
+    }
+    fields = ",".join("?" * len(LYRICS_FIELDS))
+    for item_id, key, value in snap.execute(
+        "SELECT entity_id, key, value FROM item_attributes"
+        f" WHERE key IN ({fields}) AND entity_id IN ({marks})",
+        [*LYRICS_FIELDS, *batch],
+    ):
+        found[item_id][2][key] = value
+    return found
+
+
+def merge(snapshot_db, library, backends, apply=False, report=None, ids_out=None):
+    if same_file(snapshot_db, library):
+        raise Refused("the snapshot and the production library are the same file")
+    snap = connect_ro(snapshot_db)
+    try:
+        check_schema(snap, snapshot_db)
+        # One read transaction for the whole merge: a run still writing the
+        # snapshot cannot change what was listed under the merge.
+        snap.execute("BEGIN")
+        ids = found_ids(snap, backends)
+        return _merge(snap, ids, library, backends, apply, report, ids_out)
+    finally:
+        snap.close()
+
+
+def _merge(snap, ids, library, backends, apply, report, ids_out):
+    if apply:
+        prod = sqlite3.connect(library, isolation_level=None)
+        prod.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+    else:
+        prod = connect_ro(library)
+    counts = Counter()
+    owed_ids = []
+    report_fh = open(report, "w", encoding="utf-8") if report else None
+    try:
+        check_schema(prod, library)
+        if report_fh:
+            report_fh.write("id\toutcome\tpath\n")
+        for start in range(0, len(ids), BATCH):
+            batch = ids[start:start + BATCH]
+            marks = ",".join("?" * len(batch))
+            found = found_batch(snap, batch)
+            if apply:
+                # The write lock for the whole batch: what is read below
+                # cannot change before the updates.
+                prod.execute("BEGIN IMMEDIATE")
+            try:
+                rows = {
+                    r[0]: r[1:] for r in prod.execute(
+                        f"SELECT id, path, lyrics FROM items WHERE id IN ({marks})",
+                        batch,
+                    )
+                }
+                flagged = {
+                    r[0] for r in prod.execute(
+                        "SELECT entity_id FROM item_attributes"
+                        f" WHERE key = ? AND entity_id IN ({marks})",
+                        [WRITE_FLAG, *batch],
+                    )
+                }
+                outcomes = []
+                for item_id in batch:
+                    path, text, fields = found[item_id]
+                    outcome = classify(rows.get(item_id), path, text,
+                                       item_id in flagged)
+                    if outcome == "merged" and apply:
+                        store(prod, item_id, path, text, fields)
+                    outcomes.append((item_id, outcome, path))
+                if apply:
+                    prod.execute("COMMIT")
+            except BaseException:
+                if apply and prod.in_transaction:
+                    prod.execute("ROLLBACK")
+                raise
+            for item_id, outcome, path in outcomes:
+                counts[outcome] += 1
+                if outcome in ("merged", "owed"):
+                    owed_ids.append(item_id)
+                if report_fh:
+                    report_fh.write(f"{item_id}\t{outcome}\t{show(path)}\n")
+    finally:
+        prod.close()
+        if report_fh:
+            report_fh.close()
+
+    if ids_out and apply and owed_ids:
+        with open(ids_out, "a", encoding="utf-8") as fh:
+            fh.writelines(f"{i}\n" for i in owed_ids)
+            fh.flush()
+            os.fsync(fh.fileno())
+    mode = "merged" if apply else "DRY RUN, nothing written"
+    print(
+        f"merge ({mode}): {len(ids)} item(s) with {'/'.join(backends)} lyrics"
+        " in the snapshot -> "
+        + ", ".join(f"{o} {counts[o]}" for o in OUTCOMES)
+    )
+    if ids_out and apply:
+        print(f"{len(owed_ids)} id(s) owing a tag write appended to {ids_out}")
+    return counts
+
+
+def classify(prod_row, path, text, flagged):
+    if prod_row is None:
+        return "gone"
+    prod_path, prod_text = prod_row
+    if prod_path != path:
+        return "moved"
+    if prod_text:
+        if prod_text == text:
+            return "owed" if flagged else "already"
+        return "has_lyrics"
+    return "merged"
+
+
+def store(prod, item_id, path, text, fields):
+    cur = prod.execute(
+        "UPDATE items SET lyrics = ? WHERE id = ? AND path = ?"
+        " AND (lyrics IS NULL OR lyrics = '')",
+        (text, item_id, path),
+    )
+    if cur.rowcount != 1:  # cannot happen inside BEGIN IMMEDIATE
+        raise RuntimeError(f"item {item_id} changed under the merge")
+    keys = ",".join("?" * len(LYRICS_FIELDS))
+    prod.execute(
+        f"DELETE FROM item_attributes WHERE entity_id = ? AND key IN ({keys})",
+        (item_id, *LYRICS_FIELDS),
+    )
+    # The table's UNIQUE(entity_id, key) ON CONFLICT REPLACE makes these
+    # upserts, as beets' own store() relies on.
+    prod.executemany(
+        "INSERT INTO item_attributes (entity_id, key, value) VALUES (?, ?, ?)",
+        [(item_id, k, v) for k, v in fields.items()] + [(item_id, WRITE_FLAG, 1)],
+    )
+
+
+def still_owed(library, ids_file):
+    """The ids in ``ids_file`` that production still flags as owing a tag
+    write, sorted, one per line on stdout."""
+    with open(ids_file, encoding="utf-8") as fh:
+        ids = sorted({int(x) for x in (ln.strip() for ln in fh) if x.isdigit()})
+    prod = connect_ro(library)
+    try:
+        check_schema(prod, library)
+        owed = []
+        for start in range(0, len(ids), BATCH):
+            batch = ids[start:start + BATCH]
+            marks = ",".join("?" * len(batch))
+            owed += [r[0] for r in prod.execute(
+                "SELECT entity_id FROM item_attributes"
+                f" WHERE key = ? AND entity_id IN ({marks})",
+                [WRITE_FLAG, *batch],
+            )]
+    finally:
+        prod.close()
+    for i in sorted(owed):
+        print(i)
+
+
+def show(path):
+    if isinstance(path, bytes):
+        return path.decode("utf-8", "surrogateescape").encode(
+            "utf-8", "backslashreplace").decode("utf-8")
+    return str(path)
+
+
+# --- main --------------------------------------------------------------------
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="backfill.py")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("snapshot")
+    s.add_argument("--library", required=True)
+    s.add_argument("--out", required=True)
+    s.add_argument("--replace", action="store_true")
+    p = sub.add_parser("preflight")
+    p.add_argument("--overlay", required=True)
+    p.add_argument("--library", required=True)
+    m = sub.add_parser("merge")
+    m.add_argument("--snapshot", required=True)
+    m.add_argument("--library", required=True)
+    m.add_argument("--backend", action="append", dest="backends")
+    m.add_argument("--report")
+    m.add_argument("--ids-out")
+    m.add_argument("--apply", action="store_true")
+    o = sub.add_parser("owed")
+    o.add_argument("--library", required=True)
+    o.add_argument("ids_file")
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "snapshot":
+            snapshot(args.library, args.out, args.replace)
+        elif args.cmd == "preflight":
+            preflight(args.overlay, args.library)
+        elif args.cmd == "owed":
+            still_owed(args.library, args.ids_file)
+        else:
+            merge(args.snapshot, args.library, args.backends or ["genius"],
+                  args.apply, args.report, args.ids_out)
+    except Refused as exc:
+        print(f"{args.cmd}: refused: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

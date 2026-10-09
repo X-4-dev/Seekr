@@ -1,0 +1,154 @@
+# genius-backfill: Genius lyrics for the tracks other sources missed
+
+The import fetches lyrics from LRCLIB and lrcmux (`autotag.sh` step 5). The tracks
+neither of them has are left to Genius. Genius is slow to ask politely, at about
+1 request per second per exit IP, so a full pass takes one to two weeks. This tool
+runs that pass **without production's beets database during the run**:
+
+1. **snapshot**: copy `library.db` to `genius-backfill/library-snapshot.db`.
+2. **start**: a low-priority systemd unit runs `beet lyrics` with Genius as the only
+   source, against the snapshot, writing no tags. It can be stopped and resumed.
+3. **merge**: copy the lyrics it found into `library.db`. This can run at any
+   time and as often as you like, mid-run too.
+4. **write**: write the merged lyrics from `library.db` into the files' tags.
+
+Production is touched only by steps 3 and 4. Both take the autotag lock, so they
+never overlap an import, and no import starts while they hold it.
+
+## Contents
+
+| File | What it is |
+|---|---|
+| `genius-backfill.sh` | The commands: `snapshot`, `start`, `stop`, `status`, `merge [--apply]`, `write`. Run as root. |
+| `backfill.py` | The database side: the snapshot (`VACUUM INTO`), the start preflight, the merge, and the still-owed check. |
+| `overlay.yaml` | The run's beets config, layered over the normal one with `beet -c`. |
+| `probe-genius-exit.py` | Checks whether Genius serves lyrics through a given exit (proxy) before you use it. |
+| `test-drive/` | `run.sh`: a debian:12 container drive of every command, against real beets and silent MP3s (33 checks). |
+
+The unit tests are in `tests/test_genius_backfill.py`. They cover the snapshot, the
+merge rules, the preflight and the write step's hand-off to the lyrics fork.
+
+## Install (once)
+
+1. **Deploy the lyrics fork first.** `tools/beets-plugs/lyrics.py` goes to
+   `/home/debian/beets/plugins/lyrics.py`. Before this branch, a Genius-only run
+   failed every track it reached while Genius had paused itself, and a
+   Cloudflare streak pauses it for 10 minutes. Thousands of tracks would be
+   marked `failed` per pause. The fork now waits the pause out. That changes
+   nothing for runs that have another source answering, or for imports.
+2. Copy this directory to `/home/debian/import_tracks/scripts/genius-backfill/`.
+   The write step uses `../lyrics-gate.py` from autotag, which is already there.
+   Set `LYRICS_GATE=` if it lives somewhere else.
+3. `sudo genius-backfill.sh snapshot`. This takes about as long as copying
+   `library.db` and needs that much free space in `/home/debian/beets`.
+4. `sudo genius-backfill.sh start` the first time installs
+   `genius-backfill/overlay.yaml` and stops. Choose the exit (below), then
+   `start` again.
+
+## Choosing the exit
+
+Set `lyrics.proxy` in the installed `overlay.yaml`. Genius has three limits
+(measured 2026-09-19, `docs/handoff-2026-09-16-genius-cloudflare-challenge.md`):
+
+- a Cloudflare **challenge** on IPs it distrusts. The fork cannot pass one.
+- a Cloudflare **1015 ban**: one hour, per IP, at about 20 requests/s.
+- the API key quota. The fork never spends it (`get_full_info=False`).
+
+The options:
+
+| Exit | `proxy:` | Notes |
+|---|---|---|
+| The rotator | `http://100.64.10.14:3128` | About 3 of 13 exits pass the challenge. It also shares the exits with the imports' Discogs lanes. |
+| A dedicated IP | `http://<host>:<port>` (e.g. tinyproxy on a VPS) | Steadiest, if the IP passes. One URL = one IP as far as Genius sees. |
+| Two dedicated IPs | one proxy URL that spreads connections over both (e.g. HAProxy `balance leastconn` in front of two tinyproxies) | The fork keeps one connection per thread, so `threads: 2` puts one thread on each. |
+| Direct | `''` | The music server's own IP. A ban would then also block Genius in your browser for an hour. |
+
+Check a candidate first, from the music server, with the beets venv's python:
+
+    /home/debian/beets/venv/bin/python probe-genius-exit.py --proxy http://host:port --count 3
+
+It sends the same two requests the fork sends per track (search, then lyrics
+page) with the same User-Agent. It reports `ok`, `challenge` (useless exit) or
+`banned`. Each check uses a new connection, at least 5 s apart, at most 10 checks.
+It never bursts.
+
+**Pace.** Each thread waits `genius_min_interval` seconds between its own requests.
+So the whole run sends at most `threads / genius_min_interval` requests/s, and
+one track costs about 2 requests. Keep it at about 1 request/s per exit IP that passes:
+
+- rotator: `threads: 3`, `genius_min_interval: 1.0` (the shipped values)
+- one dedicated IP: `threads: 1`, `genius_min_interval: 1.0`, about 40k tracks/day
+- two dedicated IPs: `threads: 2`, `genius_min_interval: 1.0`
+
+`start` prints the route and the resulting ceiling before it starts anything.
+
+## Running
+
+    sudo genius-backfill.sh start      # starts the unit genius-backfill (Nice 10, idle I/O)
+    genius-backfill.sh status          # progress, outcomes so far, Genius problems lately
+    sudo genius-backfill.sh stop       # SIGINT: commits what it found, then exits
+    sudo genius-backfill.sh start      # resumes: found tracks have lyrics, misses are in the skip file
+
+The run's files, all in `/home/debian/beets/genius-backfill/`:
+
+| File | What it holds |
+|---|---|
+| `run.log` | Console output. `grep -a Progress run.log` shows the rate and the time left. |
+| `genius.tsv` | One row per track: `found` / `not_found` / `failed`, with the Genius URL. |
+| `skips-genius.txt` | Tracks Genius has no lyrics for. A restart skips them. |
+| `error-lyrics.log` | Tag-write failures (from the write step). |
+
+`failed` tracks were never really asked: the exit was challenged, the ban
+was in force, or a timeout hit. They stay out of the skip file, so the next
+`start` asks them again. A crash restarts the unit after 15 minutes. A
+finished run stays down.
+
+What to watch in `status`: if most of the last 2,000 rows carry a Genius problem,
+the exit has gone bad (challenged). Stop the run, probe the exit, and change the
+proxy.
+
+## Merging into production
+
+    sudo genius-backfill.sh merge            # dry run: counts only, writes nothing
+    sudo genius-backfill.sh merge --apply    # waits for a running import, then merges
+
+A track's lyrics are copied only when **all** of these hold:
+
+- the snapshot's lyrics came from Genius (`lyrics_backend = genius`). Lyrics the
+  snapshot already had are not the run's.
+- production still has the **same item id at the same path**. beets reuses ids.
+- production's lyrics are still empty. Anything production got since the
+  snapshot wins, e.g. lyrics fetched at import.
+
+The text and the `lyrics_*` fields go across together, and the track is flagged
+`lyrics_write_failed`. That is the fork's own "stored, not in the file yet"
+marker. The merge writes `merge-<time>.tsv`, with one row per track and its
+outcome: `merged`, `has_lyrics`, `moved`, `gone`, `already` or `owed`.
+
+Running merge again is safe: copied tracks then show as `already`, or as
+`owed` while their tag write is still pending. The merge holds the lock for
+minutes, not hours. Each 500-track batch is one short transaction.
+
+## Writing the tags
+
+    sudo genius-backfill.sh write
+
+This runs `beet lyrics -w` with the **production** config on the merged ids, in
+batches. It takes the autotag lock per batch, so a waiting import gets in
+between batches. Every track it selects has stored lyrics and the flag, so the
+fork writes the stored text and asks no source.
+
+It passes `--skip-file ''`. Most of these tracks are in the production skip file
+(LRCLIB had nothing for them), and that file would otherwise drop them.
+
+A track whose write fails (see `error-lyrics.log`) keeps its flag and stays in
+`write-owed-ids.txt`, and the next `write` retries it. Ids that are done are
+archived to `written-ids-<time>.txt`.
+
+## After the run
+
+- Tracks imported after the snapshot are not in it. For a follow-up pass,
+  take a new snapshot (`snapshot --replace`, **after** merging the old one),
+  then `start` again. Genius's misses are already in `skips-genius.txt`, so
+  only new and `failed` tracks are asked.
+- Disk: delete `library-snapshot.db*` once it is merged and written.

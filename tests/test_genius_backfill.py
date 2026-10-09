@@ -1,0 +1,387 @@
+"""tools/music-server-scripts/genius-backfill/backfill.py: the snapshot, the
+merge into production and the write step's hand-off to the lyrics fork.
+
+Libraries are real beets libraries (beets builds the schema), so the merge's
+raw SQL is checked against the tables beets reads back.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import sqlite3
+import sys
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("beets", reason="needs an interpreter with beets installed")
+
+from beets import config, plugins  # noqa: E402
+from beets.library import Item, Library  # noqa: E402
+from beets.util import cached_classproperty  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "tools" / "music-server-scripts" / "genius-backfill" / "backfill.py"
+FORK = ROOT / "tools" / "beets-plugs" / "lyrics.py"
+
+
+@pytest.fixture(scope="module")
+def backfill():
+    spec = importlib.util.spec_from_file_location("genius_backfill", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture
+def prod(tmp_path):
+    config.clear()
+    config.read(user=False, defaults=True)
+    lib = Library(str(tmp_path / "library.db"), str(tmp_path / "music"))
+    yield lib
+    lib._close()
+    config.clear()
+    config.read(user=False, defaults=True)
+
+
+def add(lib, name, lyrics="", **flex):
+    item = Item(path=f"/music/{name}.mp3".encode(), artist="a", title=name,
+                lyrics=lyrics)
+    for k, v in flex.items():
+        item[k] = v
+    lib.add(item)
+    return item
+
+
+def found_by_genius(snapshot_db, item_id, text, **extra):
+    """What the fork stores when Genius finds lyrics, done on the snapshot."""
+    lib = Library(str(snapshot_db))
+    try:
+        item = lib.get_item(item_id)
+        item.lyrics = text
+        item["lyrics_backend"] = "genius"
+        item["lyrics_url"] = f"https://genius.com/{item_id}"
+        item["lyrics_language"] = "en"
+        for k, v in extra.items():
+            item[k] = v
+        item.store()
+    finally:
+        lib._close()
+
+
+def take(backfill, prod, tmp_path):
+    out = tmp_path / "snap.db"
+    backfill.snapshot(prod.path, str(out))
+    return out
+
+
+def flex(db, item_id):
+    conn = sqlite3.connect(db)
+    try:
+        return dict(conn.execute(
+            "SELECT key, value FROM item_attributes WHERE entity_id = ?",
+            (item_id,)))
+    finally:
+        conn.close()
+
+
+def lyrics_of(db, item_id):
+    conn = sqlite3.connect(db)
+    try:
+        return conn.execute("SELECT lyrics FROM items WHERE id = ?",
+                            (item_id,)).fetchone()[0]
+    finally:
+        conn.close()
+
+
+class TestSnapshot:
+    def test_copies_the_library_and_records_it(self, backfill, prod, tmp_path):
+        add(prod, "a")
+        add(prod, "b", lyrics="words")
+        out = take(backfill, prod, tmp_path)
+        info = json.loads((tmp_path / "snap.db.info").read_text())
+        assert (info["items"], info["without_lyrics"]) == (2, 1)
+        assert info["max_item_id"] == 2
+        assert lyrics_of(out, 2) == "words"
+        assert not (tmp_path / "snap.db.tmp").exists()
+
+    def test_never_overwrites_a_snapshot_a_run_may_use(self, backfill, prod,
+                                                       tmp_path):
+        add(prod, "a")
+        out = take(backfill, prod, tmp_path)
+        found_by_genius(out, 1, "found")
+        with pytest.raises(backfill.Refused, match="--replace"):
+            backfill.snapshot(prod.path, str(out))
+        assert lyrics_of(out, 1) == "found"
+        backfill.snapshot(prod.path, str(out), replace=True)
+        assert lyrics_of(out, 1) == ""
+
+    def test_refuses_the_production_file_as_target(self, backfill, prod):
+        with pytest.raises(backfill.Refused, match="production"):
+            backfill.snapshot(prod.path, prod.path, replace=True)
+
+
+class TestMerge:
+    def test_a_dry_run_writes_nothing(self, backfill, prod, tmp_path):
+        add(prod, "a")
+        snap = take(backfill, prod, tmp_path)
+        found_by_genius(snap, 1, "found")
+        counts = backfill.merge(str(snap), prod.path, ["genius"])
+        assert counts["merged"] == 1
+        assert lyrics_of(prod.path, 1) == ""
+        assert "lyrics_write_failed" not in flex(prod.path, 1)
+
+    def test_copies_text_fields_and_flags_the_write(self, backfill, prod,
+                                                    tmp_path):
+        add(prod, "a", lyrics_language="xx", lyrics_url="old")
+        snap = take(backfill, prod, tmp_path)
+        found_by_genius(snap, 1, "found")
+        ids = tmp_path / "owed.txt"
+        backfill.merge(str(snap), prod.path, ["genius"], apply=True,
+                       ids_out=str(ids))
+        assert lyrics_of(prod.path, 1) == "found"
+        fields = flex(prod.path, 1)
+        assert fields["lyrics_backend"] == "genius"
+        assert fields["lyrics_url"] == "https://genius.com/1"
+        assert fields["lyrics_language"] == "en"
+        assert ids.read_text().split() == ["1"]
+        # beets reads it all back as the fork wrote it.
+        item = prod.get_item(1)
+        assert item.lyrics == "found"
+        assert item.get("lyrics_write_failed") in (True, 1, "1")
+
+    def test_stale_lyrics_fields_go(self, backfill, prod, tmp_path):
+        # A field the snapshot's result does not have must not survive from
+        # production's older state.
+        add(prod, "a", lyrics_translation_language="de")
+        snap = take(backfill, prod, tmp_path)
+        found_by_genius(snap, 1, "found")
+        conn = sqlite3.connect(snap)
+        conn.execute("DELETE FROM item_attributes WHERE entity_id = 1"
+                     " AND key = 'lyrics_translation_language'")
+        conn.commit()
+        conn.close()
+        backfill.merge(str(snap), prod.path, ["genius"], apply=True)
+        assert "lyrics_translation_language" not in flex(prod.path, 1)
+
+    def test_production_changes_since_the_snapshot_win(self, backfill, prod,
+                                                       tmp_path):
+        for name in "abcd":
+            add(prod, name)
+        snap = take(backfill, prod, tmp_path)
+        for i in (1, 2, 3, 4):
+            found_by_genius(snap, i, f"genius {i}")
+        # 1: lrclib found it at import since; 2: moved; 3: removed, and its
+        # id reused by a new track at another path; 4: untouched.
+        one = prod.get_item(1)
+        one.lyrics = "from lrclib"
+        one.store()
+        two = prod.get_item(2)
+        two.path = b"/music/elsewhere.mp3"
+        two.store()
+        prod.get_item(3).remove()
+        conn = sqlite3.connect(prod.path)
+        conn.execute("INSERT INTO items (id, path, lyrics) VALUES"
+                     " (3, ?, '')", (b"/music/new.mp3",))
+        conn.commit()
+        conn.close()
+
+        report = tmp_path / "report.tsv"
+        counts = backfill.merge(str(snap), prod.path, ["genius"], apply=True,
+                                report=str(report))
+        assert (counts["has_lyrics"], counts["moved"], counts["merged"]) == (
+            1, 2, 1)
+        assert lyrics_of(prod.path, 1) == "from lrclib"
+        assert lyrics_of(prod.path, 2) == ""
+        assert lyrics_of(prod.path, 3) == ""
+        assert lyrics_of(prod.path, 4) == "genius 4"
+        rows = [r.split("\t") for r in report.read_text().splitlines()[1:]]
+        assert [r[1] for r in rows] == ["has_lyrics", "moved", "moved", "merged"]
+        assert rows[0][2] == "/music/a.mp3"
+
+    def test_a_removed_item_is_gone(self, backfill, prod, tmp_path):
+        add(prod, "a")
+        snap = take(backfill, prod, tmp_path)
+        found_by_genius(snap, 1, "found")
+        prod.get_item(1).remove()
+        assert backfill.merge(str(snap), prod.path, ["genius"],
+                              apply=True)["gone"] == 1
+
+    def test_only_the_named_sources(self, backfill, prod, tmp_path):
+        # Lyrics the snapshot already had from other sources are not the
+        # run's: production may have cleared them on purpose.
+        add(prod, "a")
+        snap = take(backfill, prod, tmp_path)
+        found_by_genius(snap, 1, "found", lyrics_backend="lrclib")
+        counts = backfill.merge(str(snap), prod.path, ["genius"], apply=True)
+        assert sum(counts.values()) == 0
+        assert lyrics_of(prod.path, 1) == ""
+
+    def test_a_second_merge_is_harmless_and_keeps_owed_writes(
+            self, backfill, prod, tmp_path):
+        add(prod, "a")
+        add(prod, "b")
+        snap = take(backfill, prod, tmp_path)
+        found_by_genius(snap, 1, "one")
+        found_by_genius(snap, 2, "two")
+        ids = tmp_path / "owed.txt"
+        backfill.merge(str(snap), prod.path, ["genius"], apply=True,
+                       ids_out=str(ids))
+        # Item 2's tag write has happened since; item 1's has not.
+        conn = sqlite3.connect(prod.path)
+        conn.execute("DELETE FROM item_attributes WHERE entity_id = 2"
+                     " AND key = 'lyrics_write_failed'")
+        conn.commit()
+        conn.close()
+        ids.unlink()
+        counts = backfill.merge(str(snap), prod.path, ["genius"], apply=True,
+                                ids_out=str(ids))
+        assert (counts["owed"], counts["already"], counts["merged"]) == (1, 1, 0)
+        assert ids.read_text().split() == ["1"]
+
+    def test_refuses_the_same_file_twice(self, backfill, prod):
+        with pytest.raises(backfill.Refused):
+            backfill.merge(prod.path, prod.path, ["genius"], apply=True)
+
+    def test_still_owed(self, backfill, prod, tmp_path, capsys):
+        add(prod, "a")
+        add(prod, "b", lyrics_write_failed=True)
+        ids = tmp_path / "ids.txt"
+        ids.write_text("1\n2\n2\nx\n")
+        backfill.still_owed(prod.path, str(ids))
+        assert capsys.readouterr().out.split() == ["2"]
+
+
+class TestPreflight:
+    @pytest.fixture
+    def beetsdir(self, tmp_path, monkeypatch):
+        d = tmp_path / "beetsdir"
+        d.mkdir()
+        keys = tmp_path / "keys.txt"
+        keys.write_text("k\n")
+        (d / "config.yaml").write_text(
+            f"library: {tmp_path / 'library.db'}\n"
+            "plugins: lyrics zero\n"
+            "import:\n    write: yes\n"
+            f"lyrics:\n    genius_api_keys_file: {keys}\n"
+            "    sources: [lrclib, lrcmux]\n"
+            "    proxy: http://user:pw@rotator:3128\n")
+        monkeypatch.setenv("BEETSDIR", str(d))
+        Library(str(tmp_path / "library.db"))._close()
+        shutil.copy(tmp_path / "library.db", tmp_path / "snap.db")
+        yield d
+        config.clear()
+        config.read(user=False, defaults=True)
+
+    def overlay(self, tmp_path, text):
+        path = tmp_path / "overlay.yaml"
+        path.write_text(text)
+        return str(path)
+
+    GOOD = ("library: {snap}\nplugins: lyrics\nimport:\n    write: no\n"
+            "lyrics:\n    auto: no\n    sources: [genius]\n    threads: 3\n"
+            "    genius_min_interval: 1.0\n")
+
+    def test_the_shipped_overlay_shape_passes(self, backfill, beetsdir,
+                                              tmp_path, capsys):
+        ov = self.overlay(tmp_path, self.GOOD.format(snap=tmp_path / "snap.db"))
+        backfill.preflight(ov, str(tmp_path / "library.db"))
+        out = capsys.readouterr().out
+        assert "http://***@rotator:3128" in out
+        assert "3.00 requests/s" in out
+
+    @pytest.mark.parametrize("change, why", [
+        (("{snap}", "{prod}"), "production library"),
+        (("write: no", "write: yes"), "import.write"),
+        (("[genius]", "[genius, lrclib]"), "lyrics.sources"),
+        (("plugins: lyrics", "plugins: zero"), "plugins"),
+    ])
+    def test_refuses(self, backfill, beetsdir, tmp_path, change, why):
+        text = self.GOOD.replace(*change).format(
+            snap=tmp_path / "snap.db", prod=tmp_path / "library.db")
+        with pytest.raises(backfill.Refused, match=why):
+            backfill.preflight(self.overlay(tmp_path, text),
+                               str(tmp_path / "library.db"))
+
+    def test_the_shipped_overlay_file_is_well_formed(self, backfill, beetsdir,
+                                                     tmp_path):
+        shipped = (SCRIPT.parent / "overlay.yaml").read_text()
+        text = shipped.replace(
+            "/home/debian/beets/genius-backfill/library-snapshot.db",
+            str(tmp_path / "snap.db"))
+        assert text != shipped
+        backfill.preflight(self.overlay(tmp_path, text),
+                           str(tmp_path / "library.db"))
+
+
+class TestWriteStep:
+    """The merged items, written by the fork with the production config, as
+    `genius-backfill.sh write` runs it."""
+
+    @pytest.fixture
+    def fork(self):
+        pytest.importorskip("bs4", reason="the lyrics plugin needs beautifulsoup4")
+        import beetsplug  # noqa: F401
+
+        saved = sys.modules.get("beetsplug.lyrics")
+        spec = importlib.util.spec_from_file_location("beetsplug.lyrics", FORK)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["beetsplug.lyrics"] = mod
+        try:
+            spec.loader.exec_module(mod)
+            yield mod
+        finally:
+            plugins._instances.clear()
+            cached_classproperty.cache.clear()
+            if saved is None:
+                sys.modules.pop("beetsplug.lyrics", None)
+            else:
+                sys.modules["beetsplug.lyrics"] = saved
+
+    def run(self, fork, lib, *argv):
+        plugin = fork.LyricsPlugin()
+        plugins._instances[:] = [plugin]
+        cached_classproperty.cache.clear()
+        (cmd,) = plugin.commands()
+        opts, args = cmd.parser.parse_args(list(argv))
+        cmd.func(lib, opts, args)
+
+    def test_writes_stored_lyrics_through_the_production_skip_file(
+            self, backfill, fork, prod, tmp_path, monkeypatch):
+        config["lyrics"]["sources"] = ["lrclib"]
+        skips = tmp_path / "skips-lyrics.txt"
+        config["lyrics"]["skip_file"] = str(skips)
+        add(prod, "a")
+        add(prod, "b")
+        # lrclib had nothing for either: both are in the production skip file.
+        skips.write_text("1\n2\n")
+        snap = take(backfill, prod, tmp_path)
+        found_by_genius(snap, 1, "found")
+        backfill.merge(str(snap), prod.path, ["genius"], apply=True)
+
+        def no_source(*_):
+            raise AssertionError("the write step asked a source")
+
+        monkeypatch.setattr(fork.LRCLib, "fetch", no_source)
+        written = []
+        monkeypatch.setattr(
+            Item, "write", lambda self, *a, **k: written.append(self.id))
+        log = tmp_path / "write.tsv"
+
+        # Without --skip-file '' the configured skip file drops the item.
+        self.run(fork, prod, "-w", "--log-file", str(log), "id:1")
+        assert written == []
+        self.run(fork, prod, "-w", "--skip-file", "", "--log-file", str(log),
+                 "id:1")
+        assert written == [1]
+        rows = [r.split("\t") for r in log.read_text().splitlines()[1:]]
+        assert [r[1:3] for r in rows] == [["rewritten", "genius"]]
+        item = prod.get_item(1)
+        assert item.lyrics == "found"
+        assert "lyrics_write_failed" not in item
+        # Again: nothing owed, nothing fetched, nothing written.
+        self.run(fork, prod, "-w", "--skip-file", "", "--log-file", str(log),
+                 "id:1")
+        assert written == [1]
