@@ -54,6 +54,8 @@ server. `start`, `stop`, `status` and `export` run on the other host.
 
 **On the run host (once):**
 
+0. **Requirements.** Linux with systemd, root (sudo), util-linux (`setpriv`,
+   `flock`), `python3-venv`. Debian 12 is what was tested.
 1. **User and settings.** Create a user, and put its settings in
    `/etc/default/genius-backfill`. Anything not set keeps the music server's value.
 
@@ -83,20 +85,28 @@ server. `start`, `stop`, `status` and `export` run on the other host.
    For a single IP that passes the challenge, used directly: `proxy: ''`,
    `threads: 1`, `genius_min_interval: 1.0`. Then run `start` again.
 
-The preflight refuses to start if:
+The preflight (`backfill.py preflight`, run by every `start`) refuses to start
+when:
 
-- `lyricsgenius` is missing. The fork would otherwise log every track `failed`
-  in minutes.
+- `lyricsgenius`, `beautifulsoup4` or `requests` is missing from the venv, or
+  beets is older than 2.13. Without `lyricsgenius` the fork would log every
+  track `failed` in minutes.
 - `pluginpath` holds no `lyrics.py`, or an older one without the pause wait.
   beets would otherwise load its bundled lyrics plugin.
+- the Genius key is missing: no `genius_api_keys_file` / `genius_api_key`, or the
+  keys file does not exist.
+- a `genius_proxy` would override the overlay's exit (see "Choosing the exit").
+- the config points at the production library or a snapshot that does not
+  exist, writes tags (`import.write`), turns on `lyrics.auto`, leaves `lyrics` out
+  of `plugins`, or asks a source other than Genius.
 
-It also refuses a config that points at a production library, writes tags, or
-asks a source other than Genius.
+Every reason is printed, and nothing starts.
 
 **Bringing results back, as often as you like, mid-run too:**
 
     run host:      sudo genius-backfill.sh export      # prints the file it wrote
-    (copy that file to the music server)
+    (copy that file to the music server, somewhere user debian can read,
+     e.g. /home/debian/beets/genius-backfill/, owned by debian)
     music server:  sudo genius-backfill.sh merge --snapshot /path/to/export-....db
                    sudo genius-backfill.sh merge --snapshot /path/to/export-....db --apply
                    sudo genius-backfill.sh write
@@ -131,9 +141,10 @@ The options:
 | The rotator | `http://100.64.10.14:3128` | About 3 of 13 exits pass the challenge. It also shares the exits with the imports' Discogs lanes. |
 | A dedicated IP | `http://<host>:<port>` (e.g. tinyproxy on a VPS) | Steadiest, if the IP passes. One URL = one IP as far as Genius sees. |
 | Two dedicated IPs | one proxy URL that spreads connections over both (e.g. HAProxy `balance leastconn` in front of two tinyproxies) | The fork keeps one connection per thread, so `threads: 2` puts one thread on each. |
-| Direct | `''` | The music server's own IP. A ban would then also block Genius in your browser for an hour. |
+| Direct | `''` | The run host's own IP. On the music server, a ban would also block Genius in your browser for an hour. |
 
-Check a candidate first, from the music server, with the beets venv's python:
+Check a candidate first, from the host that will run the backfill, with its
+beets venv's python:
 
     /home/debian/beets/venv/bin/python probe-genius-exit.py --proxy http://host:port --count 3
 
@@ -152,6 +163,12 @@ one track costs about 2 requests. Keep it at about 1 request/s per exit IP that 
 
 `start` prints the route and the resulting ceiling before it starts anything.
 
+**How long.** `library-snapshot.db.info` gives `without_lyrics`, the tracks the
+run will consider. Subtract the ones the run's skip file already holds, then
+divide by about 40k tracks/day per exit IP that passes. That is an estimate:
+the pace has not been measured on a real run. `status` shows the real rate
+once 1,000 tracks are done.
+
 ## Running
 
     sudo genius-backfill.sh start      # starts the unit genius-backfill (Nice 10, idle I/O)
@@ -159,7 +176,8 @@ one track costs about 2 requests. Keep it at about 1 request/s per exit IP that 
     sudo genius-backfill.sh stop       # SIGINT: commits what it found, then exits
     sudo genius-backfill.sh start      # resumes: found tracks have lyrics, misses are in the skip file
 
-The run's files, all in `/home/debian/beets/genius-backfill/`:
+The run's files, all in `$GB_BEETS_DIR/genius-backfill/` (on the music server,
+`/home/debian/beets/genius-backfill/`):
 
 | File | What it holds |
 |---|---|
@@ -167,6 +185,8 @@ The run's files, all in `/home/debian/beets/genius-backfill/`:
 | `genius.tsv` | One row per track: `found` / `not_found` / `failed`, with the Genius URL. |
 | `skips-genius.txt` | Tracks Genius has no lyrics for. A restart skips them. |
 | `error-lyrics.log` | Tag-write failures (from the write step). |
+| `export-<time>.db` | Exports, run host only. Delete them once merged. |
+| `merge-<time>.tsv`, `write-owed-ids.txt`, `written-ids-<time>.txt`, `write.tsv` | Merge reports, and the write step's queue, archive and item log. Music server only. |
 
 `failed` tracks were never really asked: the exit was challenged, the ban
 was in force, or a timeout hit. They stay out of the skip file, so the next
@@ -175,7 +195,10 @@ finished run stays down.
 
 What to watch in `status`: if most of the last 2,000 rows carry a Genius problem,
 the exit has gone bad (challenged). Stop the run, probe the exit, and change the
-proxy.
+proxy. `run.log` also logs `pausing Genius for ...` and `Every source is cooling
+down; waiting ...` each time Genius pauses. The run then waits; it does not
+fail tracks. `run:` in `status` reads `auto-restart` while a crashed run waits
+out its 15 minutes; `stop` cancels that.
 
 ## Merging into production
 
@@ -221,4 +244,14 @@ archived to `written-ids-<time>.txt`.
   take a new snapshot (`snapshot --replace`, **after** merging the old one),
   then `start` again. Genius's misses are already in `skips-genius.txt`, so
   only new and `failed` tracks are asked.
-- Disk: delete `library-snapshot.db*` once it is merged and written.
+- Disk: delete `library-snapshot.db*` and the exports once they are merged and
+  written.
+
+## Undoing a merge
+
+There is no undo command. Every merged track has `lyrics_backend:genius` in
+production, and its id is in the `merge-<time>.tsv` reports (outcome `merged`).
+To take them back out, clear the lyrics of those ids with `beet modify lyrics=
+id:...`, in batches like the write step (lyrics-gate.py `query` builds them).
+That clears the database. `beet modify` also writes the cleared value to the
+files' tags, unless you pass `-W`. Not tested: try it on a few ids first.
