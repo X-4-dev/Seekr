@@ -124,18 +124,15 @@ embedart:
 discard_weak:
     enabled: yes
     sources: [/mnt/data/uploaded_music]
-    # 2026-10-09 user decision: every miss is DELETED (dest empty), except
-    # no-candidate albums, which stay in the inbox. Duplicates are not seen by
-    # discard_weak (beets resolves them after import_task_choice) and stay too.
+    # 2026-10-09 user decision: discards are DELETED (dest empty), not moved.
+    # No-candidate albums and duplicates stay in the inbox.
     dest: ''
     log: /home/debian/beets/discarded.log
     track_count: discard
     no_candidates: park     # keep: an MB mirror outage would delete a whole run
-    max_distance: 0.0       # any skipped album with a candidate is discarded
+    max_distance: 0.71      # chosen for safety (user, 2026-10-09): closer misses are reviewed by hand
     dry_run: no
-    # Off: with max_distance 0 it could only add `spare`, which keeps an album
-    # whose folder names one of its candidates - exactly the misses to delete.
-    path_check: no
+    path_check: yes         # see "The path check": depends on folder names
     path_check_dry_run: no
     path_min_similarity: 0.8
     relabel_import_log: yes
