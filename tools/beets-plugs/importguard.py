@@ -1,0 +1,340 @@
+"""importguard: stop a `beet import` without leaving half-imported albums, and
+find and repair the ones a crash left behind.
+
+Why. beets adds an album to the library (the `user_query` stage) before later
+stages fetch its art and move and tag its files (`manipulate_files`), and
+several albums sit between those stages at any moment. Killed there (SIGKILL,
+OOM, or SIGTERM, which Python does not handle), an album is left with library
+rows pointing at files still in the inbox. On the next run beets resumes past
+it, and whatever it does with the leftover files makes it worse: in a live
+drive (2026-10-09) the 3 unmoved tracks of a 5-track album were re-imported as
+a new album and discarded by discard_weak, splitting the album between the
+library and discarded/. Ctrl-C is no better: beets aborts every pipeline thread
+and drops albums queued between stages, added ones included.
+
+1. A stop that drains (during `beet import`). The first SIGINT or SIGTERM
+   (SIGBREAK on Windows) no longer kills or aborts: beets stops reading new
+   albums, albums not yet added to the library are dropped (their files stay in
+   the inbox for the next run; nothing about them was written), and every album
+   already added finishes: art, file moves, tags. Then beets exits 130. A second
+   signal (5 s or more after the first; ones sooner are the same request, as
+   `systemctl stop` + `timeout` deliver two at once) falls back to beets' own
+   abort. Signals are only taken over while an
+   import runs, so other commands (`beet lyrics`) keep their Ctrl-C.
+
+2. `beet importcheck [--repair] [--since-item ID]`, for what a stop that could
+   not drain (SIGKILL, OOM, power loss) left:
+   - albums with items outside the library directory: their files were never
+     moved. With --repair, when every such file still exists: moved into place,
+     tags written to the whole album, art fetched and embedded if missing.
+   - items whose file does not exist (checked for the albums above, and for
+     every item with id > --since-item): cannot be repaired here.
+   - with --since-item, albums with an item above that id and no cover art:
+     with --repair, art is fetched and embedded.
+   Exit 0: nothing found (or, with --repair, all of it repaired);
+   2: something needs a human. Run it before the next import, so beets does not
+   resume over a half-moved album.
+
+Put `importguard` LAST in `plugins:` (it must wrap the importer stages after
+every other plugin has loaded, and its exit code is raised after discard_weak
+has disposed of its albums on cli_exit).
+"""
+import os
+import signal
+import sys
+import threading
+import time
+
+from beets import config, plugins, ui
+from beets.plugins import BeetsPlugin
+from beets.util import MoveOperation, pipeline
+
+EXIT_STOPPED = 130
+DEBOUNCE = 5.0
+_state = {"stop": threading.Event(), "stopped_at": 0.0, "dropped": 0, "previous": {},
+          "log": None, "exit_hooked": False}
+
+
+def _signals():
+    wanted = ["SIGINT", "SIGTERM", "SIGBREAK"]
+    return [getattr(signal, name) for name in wanted if hasattr(signal, name)]
+
+
+def request_stop(signum=None, frame=None):
+    """First call: drain. A later one: hand back to beets' own abort.
+
+    Signals within DEBOUNCE seconds of the first are the same request: under
+    `systemctl stop`, systemd SIGTERMs every process of the unit and `timeout`
+    forwards its own SIGTERM to beets, so beets gets two at once."""
+    log = _state["log"]
+    if _state["stop"].is_set():
+        if time.monotonic() - _state["stopped_at"] < DEBOUNCE:
+            return
+        _restore_signals()
+        if log:
+            log.warning("second stop signal: aborting now (albums in flight may "
+                        "be left half-imported; run `beet importcheck --repair`)")
+        raise KeyboardInterrupt
+    _state["stop"].set()
+    _state["stopped_at"] = time.monotonic()
+    if log:
+        log.warning("stop requested: finishing the albums already added to the "
+                    "library; the rest stay in the inbox for the next run")
+    if not _state["exit_hooked"]:
+        # Registered now, so it runs after every listener already on cli_exit
+        # (discard_weak disposes of its albums there).
+        _state["exit_hooked"] = True
+        BeetsPlugin.listeners.setdefault("cli_exit", []).append(_exit_stopped)
+
+
+def _exit_stopped(lib=None, **_kwargs):
+    if not _state["stop"].is_set():
+        return
+    log = _state["log"]
+    if log:
+        log.warning("import stopped early: {} album(s) not started, left for the "
+                    "next run", _state["dropped"])
+    if lib is not None:
+        lib._close()
+    sys.exit(EXIT_STOPPED)
+
+
+def _install_signals():
+    if threading.current_thread() is not threading.main_thread():
+        return
+    for sig in _signals():
+        try:
+            _state["previous"][sig] = signal.signal(sig, request_stop)
+        except (OSError, ValueError):
+            pass
+
+
+def _restore_signals():
+    for sig, handler in _state["previous"].items():
+        try:
+            signal.signal(sig, handler)
+        except (OSError, ValueError):
+            pass
+    _state["previous"].clear()
+
+
+# ----------------------------------------------------------------- stage gates
+
+
+def _is_sentinel(msg):
+    from beets.importer.tasks import SentinelImportTask
+    return isinstance(msg, SentinelImportTask)
+
+
+def _gate(inner, name):
+    """Pass messages to `inner`, except, once a stop is requested, albums: those
+    are dropped before this stage touches them. Sentinels (the end of a
+    folder) still pass."""
+    out = next(inner)
+    while True:
+        msg = yield out
+        if _state["stop"].is_set() and msg is not None and not _is_sentinel(msg):
+            _state["dropped"] += 1
+            out = pipeline.BUBBLE
+            continue
+        out = inner.send(msg)
+
+
+def _stop_reading(inner):
+    for msg in inner:
+        if _state["stop"].is_set():
+            return
+        yield msg
+
+
+def install_gates():
+    """Wrap the importer's stage factories. session.run builds its pipeline from
+    the module's attributes, so the wrappers are picked up by every import."""
+    from beets.importer import stages
+
+    if getattr(stages.user_query, "_importguard", False):
+        return
+    orig_read = stages.read_tasks
+    orig_lookup = stages.lookup_candidates
+    orig_query = stages.user_query
+
+    def read_tasks(session):
+        return _stop_reading(orig_read(session))
+
+    def lookup_candidates(session):
+        # Not needed for safety (nothing is written before user_query); saves
+        # looking up albums that would be dropped anyway.
+        return _gate(orig_lookup(session), "lookup")
+
+    def user_query(session):
+        # The album is added to the library inside this stage: one that has
+        # not reached it yet is dropped whole.
+        return _gate(orig_query(session), "user_query")
+
+    for fn in (read_tasks, lookup_candidates, user_query):
+        fn._importguard = True
+    stages.read_tasks = read_tasks
+    stages.lookup_candidates = lookup_candidates
+    stages.user_query = user_query
+
+
+# ----------------------------------------------------------------- importcheck
+
+
+def _raw_path(item):
+    path = item.path
+    return path if isinstance(path, bytes) else os.fsencode(path)
+
+
+def _inside(path, directory):
+    path = os.path.normcase(os.path.abspath(os.fsdecode(path)))
+    directory = os.path.normcase(os.path.abspath(os.fsdecode(directory)))
+    return path == directory or path.startswith(directory.rstrip(os.sep) + os.sep)
+
+
+def find_problems(lib, since_item=None):
+    """Returns (unmoved, missing, no_art):
+    unmoved  {album_id: [item, ...]} items outside the library directory
+    missing  [item, ...] items whose file does not exist
+    no_art   [album, ...] albums with an item above since_item and no art
+
+    The scan reads only ids and raw paths (beets stores paths inside the
+    library directory relative to it), so it stays cheap on a library of a
+    million items; only the few suspects are loaded as Items."""
+    directory = lib.directory
+    with lib.transaction() as tx:
+        rows = tx.query("SELECT id, path FROM items")
+    outside = []
+    for item_id, raw in rows:
+        path = os.fsdecode(raw)
+        # Relative: stored inside the library directory, by definition.
+        if os.path.isabs(path) and not _inside(path, directory):
+            outside.append(item_id)
+    unmoved = {}
+    for item_id in outside:
+        item = lib.get_item(item_id)
+        if item is not None:
+            unmoved.setdefault(item.album_id, []).append(item)
+
+    checked = {}
+    for album_id, items in unmoved.items():
+        album = lib.get_album(album_id) if album_id is not None else None
+        for item in (album.items() if album else items):
+            checked[item.id] = item
+    no_art = []
+    if since_item is not None:
+        for item in lib.items(f"id:{since_item + 1}.."):
+            checked[item.id] = item
+        album_ids = sorted({i.album_id for i in checked.values()
+                            if i.id > since_item and i.album_id is not None})
+        for album_id in album_ids:
+            album = lib.get_album(album_id)
+            if album and not album.artpath:
+                no_art.append(album)
+    missing = [item for item in checked.values()
+               if not os.path.exists(os.fsdecode(_raw_path(item)))]
+    return unmoved, missing, no_art
+
+
+def _art(lib, albums, log):
+    """Fetch missing cover art with fetchart's own code, then embed it as
+    embedart's automatic embed does. Explicitly: when the cover file is
+    already where beets keeps it (a kill after it was moved there), set_art
+    only records it and sends no art_set, so embedart would never run.
+    With embedart's `ifempty`, files that already carry art are left alone."""
+    loaded = {p.name: p for p in plugins.find_plugins()}
+    fetchart = loaded.get("fetchart")
+    if fetchart is None:
+        log.warning("importcheck: fetchart is not loaded; art not fetched")
+        return
+    fetchart.batch_fetch_art(lib, albums, force=False, quiet=True)
+    embed = loaded.get("embedart")
+    if embed is None or not (embed.config["auto"].get(bool) and ui.should_write()):
+        return
+    for album in albums:
+        album.load()
+        if album.artpath:
+            embed.process_album(album)
+
+
+def importcheck(lib, opts, log):
+    since = opts.since_item
+    if not (config["import"]["move"].get(bool) or config["import"]["copy"].get(bool)):
+        # Imports leave files where they are: "outside the library" is normal.
+        ui.print_("importcheck: imports neither move nor copy; nothing to check")
+        return
+    operation = (MoveOperation.MOVE if config["import"]["move"].get(bool)
+                 else MoveOperation.COPY)
+    unmoved, missing, no_art = find_problems(lib, since)
+    missing_ids = {item.id for item in missing}
+    broken = 0
+
+    for album_id, items in sorted(unmoved.items(), key=lambda kv: str(kv[0])):
+        album = lib.get_album(album_id) if album_id is not None else None
+        label = (f"{album.albumartist} - {album.album} (album {album_id})" if album
+                 else f"singleton item(s) {[i.id for i in items]}")
+        lost = [i for i in items if i.id in missing_ids]
+        ui.print_(f"unmoved: {label}: {len(items)} item(s) outside the library"
+                  + (f", {len(lost)} with no file" if lost else ""))
+        if lost or not opts.repair:
+            broken += 1
+            continue
+        for item in items:
+            item.move(operation=operation)  # as the import was configured
+            item.store()
+        targets = album.items() if album else items
+        for item in targets:
+            item.try_write()
+        if album:
+            # Fetches only when missing; embeds into files that lack it.
+            _art(lib, [album], log)
+            album.load()
+            # Leftover empty inbox folders are pruned by the next import.
+        ui.print_(f"  repaired: moved {len(items)} file(s) into place, tags written"
+                  + (", art in place" if album and album.artpath else ", no art found"))
+
+    in_unmoved = {i.id for items in unmoved.values() for i in items}
+    for item in missing:
+        if item.id in in_unmoved:
+            continue
+        broken += 1
+        ui.print_(f"missing file: item {item.id} {item.artist} - {item.title}: "
+                  f"{os.fsdecode(_raw_path(item))}")
+
+    if no_art:
+        ui.print_(f"no cover art: {len(no_art)} album(s) with items above id {since}")
+        if opts.repair:
+            _art(lib, no_art, log)
+            still = [a for a in no_art if (a.load() or True) and not a.artpath]
+            ui.print_(f"  art fetched for {len(no_art) - len(still)}; "
+                      f"{len(still)} still without (no source had any)")
+    if broken:
+        ui.print_(f"importcheck: {broken} problem(s) need a human")
+        sys.exit(2)
+    ui.print_("importcheck: ok")
+
+
+class ImportGuard(BeetsPlugin):
+    def __init__(self):
+        super().__init__()
+        _state["log"] = self._log
+        install_gates()
+        # Only while an import runs: other commands keep their own Ctrl-C.
+        self.register_listener("import_begin", self._begin)
+
+    def _begin(self, session=None, **_kwargs):
+        _state["stop"].clear()
+        _state["dropped"] = 0
+        _install_signals()
+
+    def commands(self):
+        cmd = ui.Subcommand(
+            "importcheck",
+            help="find (and --repair) albums a killed import left half-imported")
+        cmd.parser.add_option("--repair", action="store_true", default=False,
+                              help="move unmoved files into place, write tags, "
+                                   "fetch missing art")
+        cmd.parser.add_option("--since-item", type="int", default=None,
+                              help="also check files and art of items above this id")
+        cmd.func = lambda lib, opts, args: importcheck(lib, opts, self._log)
+        return [cmd]
