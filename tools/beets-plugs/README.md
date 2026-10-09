@@ -118,6 +118,10 @@ Every beets plugin in the repo lives here, for two deploy targets:
   `musicbrainz.ratelimit` is the only limit. See
   [Deploying `fastsources`](#deploying-fastsources) below.
   Tests: `tests/test_beets_fastsources.py`.
+- `discogsfallback.py`: asks Discogs about an album only when MusicBrainz and
+  Deezer found no strong match (96% of albums did on the 2026-10-01 imports).
+  See [Deploying `discogsfallback`](#deploying-discogsfallback) below.
+  Tests: `tests/test_beets_discogsfallback.py`.
 - `filenametracks.py`: fills in missing track numbers and titles from filenames,
   so beets stops swapping untagged tracks of similar length. Used by both. See
   [Deploying `filenametracks`](#deploying-filenametracks) below.
@@ -664,6 +668,31 @@ precondition for looking up several albums at once.
    `musicbrainz: {ratelimit: 40, ratelimit_interval: 1}`.
 3. `beet version` lists `fastsources`. A beets without the internals it patches
    logs `MusicBrainz left at beets' own pacing` and imports as before.
+
+## Deploying `discogsfallback`
+
+Discogs allows 60 requests a minute per IP and beets spends ~3.5 per album on it,
+which caps an import at ~1,000 albums an hour from one IP. On the 2026-10-01
+imports, 1,818 of 1,886 lookups (96%) ended in a strong match whose best
+candidate came from MusicBrainz or Deezer.
+
+With the plugin, each album is first looked up with Discogs' text search held
+back. Only if that pass is below `skip_at` (default `strong`) does Discogs search,
+and its candidates are scored and ranked with the others as beets would. Lookup
+by an id in the files, and single-track imports, ask Discogs as before.
+
+**Behaviour change:** an album that MusicBrainz or Deezer match strongly no
+longer gets a Discogs candidate, so Discogs can't win it with a closer one (at
+most 50 of the 1,886 albums above). Weak, medium and unmatched albums are asked
+exactly as before.
+
+1. Copy `discogsfallback.py` into `/home/debian/beets/plugins`.
+2. Add `discogsfallback` to `plugins:`, after `beettiming` so beettiming doesn't
+   record the held-back searches as near-zero Discogs spans (either order works).
+   Optional: `discogsfallback: {skip_at: medium}` to skip Discogs for medium
+   matches too.
+3. `beet version` lists it. `beet -v import` ends with `Discogs searched for N of
+   M albums`; in the beettiming report, Discogs' candidates count drops to N.
 
 ## Running `autotag.sh` automatically
 
