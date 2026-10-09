@@ -785,6 +785,28 @@ class TestLogFile:
         assert time.monotonic() >= resume
         assert [r[1] for r in self.rows(log)[1:]] == ["not_found"] * 5
 
+    @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_wait_for_every_source_waits_out_one_paused_source(
+            self, lib, lyrics, monkeypatch, tmp_path, threads):
+        # The backfill's lrcmux + Genius: during a Genius pause lrcmux still
+        # answers, and every track it missed would be failed, not skipped.
+        config["lyrics"]["sources"] = ["lrcmux", "genius"]
+        config["lyrics"]["genius_api_key"] = "key"
+        config["lyrics"]["wait_for_every_source"] = True
+        resume = time.monotonic() + 0.3
+        monkeypatch.setattr(lyrics.Genius, "warm", lambda self: None)
+        monkeypatch.setattr(lyrics.Genius, "paused_for",
+                            lambda self: max(resume - time.monotonic(), 0.0))
+        monkeypatch.setattr(lyrics.Genius, "fetch", lambda *_: None)
+        monkeypatch.setattr(lyrics.LRCMux, "fetch", lambda *_: None)
+        for n in range(3):
+            add_item(lib, title=f"t{n}")
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "-t", threads, "--log-file", str(log))
+        assert time.monotonic() >= resume
+        assert [r[1] for r in self.rows(log)[1:]] == ["not_found"] * 3
+
     def test_a_paused_source_does_not_hold_up_one_that_answers(
             self, lib, lyrics, monkeypatch, tmp_path):
         config["lyrics"]["sources"] = ["lrclib", "genius"]

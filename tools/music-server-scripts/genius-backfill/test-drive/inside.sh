@@ -18,14 +18,19 @@
 #      nothing; then the "unit" (stubbed systemd-run, foreground) asks only
 #      its 9 tracks; a plain start resumes the saved partition, a different
 #      one is refused
+#      (lrcmux, a local stand-in that answers 404, is asked first)
 #   3. host B: the other 9
-#   4. Genius "finds" 1-9 on A and 10-12 on B; production meanwhile gets
-#      lyrics for item 2 elsewhere
+#   4. Genius "finds" 1-9 on A and lrcmux 10-12 on B; production meanwhile
+#      gets lyrics for item 2 elsewhere
 #   5. both export (one self-contained file each), carried back
 #   6. music server: merge each export: dry run changes nothing; --apply waits
 #      for a held autotag lock; 8 + 3 merged (not item 2)
 #   7. music server: write: item 3's file is unwritable -> 10 written into the
 #      tags, item 3 stays owed; fixed, a second write finishes it
+#   8. a periodic update: 3 new tracks imported; snapshot --replace;
+#      partition 1 --since previous counts only them; on host A a plain start
+#      is refused (new snapshot), the update's query replaces the old
+#      partition and asks only the 3 new tracks
 set -uo pipefail
 
 pass=0 fail=0
@@ -70,6 +75,8 @@ lyrics:
     sources: [lrclib]
     lrclib:
         url: http://127.0.0.1:9/api
+    lrcmux:
+        url: http://127.0.0.1:8099
     proxy: http://100.64.10.14:3128
     genius_api_keys_file: $B/genius_keys.txt
     log_file: $B/lyrics.tsv
@@ -164,20 +171,26 @@ BWORK=/srv/lyrics2/beets/genius-backfill
 setup_host lyrics
 setup_host lyrics2
 logged_ids() { awk -F'\t' 'NR > 1 { print $4 }' "$1" | sort -n | uniq | tr '\n' ' '; }
-found_in() {  # found_in <user> <snapshot> <first id> <last id>
+found_in() {  # found_in <user> <snapshot> <first id> <last id> <source>
     setpriv --reuid="$1" --regid="$1" --init-groups env HOME="/srv/$1" \
-        "/srv/$1/beets/venv/bin/python" - "$2" "$3" "$4" <<'EOF'
+        "/srv/$1/beets/venv/bin/python" - "$2" "$3" "$4" "$5" <<'EOF'
 import sys
 from beets.library import Library
 snap = Library(sys.argv[1])
+source = sys.argv[4]
 for i in range(int(sys.argv[2]), int(sys.argv[3]) + 1):
     item = snap.get_item(i)
-    item.lyrics = f"genius words {i}"
-    item["lyrics_backend"] = "genius"
-    item["lyrics_url"] = f"https://genius.com/{i}"
+    item.lyrics = f"{source} words {i}"
+    item["lyrics_backend"] = source
+    item["lyrics_url"] = f"https://{source}.example/{i}"
     item.store()
 EOF
 }
+# lrcmux stand-in: 404 for every track (lrcmux's "no lyrics"), so the run
+# asks it and no request leaves the container.
+install -d /tmp/lrcmux-empty
+python3 -m http.server 8099 --bind 127.0.0.1 --directory /tmp/lrcmux-empty >/dev/null 2>/tmp/lrcmux.log &
+lrcmux_asked() { grep -c '"GET /get?' /tmp/lrcmux.log || true; }
 
 echo "--- 1. snapshot and partition on the music server, carried to both hosts"
 "$GB" snapshot; check "snapshot taken" test -f "$WORK/library-snapshot.db"
@@ -214,6 +227,9 @@ check "the unit asked for the partition, missing only" \
 check "the unit ran as the run host's user" grep -qx -- "--uid=lyrics" /tmp/unit-properties
 check "the unit stops with SIGINT" grep -qx KillSignal=SIGINT /tmp/unit-properties
 check "host A asked only its 9 tracks" test "$(logged_ids "$AWORK/genius.tsv")" = "1 2 3 4 5 6 7 8 9 "
+check "lrcmux was asked for each of them" test "$(lrcmux_asked)" -ge 9
+check "the unit runs in UTC (for added: queries)" grep -qx -- "--setenv=TZ=UTC" /tmp/unit-properties
+check "preflight listed both sources" grep -q "sources:  lrcmux, genius" /tmp/start3
 check "the partition is saved" test "$(cat "$AWORK/partition")" = "$Q1"
 host_a start > /tmp/start4 2>&1; check "a start without a query resumes the saved partition" test $? -eq 0
 check "  ... the same 9 again (all failed)" test "$(grep -c $'\tfailed\t' "$AWORK/genius.tsv")" = 18
@@ -231,9 +247,9 @@ host_b start "$Q2" > /tmp/startb 2>&1; check "host B started" test $? -eq 0
 check "host B asked only its 9 tracks" test "$(logged_ids "$BWORK/genius.tsv")" = "10 11 12 13 14 15 16 17 18 "
 check "production lyrics untouched" test "$(sql "$B/library.db" "SELECT COUNT(*) FROM items WHERE lyrics != ''")" = 0
 
-echo "--- 4. Genius finds 1-9 on host A and 10-12 on host B"
-found_in lyrics "$AWORK/library-snapshot.db" 1 9
-found_in lyrics2 "$BWORK/library-snapshot.db" 10 12
+echo "--- 4. Genius finds 1-9 on host A, lrcmux finds 10-12 on host B"
+found_in lyrics "$AWORK/library-snapshot.db" 1 9 genius
+found_in lyrics2 "$BWORK/library-snapshot.db" 10 12 lrcmux
 as_debian "$PY" - "$B/library.db" <<'EOF'
 import sys
 from beets.library import Library
@@ -264,7 +280,7 @@ check "merge said it was waiting" grep -q "waiting for it to finish" /tmp/merge
 "$GB" merge --apply --snapshot /tmp/carried-b.db > /tmp/merge-b; cat /tmp/merge-b
 check "host B's 3 merged" grep -q "merged 3, owed 0" /tmp/merge-b
 check "item 1 merged" test "$(sql "$B/library.db" 'SELECT lyrics FROM items WHERE id = 1')" = "genius words 1"
-check "item 12 merged" test "$(sql "$B/library.db" 'SELECT lyrics FROM items WHERE id = 12')" = "genius words 12"
+check "item 12 merged (lrcmux)" test "$(sql "$B/library.db" 'SELECT lyrics FROM items WHERE id = 12')" = "lrcmux words 12"
 check "item 2 kept production's lyrics" test "$(sql "$B/library.db" 'SELECT lyrics FROM items WHERE id = 2')" = "lrclib words 2"
 check "11 ids owe a write" test "$(grep -c . "$WORK/write-owed-ids.txt")" = 11
 check "nothing written to files by the merges" diff -q /tmp/audio-before <(fingerprint)
@@ -280,7 +296,7 @@ chown root:root "$path3"
 "$GB" write > /tmp/write1; cat /tmp/write1
 tag() { "$PY" -c "import mediafile,sys; print(mediafile.MediaFile(sys.argv[1]).lyrics or '')" "$1"; }
 check "item 1's tags have the Genius lyrics" test "$(tag "$path1")" = "genius words 1"
-check "item 12's tags (host B) have the Genius lyrics" test "$(tag "$path12")" = "genius words 12"
+check "item 12's tags (host B) have the lrcmux lyrics" test "$(tag "$path12")" = "lrcmux words 12"
 check "item 2's file untouched" test -z "$(tag "$path2")"
 check "item 3 failed and stays owed" test "$(cat "$WORK/write-owed-ids.txt")" = 3
 check "the write said so" grep -q "1 write(s) failed" /tmp/write1
@@ -294,6 +310,44 @@ check "nothing owed" test ! -e "$WORK/write-owed-ids.txt"
 "$GB" write | grep -q "Nothing to write"; check "a third write has nothing to do" test $? -eq 0
 host_a status > /tmp/status; check "status runs on a run host" test $? -eq 0
 cat /tmp/status
+
+echo "--- 8. a periodic update: only what was imported since the last snapshot"
+sleep 2  # the new imports' `added` after the first snapshot's second
+as_debian "$PY" - <<'EOF'
+import os, mediafile
+FRAME = bytes([0xFF, 0xF3, 0x18, 0xC0]) + bytes(32)
+folder = "/mnt/data/inbox/Album 7"
+os.makedirs(folder)
+for n in range(1, 4):
+    path = f"{folder}/{n:02d}.mp3"
+    with open(path, "wb") as fh:
+        fh.write(FRAME * 900)
+    f = mediafile.MediaFile(path)
+    f.albumartist = f.artist = "Drive Artist"
+    f.album, f.title, f.track = "Album 7", f"Song 7-{n}", n
+    f.save()
+EOF
+as_debian "$VENV/bin/beet" import -A -q /mnt/data/inbox >/dev/null 2>&1
+check "3 new tracks imported (ids 19-21)" test "$(sql "$B/library.db" 'SELECT group_concat(id) FROM items WHERE id > 18')" = "19,20,21"
+"$GB" snapshot --replace > /dev/null
+check "the replaced snapshot's info is kept" test -f "$WORK/library-snapshot.db.prev.info"
+"$GB" partition 1 --since previous > /tmp/partition-update; cat /tmp/partition-update
+check "only the 3 new tracks count" grep -q $'^1/1\t.*\t3 tracks$' /tmp/partition-update
+QU="$(awk -F'\t' '$1 == "1/1" { print $2 }' /tmp/partition-update)"
+check "the update's query adds an added: bound" grep -q "^id:0\.\. added:[0-9T:-]*\.\.$" <<< "$QU"
+install -o lyrics -g lyrics -m 0644 "$WORK/library-snapshot.db" "$WORK/library-snapshot.db.info" "$AWORK/"
+host_a start > /tmp/start-old 2>&1
+check "a plain start on the new snapshot is refused" grep -q "the snapshot changed since partition" /tmp/start-old
+rows_before="$(wc -l < "$AWORK/genius.tsv")"
+eval "host_a start $QU" > /tmp/start-update 2>&1
+check "the update starts with its query" test $? -eq 0
+check "  ... replacing the old partition" grep -q "New snapshot: partition 'id:0..9' replaced" /tmp/start-update
+check "  ... and asks only the new tracks" \
+    test "$(tail -n +"$((rows_before + 1))" "$AWORK/genius.tsv" | awk -F'\t' '{ print $4 }' | sort -n | tr '\n' ' ')" = "19 20 21 "
+check "  ... with that query, missing only" \
+    test "$(tail -n 3 /tmp/unit-command | tr '\n' ' ')" = "--missing-only $QU "
+host_a start "$Q1" > /tmp/start-back 2>&1
+check "the new snapshot's partition is now the one kept" grep -q "this host's partition is 'id:0.. added:" /tmp/start-back
 
 echo "=== $pass passed, $fail failed"
 (( fail == 0 ))

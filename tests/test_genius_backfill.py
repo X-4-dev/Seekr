@@ -118,6 +118,23 @@ class TestSnapshot:
         backfill.snapshot(prod.path, str(out), replace=True)
         assert lyrics_of(out, 1) == ""
 
+    def test_a_replaced_snapshot_s_info_is_kept_for_since_previous(
+            self, backfill, prod, tmp_path):
+        add(prod, "a")
+        out = take(backfill, prod, tmp_path)
+        first = json.loads((tmp_path / "snap.db.info").read_text())
+        backfill.snapshot(prod.path, str(out), replace=True)
+        prev = json.loads((tmp_path / "snap.db.prev.info").read_text())
+        assert prev == first
+        assert backfill.parse_since("previous", str(out)) == first["taken_epoch"]
+
+    def test_since_previous_needs_a_replaced_snapshot(self, backfill, prod,
+                                                      tmp_path):
+        add(prod, "a")
+        out = take(backfill, prod, tmp_path)
+        with pytest.raises(backfill.Refused, match="prev.info"):
+            backfill.parse_since("previous", str(out))
+
     def test_an_export_is_one_self_contained_file(self, backfill, prod,
                                                   tmp_path):
         # The run's snapshot, exported mid-run to take to the music server.
@@ -218,6 +235,29 @@ class TestMerge:
         assert [r[1] for r in rows] == ["has_lyrics", "moved", "moved", "merged"]
         assert rows[0][2] == "/music/a.mp3"
 
+    def test_the_run_s_sources_by_default_and_already_rows_unreported(
+            self, backfill, prod, tmp_path):
+        # The run asks lrcmux, then Genius: both are its lyrics. Lyrics both
+        # databases already share (an old import's) are counted, not listed.
+        add(prod, "a")
+        add(prod, "b")
+        add(prod, "c", lyrics="old import", lyrics_backend="lrcmux")
+        snap = take(backfill, prod, tmp_path)
+        found_by_genius(snap, 1, "from lrcmux", lyrics_backend="lrcmux")
+        found_by_genius(snap, 2, "from genius")
+        report = tmp_path / "report.tsv"
+        counts = backfill.merge(str(snap), prod.path,
+                                list(backfill.RUN_SOURCES), apply=True,
+                                report=str(report))
+        assert (counts["merged"], counts["already"]) == (2, 1)
+        assert lyrics_of(prod.path, 1) == "from lrcmux"
+        assert flex(prod.path, 1)["lyrics_backend"] == "lrcmux"
+        rows = [r.split("\t") for r in report.read_text().splitlines()[1:]]
+        assert [r[:2] for r in rows] == [["1", "merged"], ["2", "merged"]]
+        # The CLI's default is the run's sources too (dry run: 0 to merge).
+        assert backfill.main(["merge", "--snapshot", str(snap), "--library",
+                              str(prod.path)]) == 0
+
     def test_a_removed_item_is_gone(self, backfill, prod, tmp_path):
         add(prod, "a")
         snap = take(backfill, prod, tmp_path)
@@ -278,7 +318,7 @@ class TestPartition:
         snap = take(backfill, prod, tmp_path)
         # Owed: ids 5..10 (six tracks); ids 1..4 have lyrics.
         parts = backfill.partition(str(snap), 3)
-        assert parts == [("id:0..6", 2), ("id:7..8", 2), ("id:9..", 2)]
+        assert parts == [(["id:0..6"], 2), (["id:7..8"], 2), (["id:9.."], 2)]
 
     def test_skipped_tracks_do_not_count(self, backfill, prod, tmp_path):
         for n in range(6):
@@ -288,18 +328,19 @@ class TestPartition:
         skips.write_text("1\n2\n3\n")
         # Owed: ids 4..6.
         assert backfill.partition(str(snap), 2, [str(skips)]) == [
-            ("id:0..4", 1), ("id:5..", 2)]
+            (["id:0..4"], 1), (["id:5.."], 2)]
 
     def test_more_parts_than_tracks(self, backfill, prod, tmp_path):
         add(prod, "a")
         add(prod, "b")
         snap = take(backfill, prod, tmp_path)
-        assert backfill.partition(str(snap), 5) == [("id:0..1", 1), ("id:2..", 1)]
+        assert backfill.partition(str(snap), 5) == [(["id:0..1"], 1),
+                                                    (["id:2.."], 1)]
 
     def test_one_part_is_everything(self, backfill, prod, tmp_path):
         add(prod, "a")
         snap = take(backfill, prod, tmp_path)
-        assert backfill.partition(str(snap), 1) == [("id:0..", 1)]
+        assert backfill.partition(str(snap), 1) == [(["id:0.."], 1)]
 
     def test_nothing_left(self, backfill, prod, tmp_path):
         add(prod, "a", lyrics="words")
@@ -315,6 +356,61 @@ class TestPartition:
         found = [sorted(i.id for i in prod.items(q))
                  for q, _ in backfill.partition(str(snap), 3)]
         assert found == [[1, 2], [3, 4], [5, 6, 7]]
+
+    def added_at(self, prod, item_id, epoch):
+        item = prod.get_item(item_id)
+        item.added = epoch
+        item.store()
+
+    def test_since_counts_and_asks_only_newer_imports(self, backfill, prod,
+                                                      tmp_path):
+        # A periodic update. Years apart, so no time zone moves a track
+        # across the line (beets reads the query in this host's zone; the
+        # run sets TZ=UTC).
+        old, new = 1_600_000_000, 1_800_000_000  # 2020, 2027
+        since = 1_700_000_000                    # 2023-11-14T22:13:20Z
+        for n in range(6):
+            add(prod, f"t{n}")
+            self.added_at(prod, n + 1, new if n % 2 else old)
+        add(prod, "has", lyrics="words")
+        self.added_at(prod, 7, new)
+        snap = take(backfill, prod, tmp_path)
+        parts = backfill.partition(str(snap), 2, since=since)
+        assert parts == [
+            (["id:0..3", "added:2023-11-14T22:13:20.."], 1),
+            (["id:4..", "added:2023-11-14T22:13:20.."], 2),
+        ]
+        found = [sorted(i.id for i in prod.items(q)
+                        if not i.lyrics)  # the run adds --missing-only
+                 for q, _ in parts]
+        assert found == [[2], [4, 6]]
+
+    def test_since_with_nothing_new(self, backfill, prod, tmp_path):
+        add(prod, "a")
+        self.added_at(prod, 1, 1_600_000_000)
+        snap = take(backfill, prod, tmp_path)
+        with pytest.raises(backfill.Refused, match="added since"):
+            backfill.partition(str(snap), 1, since=1_700_000_000)
+
+    def test_cli_prints_shell_quoted_queries(self, backfill, prod, tmp_path,
+                                            capsys):
+        add(prod, "a")
+        self.added_at(prod, 1, 1_800_000_000)
+        snap = take(backfill, prod, tmp_path)
+        capsys.readouterr()
+        assert backfill.main(["partition", "--snapshot", str(snap), "--parts",
+                              "1", "--since", "2023-11-14T22:13:20+00:00"]) == 0
+        out = capsys.readouterr().out.splitlines()
+        assert out == [
+            "# tracks added since 2023-11-14T22:13:20 UTC",
+            "1/1\tid:0.. added:2023-11-14T22:13:20..\t1 tracks",
+        ]
+
+    def test_since_rejects_a_non_time(self, backfill, prod, tmp_path):
+        add(prod, "a")
+        snap = take(backfill, prod, tmp_path)
+        with pytest.raises(backfill.Refused, match="ISO 8601"):
+            backfill.parse_since("last tuesday", str(snap))
 
 
 class TestPreflight:
@@ -372,6 +468,45 @@ class TestPreflight:
             backfill.preflight(self.overlay(tmp_path, text),
                                str(tmp_path / "library.db"))
 
+    @pytest.mark.parametrize("sources, extra, why", [
+        ("[lrcmux, genius]", "", "wait_for_every_source is off"),
+        ("[genius, lrcmux]", "    wait_for_every_source: yes\n", "lyrics.sources"),
+        ("[lrcmux, lrclib]", "", "lyrics.sources"),
+        ("[]", "", "lyrics.sources"),
+    ])
+    def test_refuses_these_sources(self, backfill, beetsdir, tmp_path,
+                                   sources, extra, why):
+        text = self.GOOD.replace("[genius]", sources).format(
+            snap=tmp_path / "snap.db") + extra
+        with pytest.raises(backfill.Refused, match=why):
+            backfill.preflight(self.overlay(tmp_path, text),
+                               str(tmp_path / "library.db"))
+
+    def test_lrcmux_then_genius_waiting_for_both_passes(
+            self, backfill, beetsdir, tmp_path, capsys):
+        text = self.GOOD.replace("[genius]", "[lrcmux, genius]").format(
+            snap=tmp_path / "snap.db") + "    wait_for_every_source: yes\n"
+        backfill.preflight(self.overlay(tmp_path, text),
+                           str(tmp_path / "library.db"))
+        out = capsys.readouterr().out
+        assert "sources:  lrcmux, genius" in out
+        assert "lrcmux:   via http://***@rotator:3128" in out
+
+    def test_lrcmux_alone_needs_no_genius(self, backfill, beetsdir, tmp_path,
+                                          monkeypatch):
+        import importlib.util
+        real = importlib.util.find_spec
+        monkeypatch.setattr(
+            importlib.util, "find_spec",
+            lambda name, *a: None if name == "lyricsgenius" else real(name, *a))
+        cfg = beetsdir / "config.yaml"  # no Genius key anywhere
+        cfg.write_text(cfg.read_text().replace("genius_api_keys_file:",
+                                               "unused:"))
+        text = self.GOOD.replace("[genius]", "[lrcmux]").format(
+            snap=tmp_path / "snap.db")
+        backfill.preflight(self.overlay(tmp_path, text),
+                           str(tmp_path / "library.db"))
+
     def test_a_single_key_config_passes(self, backfill, beetsdir, tmp_path):
         # No genius_api_keys_file anywhere: the plugin's defaults are not
         # loaded, so reading it used to raise NotFoundError.
@@ -408,7 +543,9 @@ class TestPreflight:
 
     @pytest.mark.parametrize("fork, why", [
         (None, "bundled lyrics plugin"),
-        ("def fetch(): pass\n", "predates the Genius pause wait"),
+        ("def fetch(): pass\n", "predates this backfill"),
+        # The pause wait alone: an older build of this branch.
+        ("def paused_for(): pass\n", "predates this backfill"),
     ])
     def test_refuses_without_the_current_fork(self, backfill, beetsdir,
                                               tmp_path, fork, why):

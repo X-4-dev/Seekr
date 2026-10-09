@@ -34,8 +34,9 @@ beets plugins the import uses (`discard_weak`, `beettiming`, `indexedpaths`, the
 lyrics fork and others) and the beets config are documented in
 `tools/beets-plugs/README.md`. `tag-census.py` and `strip-census-tags.py` in the
 parent directory are separate, manual tools, not part of a run. So is
-`../genius-backfill/`: the one-off Genius pass over the tracks the import's
-lyrics sources missed. Its `merge` and `write` take this pipeline's lock.
+`../genius-backfill/`: the lrcmux + Genius pass over the tracks the import's
+LRCLIB mirror missed, run once over the library and then periodically for new
+imports. Its `merge` and `write` take this pipeline's lock.
 
 ## What a run does
 
@@ -194,16 +195,18 @@ cannot say whether the step worked. The step fails when any of these happen:
   a row it found lyrics for, or a `not_found` row (every source answered, none had
   lyrics). A `present` row names the source of lyrics stored earlier, so it does
   not count.
-  Tracks it was never asked about leave the count as it was. When the local LRCLIB
-  mirror finds a track, lrcmux is not asked, so lrcmux's count carries on through it.
+  Tracks it was never asked about leave the count as it was. (With more than one
+  source configured, a source asked only after another found nothing keeps its
+  count through the tracks the earlier one found. The music server's config has
+  one source, the mirror, since 2026-10-09.)
 - `error: ...` (the track itself broke) and `out of time ... before <source>`
   (never asked) are put down to no source.
 
 The gate's report is printed in the run log, for example:
 
     lyrics: 5 failed, 5 found
-    lyrics: lrcmux failed on 5 item(s), at most 5 in a row
-    lyrics: FAILED: lrcmux failed on 5 item(s) in a row (limit 5) - it looks down
+    lyrics: lrclib failed on 5 item(s), at most 5 in a row
+    lyrics: FAILED: lrclib failed on 5 item(s) in a row (limit 5) - it looks down
 
 In a run that **passes**, the few tracks that ended `failed` drop off the pending
 list and stay without lyrics; they are in that run's log. Keeping them would retry
@@ -249,7 +252,9 @@ tracks. `failed` tracks never go into a skip file.
 
 ### The lrclib mirror is started for the step
 
-beets asks the local lrclib mirror (`tools/lrclib-server`) first. The mirror stays
+beets asks only the local lrclib mirror (`tools/lrclib-server`); lrcmux and Genius
+are left to the separate backfill (`../genius-backfill/`), which also covers new
+imports with periodic `partition --since` runs. The mirror stays
 stopped between runs, so its 243 GB database is not read while nobody needs it. The
 step starts the `lrclib` container, waits until its search answers 200 (a few
 seconds; at most `AUTOTAG_LRCLIB_READY_SEC`, 300), runs `beet lyrics`, and stops it

@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 #
-# genius-backfill.sh - the Genius lyrics backfill on the music server (README.md).
+# genius-backfill.sh - the lyrics backfill (lrcmux, then Genius) for the tracks
+#                      the import's LRCLIB mirror had nothing for (README.md).
 #
 # Usage: sudo genius-backfill.sh snapshot [--replace]
 #             copy library.db to the snapshot the run works on
-#        sudo genius-backfill.sh partition N
+#        sudo genius-backfill.sh partition N [--since DATETIME|previous]
 #             split the snapshot's tracks without lyrics into N id ranges
-#             (beets queries), one per run host
-#        sudo genius-backfill.sh start [QUERY]
+#             (beets queries), one per run host; --since: only tracks
+#             imported since then (a periodic update)
+#        sudo genius-backfill.sh start [QUERY...]
 #             start (or resume) the run as the systemd unit genius-backfill;
 #             QUERY (from `partition`) limits this host to its part, and is
-#             saved: later starts reuse it
+#             saved with the snapshot it was given for: later starts reuse it
 #        sudo genius-backfill.sh stop
 #             stop it; it commits what it found first (SIGINT)
 #             genius-backfill.sh status
@@ -51,11 +53,12 @@ SNAPSHOT="$WORK/library-snapshot.db"
 OVERLAY="$WORK/overlay.yaml"
 RUN_LOG="$WORK/run.log"            # the run's console output
 FOUND_LOG="$WORK/genius.tsv"       # the run's item log: one row per track
-SKIP_FILE="$WORK/skips-genius.txt" # tracks Genius has no lyrics for
+SKIP_FILE="$WORK/skips-genius.txt" # tracks no source of the run has lyrics for
 ERROR_LOG="$WORK/error-lyrics.log"
 OWED_FILE="$WORK/write-owed-ids.txt"
 WRITE_LOG="$WORK/write.tsv"        # the write step's item log
 QUERY_FILE="$WORK/partition"       # this host's beets query, one arg per line
+QUERY_SNAPSHOT="$WORK/partition.snapshot"  # which snapshot it was given for
 UNIT="genius-backfill"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -69,7 +72,7 @@ fi
 AUTOTAG_LOCK="${AUTOTAG_LOCK_FILE:-/run/lock/autotag.lock}"
 LYRICS_GATE="${LYRICS_GATE:-/home/debian/import_tracks/scripts/lyrics-gate.py}"
 
-usage() { sed -n '3,32p' "$0" | sed 's/^# \?//'; }
+usage() { sed -n '3,34p' "$0" | sed 's/^# \?//'; }
 die() { echo "genius-backfill: $*" >&2; exit 1; }
 need_root() { (( EUID == 0 )) || die "needs root - run it with sudo"; }
 # running - the unit is up, or waiting out RestartSec after a crash
@@ -91,6 +94,15 @@ tally() {
 as_music_user() {
     setpriv --reuid="$MUSIC_USER" --regid="$MUSIC_GROUP" --init-groups \
         env HOME="$MUSIC_HOME" "$@"
+}
+# snapshot_id - which snapshot this is: its .info's checksum (each snapshot
+# writes a new one, with the time it was taken), or "none" without one.
+snapshot_id() {
+    if [[ -f "$SNAPSHOT.info" ]]; then
+        md5sum < "$SNAPSHOT.info" | cut -d' ' -f1
+    else
+        echo none
+    fi
 }
 make_work_dir() {
     install -d -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0755 "$WORK"
@@ -118,16 +130,26 @@ cmd_start() {
     need_root
     running && die "already running - see: $0 status"
     [[ -f "$SNAPSHOT" ]] || die "no snapshot yet - run: $0 snapshot"
-    # This host's partition: given once, saved, and reused by every later
-    # start, so a resume never widens or shifts it.
-    local query=() saved=()
+    # This host's partition: given once per snapshot, saved, and reused by
+    # every later start, so a resume never widens or shifts it. A new
+    # snapshot (a periodic update) takes a new query.
+    local query=() saved=() snap saved_snap=""
+    snap="$(snapshot_id)"
     [[ -s "$QUERY_FILE" ]] && mapfile -t saved < "$QUERY_FILE"
+    [[ -s "$QUERY_SNAPSHOT" ]] && saved_snap="$(cat "$QUERY_SNAPSHOT")"
     if (( $# )); then
         query=("$@")
         if (( ${#saved[@]} )) && [[ "${saved[*]}" != "${query[*]}" ]]; then
-            die "this host's partition is '${saved[*]}' ($QUERY_FILE) - delete that file to change it"
+            if [[ "$saved_snap" == "$snap" && "$snap" != none ]] ||
+                    [[ -z "$saved_snap" ]]; then
+                die "this host's partition is '${saved[*]}' ($QUERY_FILE) for this snapshot - delete that file to change it"
+            fi
+            echo "New snapshot: partition '${saved[*]}' replaced"
         fi
-    else
+    elif (( ${#saved[@]} )); then
+        if [[ "$saved_snap" != "$snap" ]]; then
+            die "the snapshot changed since partition '${saved[*]}' was saved - pass this host's query for the new snapshot (from \`partition\`), or delete $QUERY_FILE to ask the whole snapshot"
+        fi
         query=("${saved[@]}")
     fi
     if [[ ! -f "$OVERLAY" ]]; then
@@ -145,11 +167,14 @@ cmd_start() {
         # unit that restarts every 15 minutes. (Lists the partition's ids:
         # about a minute for a few hundred thousand.)
         echo "Checking the partition query with beets ..."
+        # TZ=UTC as the run: `partition --since` writes added:<UTC time>.
         # shellcheck disable=SC2016  # $id is beets' format field
-        as_music_user "$BEET" -c "$OVERLAY" ls -f '$id' "${query[@]}" >/dev/null ||
+        as_music_user env TZ=UTC "$BEET" -c "$OVERLAY" ls -f '$id' "${query[@]}" >/dev/null ||
             die "beets refused the query '${query[*]}' - nothing started"
         printf '%s\n' "${query[@]}" |
             install -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0644 /dev/stdin "$QUERY_FILE"
+        echo "$snap" |
+            install -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0644 /dev/stdin "$QUERY_SNAPSHOT"
         partition=(--missing-only "${query[@]}")
         echo "partition: ${query[*]}"
     fi
@@ -158,8 +183,10 @@ cmd_start() {
     # the stop signal: beet lyrics commits its open batch on it. A crash
     # (a source error that escapes, the box rebooting does not count) is
     # restarted after 15 minutes; a finished run exits 0 and stays down.
+    # TZ=UTC: beets reads a date query (`added:...`) in local time, and
+    # `partition --since` writes it in UTC, whatever this host's zone.
     systemd-run --unit="$UNIT" --uid="$MUSIC_USER" --gid="$MUSIC_GROUP" \
-        --setenv=HOME="$MUSIC_HOME" --working-directory="$WORK" \
+        --setenv=HOME="$MUSIC_HOME" --setenv=TZ=UTC --working-directory="$WORK" \
         -p Nice=10 -p CPUWeight=20 -p IOSchedulingClass=idle \
         -p KillSignal=SIGINT -p TimeoutStopSec=5min \
         -p Restart=on-failure -p RestartSec=15min \
@@ -200,9 +227,11 @@ cmd_status() {
     if [[ -f "$FOUND_LOG" ]]; then
         echo "outcomes (all runs):"
         tally "$FOUND_LOG"
-        local blocked
-        blocked="$(tail -n 2000 "$FOUND_LOG" | grep -c -a 'genius:' || true)"
-        echo "  (last 2000 rows: $blocked with a Genius problem - challenge, ban or error)"
+        # A failed row's detail names each source's problem "<source>: why".
+        tail -n 2000 "$FOUND_LOG" | awk -F'\t' '
+            $2 == "failed" { n++; if ($7 ~ /(^|; )genius: /) g++; if ($7 ~ /(^|; )lrcmux: /) l++ }
+            END { printf "  (last 2000 rows: %d failed; a Genius problem on %d, an lrcmux problem on %d)\n", n, g, l }'
+
     fi
     if [[ -s "$OWED_FILE" ]]; then
         echo "merged:   $(sort -u "$OWED_FILE" | grep -c .) id(s) owe a tag write - run: $0 write"
@@ -210,7 +239,14 @@ cmd_status() {
 }
 
 cmd_partition() {
-    [[ "${1:-}" =~ ^[1-9][0-9]*$ ]] || die "usage: $0 partition N"
+    [[ "${1:-}" =~ ^[1-9][0-9]*$ ]] || die "usage: $0 partition N [--since DATETIME|previous]"
+    local parts="$1"; shift
+    local since=()
+    case "${1:-}" in
+        "") ;;
+        --since) since=(--since "${2:?--since needs a time or 'previous'}") ;;
+        *) die "unknown option $1" ;;
+    esac
     [[ -f "$SNAPSHOT" ]] || die "no snapshot - run: $0 snapshot"
     local skips=()
     # Tracks a run already found nothing for are not work: leave them out.
@@ -218,8 +254,8 @@ cmd_partition() {
         [[ -s "$f" ]] && skips+=(--skip-file "$f")
     done
     as_music_user "$PYTHON" "$BACKFILL" partition --snapshot "$SNAPSHOT" \
-        --parts "$1" "${skips[@]}"
-    echo "On run host n: sudo genius-backfill.sh start '<query n>'"
+        --parts "$parts" "${since[@]}" "${skips[@]}"
+    echo "On run host n, with this snapshot: sudo genius-backfill.sh start <query n, as printed>"
 }
 
 cmd_export() {

@@ -10,23 +10,26 @@
 #                          [--ids-out FILE] [--apply]
 #        backfill.py owed --library PROD_DB IDS_FILE
 #        backfill.py partition --snapshot SNAPSHOT_DB --parts N
-#                              [--skip-file FILE ...]
+#                              [--since DATETIME|previous] [--skip-file FILE ...]
 #
 #   snapshot   copy the production library to SNAPSHOT_DB with VACUUM INTO: one
 #              read transaction, so the copy is consistent even while beets
 #              writes, and production is never locked (WAL readers block no
 #              writer). The copy's highest item id and the time go to
-#              SNAPSHOT_DB.info. --no-wal leaves the copy in rollback-journal
-#              mode: one self-contained file to carry to another host (the
-#              export of a run's snapshot).
+#              SNAPSHOT_DB.info (--replace keeps the one it replaces as
+#              SNAPSHOT_DB.prev.info, for `partition --since previous`).
+#              --no-wal leaves the copy in rollback-journal mode: one
+#              self-contained file to carry to another host (the export of a
+#              run's snapshot).
 #   preflight  load the beets config the run would use (the user's config plus
 #              OVERLAY, as `beet -c OVERLAY` does) and refuse (exit 1) unless
 #              it points at a snapshot rather than PROD_DB, never writes tags
-#              and asks Genius only. Needs beets: run it with the beets venv's
-#              python.
+#              and asks lrcmux and/or Genius only (in that order). Needs beets:
+#              run it with the beets venv's python.
 #   merge      copy the lyrics the run found from the snapshot into production.
 #              An item is copied only when its snapshot lyrics came from one of
-#              the --backend sources (default genius) and production still has
+#              the --backend sources (default lrcmux and genius, the run's
+#              sources) and production still has
 #              the same item id AT THE SAME PATH with empty lyrics: beets reuses
 #              ids, and lyrics production got since the snapshot (the import's
 #              own lyrics step) always win. The lyrics_* fields go with the
@@ -35,22 +38,32 @@
 #              tags": `beet lyrics -w` on those items writes the stored text
 #              without asking any source. Dry run unless --apply. --ids-out
 #              appends the ids that owe a tag write (copied now, or copied by
-#              an earlier merge and still flagged).
+#              an earlier merge and still flagged). The --report lists every
+#              item but the `already` ones (lyrics an earlier import already
+#              put in both).
 #   owed       print the ids in IDS_FILE whose tag write is still owed (still
 #              flagged lyrics_write_failed in production).
 #   partition  print N beets queries (id ranges) that split the snapshot's
 #              tracks without lyrics, minus those in the skip files, evenly
-#              between N run hosts: "<n>/<N> <query> <tracks> tracks".
+#              between N run hosts: "<n>/<N> <query> <tracks> tracks", the
+#              query being shell-quoted beets arguments for `start`. --since
+#              counts only tracks imported (beets' `added`) at or after
+#              DATETIME (ISO 8601; without a UTC offset it is this host's local
+#              time), or after the snapshot this one replaced ("previous"), and
+#              adds `added:<UTC time>..` to every query: a periodic update.
+#              The run evaluates that in UTC (genius-backfill.sh sets TZ=UTC).
 #
 # Exit codes: 0 done, 1 refused (the reason is printed), 2 bad usage.
 
 import argparse
 import json
 import os
+import shlex
 import sqlite3
 import sys
 import time
 from collections import Counter
+from datetime import datetime
 
 #: The flexible fields the lyrics fork stores with the text (its item_types,
 #: minus lyrics_write_failed, which the merge sets itself).
@@ -62,6 +75,9 @@ LYRICS_FIELDS = (
     "lyrics_translation_language",
 )
 WRITE_FLAG = "lyrics_write_failed"
+#: The run's sources, in the order it may ask them. The import asks the local
+#: LRCLIB mirror; the backfill asks what the mirror cannot answer.
+RUN_SOURCES = ("lrcmux", "genius")
 #: Items per production transaction: the write lock is held for one batch.
 BATCH = 500
 #: How long a production statement waits for beets' lock before failing.
@@ -147,9 +163,13 @@ def snapshot(library, out, replace=False, wal=True):
         if os.path.exists(stale):
             os.remove(stale)
     os.replace(tmp, out)
+    if os.path.exists(out + ".info"):
+        # For `partition --since previous`: when the replaced one was taken.
+        os.replace(out + ".info", out + ".prev.info")
     info = {
         "library": os.path.abspath(library),
         "taken": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(started)),
+        "taken_epoch": int(started),
         "max_item_id": max_id,
         "items": items,
         "without_lyrics": missing,
@@ -176,7 +196,10 @@ def preflight(overlay, library):
     config.read()
     config.set_file(overlay)
     run_lib = config["library"].as_filename()
-    problems = missing_dependencies()
+    lyr = config["lyrics"]
+    sources = lyr["sources"].as_str_seq() if lyr["sources"].exists() else []
+    genius = "genius" in sources
+    problems = missing_dependencies(genius)
     if same_file(run_lib, library):
         problems.append(f"library is the production library ({run_lib})")
     elif not os.path.isfile(run_lib):
@@ -187,18 +210,26 @@ def preflight(overlay, library):
     if "lyrics" not in plugins:
         problems.append("plugins does not list lyrics")
     problems += fork_problems(config["pluginpath"].as_str_seq())
-    lyr = config["lyrics"]
 
     def opt(key):
         # The plugin is not loaded here, so its defaults are not either: a
         # key no config sets raises NotFoundError on .get().
         return lyr[key].get() if lyr[key].exists() else None
 
-    sources = lyr["sources"].as_str_seq() if lyr["sources"].exists() else []
-    if sources != ["genius"]:
-        problems.append(f"lyrics.sources is {sources}, expected [genius]")
+    if not sources or sources != [s for s in RUN_SOURCES if s in sources]:
+        problems.append(
+            f"lyrics.sources is {sources}, expected {list(RUN_SOURCES)} or"
+            " one of them"
+        )
+    elif len(sources) > 1 and not opt("wait_for_every_source"):
+        # Without it, a Genius pause fails every track lrcmux misses.
+        problems.append(
+            "lyrics.wait_for_every_source is off with more than one source"
+        )
     keys_file = opt("genius_api_keys_file")
-    if keys_file and not os.path.isfile(os.path.expanduser(keys_file)):
+    if not genius:
+        pass
+    elif keys_file and not os.path.isfile(os.path.expanduser(keys_file)):
         problems.append(f"genius_api_keys_file {keys_file} does not exist")
     elif not (keys_file or opt("genius_api_key")):
         problems.append("no genius_api_keys_file / genius_api_key")
@@ -220,8 +251,12 @@ def preflight(overlay, library):
         if lyr["genius_min_interval"].exists() else None
     )
     print(f"library:  {run_lib}")
+    print(f"sources:  {', '.join(sources)}")
     route = mask(proxy) if proxy else "DIRECT (this host's own IP)"
     print(f"genius:   via {route}")
+    if "lrcmux" in sources:
+        lrcmux_route = mask(base_proxy) if base_proxy else "DIRECT"
+        print(f"lrcmux:   via {lrcmux_route}")
     if interval:
         print(
             f"pace:     {threads} thread(s) x 1 request / {interval:g}s ="
@@ -232,10 +267,11 @@ def preflight(overlay, library):
     print("preflight: OK")
 
 
-def missing_dependencies():
-    """What this interpreter lacks to run the fork's Genius source. Without
-    lyricsgenius the fork still starts, but logs every track `failed` -
-    on a freshly built host the whole library in minutes."""
+def missing_dependencies(genius=True):
+    """What this interpreter lacks to run the fork (and, with ``genius``,
+    its Genius source). Without lyricsgenius the fork still starts, but logs
+    every track `failed` - on a freshly built host the whole library in
+    minutes."""
     import importlib.util
 
     import beets
@@ -249,9 +285,14 @@ def missing_dependencies():
     for module, package in (("lyricsgenius", "lyricsgenius"),
                             ("bs4", "beautifulsoup4"),
                             ("requests", "requests")):
+        if module == "lyricsgenius" and not genius:
+            continue
         if importlib.util.find_spec(module) is None:
             problems.append(f"{package} is not installed in this venv")
     return problems
+
+
+FORK_MARKERS = ("def paused_for", "wait_for_every_source", "missing_only")
 
 
 def fork_problems(pluginpath):
@@ -262,11 +303,16 @@ def fork_problems(pluginpath):
         fork = os.path.join(os.path.expanduser(directory), "lyrics.py")
         if os.path.isfile(fork):
             with open(fork, encoding="utf-8") as fh:
-                if "def paused_for" not in fh.read():
-                    return [
-                        f"{fork} predates the Genius pause wait: deploy"
-                        " tools/beets-plugs/lyrics.py there"
-                    ]
+                text = fh.read()
+            # The options this backfill relies on: the pause wait (Genius),
+            # waiting for every source (lrcmux + Genius), --missing-only
+            # (partitions).
+            if not all(m in text for m in FORK_MARKERS):
+                return [
+                    f"{fork} predates this backfill's options (Genius pause"
+                    " wait, wait_for_every_source, --missing-only): deploy"
+                    " tools/beets-plugs/lyrics.py there"
+                ]
             return []
     return [
         f"no lyrics.py in pluginpath {list(pluginpath)}: beets would load its"
@@ -383,7 +429,7 @@ def _merge(snap, ids, library, backends, apply, report, ids_out):
                 counts[outcome] += 1
                 if outcome in ("merged", "owed"):
                     owed_ids.append(item_id)
-                if report_fh:
+                if report_fh and outcome != "already":
                     report_fh.write(f"{item_id}\t{outcome}\t{show(path)}\n")
     finally:
         prod.close()
@@ -463,14 +509,46 @@ def still_owed(library, ids_file):
         print(i)
 
 
-def partition(snapshot_db, parts, skip_files=()):
+def parse_since(value, snapshot_db):
+    """``--since``: epoch seconds (whole) from an ISO 8601 time (local time
+    when it has no offset), or "previous": when the snapshot that
+    ``snapshot_db`` replaced was taken (its .prev.info)."""
+    if value == "previous":
+        prev = snapshot_db + ".prev.info"
+        try:
+            with open(prev, encoding="utf-8") as fh:
+                info = json.load(fh)
+        except OSError:
+            raise Refused(
+                f"--since previous: no {prev} (written when `snapshot"
+                " --replace` replaces a snapshot)"
+            )
+        if "taken_epoch" in info:
+            return int(info["taken_epoch"])
+        return int(datetime.strptime(info["taken"], "%Y-%m-%dT%H:%M:%S%z")
+                   .timestamp())
+    try:
+        return int(datetime.fromisoformat(value).timestamp())
+    except ValueError:
+        raise Refused(f"--since {value!r}: not an ISO 8601 time or 'previous'")
+
+
+def utc_text(epoch):
+    """beets' date-query form of ``epoch``, in UTC."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(epoch))
+
+
+def partition(snapshot_db, parts, skip_files=(), since=None):
     """Split the snapshot's tracks without lyrics into ``parts`` contiguous id
     ranges holding about as many each, for that many run hosts. Ids in the
-    ``skip_files`` (tracks Genius already had nothing for) do not count. The
-    first range starts at 0 and the last is open above, so together they
-    cover every id, including ones beets hands out after the snapshot.
+    ``skip_files`` (tracks no source had lyrics for) do not count. The first
+    range starts at 0 and the last is open above, so together they cover
+    every id, including ones beets hands out after the snapshot.
 
-    Returns [(query, tracks)], the query being one beets argument."""
+    ``since`` (epoch seconds) counts only tracks added at or after it, and
+    adds ``added:<UTC>..`` to every part's query.
+
+    Returns [(query, tracks)], the query being a list of beets arguments."""
     if parts < 1:
         raise Refused("--parts must be at least 1")
     skipped = set()
@@ -481,12 +559,17 @@ def partition(snapshot_db, parts, skip_files=()):
     try:
         check_schema(snap, snapshot_db)
         ids = [r[0] for r in snap.execute(
-            "SELECT id FROM items WHERE lyrics IS NULL OR lyrics = ''"
-            " ORDER BY id") if r[0] not in skipped]
+            "SELECT id FROM items WHERE (lyrics IS NULL OR lyrics = '')"
+            " AND (? IS NULL OR added >= ?) ORDER BY id", (since, since))
+            if r[0] not in skipped]
     finally:
         snap.close()
     if not ids:
-        raise Refused("no track without lyrics left to ask")
+        raise Refused(
+            "no track without lyrics left to ask"
+            + (f" added since {utc_text(since)} UTC" if since is not None else "")
+        )
+    added = [f"added:{utc_text(since)}.."] if since is not None else []
     parts = min(parts, len(ids))
     # Part k starts at the (k * n // parts)-th owed id: sizes differ by at
     # most one, the larger parts last.
@@ -498,7 +581,7 @@ def partition(snapshot_db, parts, skip_files=()):
         high = "" if end is None else str(end)
         count = sum(1 for i in ids if (k == 0 or i >= start)
                     and (end is None or i <= end))
-        result.append((f"id:{low}..{high}", count))
+        result.append(([f"id:{low}..{high}", *added], count))
     return result
 
 
@@ -533,6 +616,7 @@ def main(argv=None):
     t.add_argument("--snapshot", required=True)
     t.add_argument("--parts", type=int, required=True)
     t.add_argument("--skip-file", action="append", dest="skip_files", default=[])
+    t.add_argument("--since")
     o = sub.add_parser("owed")
     o.add_argument("--library", required=True)
     o.add_argument("ids_file")
@@ -545,11 +629,18 @@ def main(argv=None):
         elif args.cmd == "owed":
             still_owed(args.library, args.ids_file)
         elif args.cmd == "partition":
-            found = partition(args.snapshot, args.parts, args.skip_files)
+            since = (parse_since(args.since, args.snapshot)
+                     if args.since else None)
+            found = partition(args.snapshot, args.parts, args.skip_files,
+                              since)
+            if since is not None:
+                print(f"# tracks added since {utc_text(since)} UTC")
             for n, (query, tracks) in enumerate(found, 1):
-                print(f"{n}/{len(found)}\t{query}\t{tracks} tracks")
+                words = " ".join(shlex.quote(q) for q in query)
+                print(f"{n}/{len(found)}\t{words}\t{tracks} tracks")
         else:
-            merge(args.snapshot, args.library, args.backends or ["genius"],
+            merge(args.snapshot, args.library,
+                  args.backends or list(RUN_SOURCES),
                   args.apply, args.report, args.ids_out)
     except Refused as exc:
         print(f"{args.cmd}: refused: {exc}", file=sys.stderr)

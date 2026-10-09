@@ -2999,6 +2999,9 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 "force": False,
                 # `beet lyrics --missing-only`: see its help.
                 "missing_only": False,
+                # `beet lyrics` waits while ANY source is cooling down or
+                # paused, not only while all are (see _wait_for_a_source).
+                "wait_for_every_source": False,
                 "keep_synced": False,
                 "local": False,
                 "print": False,
@@ -3774,7 +3777,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         (duplicate clients, repeated key-file reads, concurrent adapter
         mounts).
         """
-        _ = self.per_item_timeout, self.want_synced
+        _ = self.per_item_timeout, self.want_synced, self.wait_for_every_source
         with suppress(ImportError):
             # beets' Lyrics detects each text's language with langdetect,
             # when installed, on the worker threads. Its profiles load lazily
@@ -3966,13 +3969,20 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         by Cloudflare) counts as cooling down too: with Genius the only
         source, a 10-minute pause otherwise failed every item the threads
         reached in it.
+
+        With ``wait_for_every_source``, it waits while ANY source is cooling
+        down or paused, until every one can be asked: a run over several
+        sources (the backfill's lrcmux + Genius) otherwise asks only the
+        others during a Genius pause, and fails every track they miss.
         """
+        # min: some source can be asked; max: every source can be.
+        pick = max if self.wait_for_every_source else min
         while not stop.is_set():
             # Outside _health_lock: paused_for takes the backend's own lock.
             paused = [b.paused_for() for b in self.backends]
             with self._health_lock:
                 now = time.monotonic()
-                resume = min(
+                resume = pick(
                     (
                         max(
                             self._backend_cooldown_until.get(
@@ -3992,10 +4002,18 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 self._announced_resume = resume
             if announce:
                 self.info(
-                    "Every source is cooling down; waiting {} before asking"
-                    " again", human_duration(resume - now),
+                    "{} cooling down; waiting {} before asking again",
+                    "A source is" if self.wait_for_every_source
+                    else "Every source is",
+                    human_duration(resume - now),
                 )
             stop.wait(resume - now)
+
+    @cached_property
+    def wait_for_every_source(self) -> bool:
+        """``wait_for_every_source``, resolved once (read on worker
+        threads)."""
+        return self.config["wait_for_every_source"].get(bool)
 
     @contextmanager
     def item_budget(self) -> Iterator[None]:

@@ -88,7 +88,12 @@ lyrics:
     auto: no    # autotag.sh fetches lyrics after the import (`beet lyrics`)
     fallback: ''
     dist_thresh: 0.20
-    sources: [lrclib, lrcmux]   # genius removed 2026-10-06 (separate Genius run later)
+    # The import's lyrics step asks the local LRCLIB mirror only (fast, no
+    # remote limits). lrcmux and Genius run as the separate backfill, which
+    # also covers new imports with periodic `partition --since` runs:
+    # tools/music-server-scripts/genius-backfill/. (genius removed 2026-10-06,
+    # lrcmux 2026-10-09.)
+    sources: [lrclib]
     synced: no
     keep_synced: no
     genius_api_keys_file: /home/debian/beets/genius_keys.txt
