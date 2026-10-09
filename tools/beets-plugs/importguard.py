@@ -19,21 +19,27 @@ and drops albums queued between stages, added ones included.
    already added finishes: art, file moves, tags. Then beets exits 130. A second
    signal (5 s or more after the first; ones sooner are the same request, as
    `systemctl stop` + `timeout` deliver two at once) aborts the way beets' own
-   Ctrl-C does, exiting 143 (beets alone would exit 0 there). Signals are only taken over while an
-   import runs, so other commands (`beet lyrics`) keep their Ctrl-C.
+   Ctrl-C does, exiting 143 (beets alone would exit 0 there). Signals are only
+   taken over while a quiet (-q) import runs: other commands (`beet lyrics`) and
+   interactive imports, where a drain would wait on a prompt, keep their Ctrl-C.
 
 2. `beet importcheck [--repair] [--since-item ID]`, for what a stop that could
    not drain (SIGKILL, OOM, power loss) left:
-   - albums with items outside the library directory: their files were never
-     moved. With --repair, when every such file still exists: moved into place,
-     tags written to the whole album, art fetched and embedded if missing.
-   - items whose file does not exist (checked for the albums above, and for
-     every item with id > --since-item): cannot be repaired here.
+   - albums with items whose path is still inside the inbox (--inbox, or
+     `importguard: {inbox: [...]}`): their files were never moved. With
+     --repair, when every such file still exists, or already sits at its
+     library path (moved, row not yet updated): put in place and recorded, one
+     item at a time with SIGTERM/SIGINT held, tags written to the whole album,
+     art fetched and embedded if missing. Re-running it after a kill is safe.
+     Items stored outside the library on purpose are not the inbox: ignored.
+   - items whose file does not exist anywhere (checked for the albums above,
+     and for every item with id > --since-item): cannot be repaired here.
    - with --since-item, albums with an item above that id and no cover art:
      with --repair, art is fetched and embedded.
-   Exit 0: nothing found (or, with --repair, all of it repaired);
-   2: something needs a human. Run it before the next import, so beets does not
-   resume over a half-moved album.
+   Exit 0: nothing that needs a human (albums without art are reported but
+   never fail the check, with or without --repair); 2: something needs a
+   human (an unmoved album without --repair, or a file that is gone). Run it
+   before the next import, so beets does not resume over a half-moved album.
 
 Put `importguard` LAST in `plugins:` (it must wrap the importer stages after
 every other plugin has loaded, and its exit code is raised after discard_weak
@@ -44,6 +50,7 @@ import signal
 import sys
 import threading
 import time
+from contextlib import contextmanager
 
 from beets import config, plugins, ui
 from beets.plugins import BeetsPlugin
@@ -206,29 +213,28 @@ def _inside(path, directory):
     return path == directory or path.startswith(directory.rstrip(os.sep) + os.sep)
 
 
-def find_problems(lib, since_item=None):
+def find_problems(lib, inboxes, since_item=None):
     """Returns (unmoved, missing, no_art):
-    unmoved  {album_id: [item, ...]} items outside the library directory
+    unmoved  {album_id: [item, ...]} items whose path is inside an inbox: added
+             to the library by an import whose file stage never ran for them
     missing  [item, ...] items whose file does not exist
     no_art   [album, ...] albums with an item above since_item and no art
 
-    The scan reads only ids and raw paths (beets stores paths inside the
-    library directory relative to it), so it stays cheap on a library of a
-    million items; only the few suspects are loaded as Items."""
-    directory = lib.directory
-    with lib.transaction() as tx:
-        rows = tx.query("SELECT id, path FROM items")
-    outside = []
-    for item_id, raw in rows:
-        path = os.fsdecode(raw)
-        # Relative: stored inside the library directory, by definition.
-        if os.path.isabs(path) and not _inside(path, directory):
-            outside.append(item_id)
+    Only the inbox counts as unmoved: an item kept outside the library on
+    purpose (an in-place import, a legacy path) is none of importcheck's
+    business. The scan reads only ids and raw paths, so it stays cheap on a
+    library of a million items; only the few suspects are loaded as Items."""
     unmoved = {}
-    for item_id in outside:
-        item = lib.get_item(item_id)
-        if item is not None:
-            unmoved.setdefault(item.album_id, []).append(item)
+    if inboxes:
+        with lib.transaction() as tx:
+            rows = tx.query("SELECT id, path FROM items")
+        for item_id, raw in rows:
+            path = os.fsdecode(raw)
+            # Relative: stored inside the library directory, so not an inbox.
+            if os.path.isabs(path) and any(_inside(path, box) for box in inboxes):
+                item = lib.get_item(item_id)
+                if item is not None:
+                    unmoved.setdefault(item.album_id, []).append(item)
 
     checked = {}
     for album_id, items in unmoved.items():
@@ -248,6 +254,35 @@ def find_problems(lib, since_item=None):
     missing = [item for item in checked.values()
                if not os.path.exists(os.fsdecode(_raw_path(item)))]
     return unmoved, missing, no_art
+
+
+def _moved_unrecorded(lib, item):
+    """The library path `item`'s file would have, if a file is already there
+    and no other item claims it: a kill between a move and its store (beets'
+    own, or an earlier --repair's) left the file moved and the row behind."""
+    dest = item.destination()
+    if not os.path.exists(os.fsdecode(dest)):
+        return None
+    rel = os.path.relpath(os.fsdecode(dest), os.fsdecode(lib.directory))
+    with lib.transaction() as tx:
+        claimed = tx.query("SELECT id FROM items WHERE (path = ? OR path = ?) AND id != ?",
+                           (dest, os.fsencode(rel), item.id))
+    return None if claimed else dest
+
+
+@contextmanager
+def _shielded():
+    """Hold SIGTERM/SIGINT for a move and the store that records it, so a stop
+    lands between items, not between a file and its row. (SIGKILL can't be
+    held: _moved_unrecorded is what makes that case repairable.)"""
+    if not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
 
 
 def _art(lib, albums, log):
@@ -271,15 +306,18 @@ def _art(lib, albums, log):
             embed.process_album(album)
 
 
-def importcheck(lib, opts, log):
+def importcheck(lib, opts, log, inboxes):
     since = opts.since_item
     if not (config["import"]["move"].get(bool) or config["import"]["copy"].get(bool)):
-        # Imports leave files where they are: "outside the library" is normal.
+        # Imports leave files where they are: nothing is ever "unmoved".
         ui.print_("importcheck: imports neither move nor copy; nothing to check")
         return
+    if not inboxes:
+        ui.print_("importcheck: no inbox given (--inbox, or importguard.inbox): "
+                  "unmoved albums not looked for")
     operation = (MoveOperation.MOVE if config["import"]["move"].get(bool)
                  else MoveOperation.COPY)
-    unmoved, missing, no_art = find_problems(lib, since)
+    unmoved, missing, no_art = find_problems(lib, inboxes, since)
     missing_ids = {item.id for item in missing}
     broken = 0
 
@@ -288,14 +326,23 @@ def importcheck(lib, opts, log):
         label = (f"{album.albumartist} - {album.album} (album {album_id})" if album
                  else f"singleton item(s) {[i.id for i in items]}")
         lost = [i for i in items if i.id in missing_ids]
-        ui.print_(f"unmoved: {label}: {len(items)} item(s) outside the library"
-                  + (f", {len(lost)} with no file" if lost else ""))
-        if lost or not opts.repair:
+        # Moved but never recorded: the file is at its library path already.
+        found = {i.id: _moved_unrecorded(lib, i) for i in lost}
+        really_lost = [i for i in lost if found[i.id] is None]
+        ui.print_(f"unmoved: {label}: {len(items)} item(s) still in the inbox"
+                  + (f", {len(lost) - len(really_lost)} already moved but not recorded"
+                     if len(lost) > len(really_lost) else "")
+                  + (f", {len(really_lost)} with no file" if really_lost else ""))
+        if really_lost or not opts.repair:
             broken += 1
             continue
         for item in items:
-            item.move(operation=operation)  # as the import was configured
-            item.store()
+            with _shielded():
+                if found.get(item.id):
+                    item.path = found[item.id]
+                else:
+                    item.move(operation=operation)  # as the import was configured
+                item.store()
         targets = album.items() if album else items
         for item in targets:
             item.try_write()
@@ -304,7 +351,7 @@ def importcheck(lib, opts, log):
             _art(lib, [album], log)
             album.load()
             # Leftover empty inbox folders are pruned by the next import.
-        ui.print_(f"  repaired: moved {len(items)} file(s) into place, tags written"
+        ui.print_(f"  repaired: {len(items)} file(s) in place, tags written"
                   + (", art in place" if album and album.artpath else ", no art found"))
 
     in_unmoved = {i.id for items in unmoved.values() for i in items}
@@ -331,6 +378,7 @@ def importcheck(lib, opts, log):
 class ImportGuard(BeetsPlugin):
     def __init__(self):
         super().__init__()
+        self.config.add({"inbox": []})
         _state["log"] = self._log
         install_gates()
         # Only while an import runs: other commands keep their own Ctrl-C.
@@ -339,7 +387,10 @@ class ImportGuard(BeetsPlugin):
     def _begin(self, session=None, **_kwargs):
         _state["stopped_at"] = None
         _state["dropped"] = 0
-        _install_signals()
+        # Quiet imports only. At an interactive prompt a drain would wait on
+        # the person at the keyboard: there Ctrl-C keeps beets' own meaning.
+        if config["import"]["quiet"].get(bool):
+            _install_signals()
 
     def commands(self):
         cmd = ui.Subcommand(
@@ -350,5 +401,11 @@ class ImportGuard(BeetsPlugin):
                                    "fetch missing art")
         cmd.parser.add_option("--since-item", type="int", default=None,
                               help="also check files and art of items above this id")
-        cmd.func = lambda lib, opts, args: importcheck(lib, opts, self._log)
+        cmd.parser.add_option("--inbox", action="append", default=[],
+                              help="the import inbox (repeatable; default: "
+                                   "importguard.inbox): items still inside it are unmoved")
+        cmd.func = lambda lib, opts, args: importcheck(
+            lib, opts, self._log,
+            [os.path.abspath(os.path.expanduser(p))
+             for p in (opts.inbox or self.config["inbox"].as_str_seq())])
         return [cmd]

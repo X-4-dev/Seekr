@@ -293,13 +293,19 @@ trap on_error ERR
 # `systemctl stop` SIGTERMs every process of the unit at once. Bash runs this
 # only when the step in progress has ended, so a draining import (see
 # IMPORT_STOP_GRACE) finishes the albums it added before the run exits.
-# During the import it only takes note: the import block logs how beets ended
-# (and checks for half-done albums if it has to) and then calls stop_point.
+# During the import (which runs in the background, see IMPORT_PID) it passes
+# the stop on to the import - a stop sent to this script alone (Ctrl-C on a
+# manual run, `kill <pid>`) reaches beets too - and only takes note: the
+# import block logs how beets ended and then calls stop_point.
 IN_IMPORT=0
+IMPORT_PID=""
 STOP_REQUESTED=0
 on_stop() {
     STOP_REQUESTED=1
-    (( IN_IMPORT )) && return 0
+    if (( IN_IMPORT )); then
+        [[ -n "$IMPORT_PID" ]] && kill -TERM "$IMPORT_PID" 2>/dev/null
+        return 0
+    fi
     stop_point
 }
 stop_point() {
@@ -958,8 +964,11 @@ importcheck() {
     local args=(importcheck) rc=0
     (( DRY_RUN )) || args+=(--repair)
     [[ -n "${2:-}" ]] && args+=(--since-item "$2")
+    args+=(--inbox "$INBOX")
     log "Checking for albums a stopped import left half-done ($1) ..."
-    as_music_user timeout -k 30 "$IMPORTCHECK_TIMEOUT" "$BEET" "${args[@]}" \
+    # setpriv, not runuser (see MUSIC_USER_EXEC): importcheck holds a stop
+    # between a file's move and its row's update; runuser would SIGKILL it 2s in.
+    timeout -k 30 "$IMPORTCHECK_TIMEOUT" "${MUSIC_USER_EXEC[@]}" "$BEET" "${args[@]}" \
         < /dev/null || rc=$?
     case "$rc" in
         0) ;;
@@ -1101,24 +1110,39 @@ beet_args=(import --quiet --log "$SKIPPED_LOG")
 # IMPORT_STOP_GRACE before SIGKILL. See MUSIC_USER_EXEC on why not runuser.
 beet_rc=0
 IN_IMPORT=1
-if timeout -k "$IMPORT_STOP_GRACE" "$IMPORT_TIMEOUT" "${MUSIC_USER_EXEC[@]}" \
-        "$BEET" "${beet_args[@]}" "$INBOX" < /dev/null; then
+# In the background, waited for below: bash cannot run a trap while a
+# foreground child runs, so this is what lets on_stop pass a stop on.
+timeout -k "$IMPORT_STOP_GRACE" "$IMPORT_TIMEOUT" "${MUSIC_USER_EXEC[@]}" \
+    "$BEET" "${beet_args[@]}" "$INBOX" < /dev/null &
+IMPORT_PID=$!
+# `wait` also returns (>128) when a trapped signal arrives; the import is
+# still running then, so wait again until it has really ended.
+while :; do
+    wait "$IMPORT_PID" && beet_rc=0 || beet_rc=$?
+    kill -0 "$IMPORT_PID" 2>/dev/null || break
+done
+IMPORT_PID=""
+if (( beet_rc == 0 )); then
     import_ok=1
 else
-    beet_rc=$?
     import_ok=0
     case "$beet_rc" in
         130) warn "beets stopped early on request: the albums it had added are complete, the rest stay in the inbox for the next run" ;;
-        124) warn "beets hit the $IMPORT_TIMEOUT ceiling: it finished the albums it had added, the rest stay in the inbox" ;;
+        124) warn "beets hit the $IMPORT_TIMEOUT ceiling and was stopped: what it had not added stays in the inbox" ;;
         137) warn "beets was SIGKILLed - it did not finish within $IMPORT_STOP_GRACE of a stop, or the OOM killer took it" ;;
         *)   warn "beets exited $beet_rc - see $SKIPPED_LOG" ;;
     esac
 fi
 took "beets import" "$t0"
 # Anything but a finished or drained import may have left an album half-done.
+# 124 is not proof of a drain: `timeout` reports 124 however beets ended after
+# the ceiling (a beets without importguard dies on the SIGTERM), so check.
+# Not while a stop is pending: systemd's SIGKILL may be minutes away, and the
+# next run starts with the same check (from this import's window) anyway.
 case "$beet_rc" in
-    0|124|130) ;;
-    *) importcheck "after an import that did not finish" "$beets_max_id" ;;
+    0|130) ;;
+    *) (( STOP_REQUESTED )) ||
+           importcheck "after an import that did not finish" "$beets_max_id" ;;
 esac
 IN_IMPORT=0
 stop_point

@@ -585,3 +585,18 @@ def test_a_shorter_retry_after_never_cuts_a_park_short(dp):
     pool.park(300)
     pool.park(10)
     assert pool.parked_until == clock.now + 300
+
+
+def test_an_environment_proxy_does_not_take_the_lanes_over(exits, restore_request, dp,
+                                                           monkeypatch):
+    # Review finding: requests ranks HTTP(S)_PROXY above session.proxies, so a
+    # proxy in beets' environment would carry every lane through one IP.
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setattr(dp, "WINDOW", _Exits.window)
+    pool = dp.install_lanes(exits, lanes=2, direct=False, headroom=0)
+    for lane in pool.lanes:
+        lane.pacer.limit = _Exits.limit
+    _run("http://discogs.invalid", 4)
+    assert [s for _, s, _, _ in _Exits.log] == [200] * 4
+    assert not any(lane.benched_until for lane in pool.lanes)

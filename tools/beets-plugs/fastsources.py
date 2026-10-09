@@ -154,7 +154,13 @@ def parallelize_candidates(width):
 
 
 class RollingLimit:
-    """At most `limit` request starts in any `window` seconds, shared by threads."""
+    """At most `limit` request starts in any `window` seconds, shared by threads.
+
+    Not discogspacer's Pacer, on purpose: each plugin file is deployed and
+    enabled on its own (`plugins:`), so importing one from the other would tie
+    their deploys together. And the two limits differ: Discogs counts a request
+    when its response returns and reports its own count (Pacer settles and
+    observes); Deezer's 50 per 5s needs neither."""
 
     def __init__(self, limit, window, clock=time.monotonic):
         self.limit = max(1, limit)
@@ -250,7 +256,13 @@ def prefetch_deezer_tracks():
 
     DeezerPlugin.album_for_id GETs album/<id>, then album/<id>/tracks; the second
     needs only the id. The track GET is started first, and fetch_data hands its
-    result over when the plugin asks for that URL on the same thread."""
+    result over when the plugin asks for that URL on the same thread.
+
+    Trade-off, kept deliberately: when the album turns out not to exist, the
+    track GET was one request too many (of 40 per 5s; Deezer answers it with a
+    200 error body, logged at debug). The ids come from Deezer's own search,
+    and since the MBID guard no MBID fragments, so that is rare; the round trip
+    it saves is on every album."""
     from beetsplug.deezer import DeezerPlugin
 
     album_for_id = DeezerPlugin.album_for_id

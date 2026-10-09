@@ -38,6 +38,8 @@ import:
   resume: yes
 paths:
   default: \$albumartist/\$album/\$track \$title
+importguard:
+  inbox: [/mnt/data/uploaded_music]
 EOF
     chown -R debian: /home/debian/.config
 }

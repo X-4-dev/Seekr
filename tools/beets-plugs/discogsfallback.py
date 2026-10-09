@@ -88,13 +88,43 @@ def _skip_discogs_search_while_deferred(discogs):
     discogs.candidates = candidates
 
 
-def two_pass_tag_album(orig, discogs, skip_at):
-    """beets' tag_album, with Discogs' search held back unless it's needed."""
-    from beets import plugins
+def _beets_internals():
+    """The beets internals pass 2 uses to score Discogs' candidates exactly as
+    tag_album scores everyone else's. Resolved once, at install: on a beets
+    that renamed or reshaped one (they are private), the plugin then refuses to
+    install, rather than failing album by album inside an error handler that
+    only logs. Verified against beets 2.14.1."""
+    import inspect
+
     from beets.autotag import match
     from beets.metadata_plugins import maybe_handle_plugin_error
 
-    threshold = match.Recommendation[skip_at]
+    found = {
+        "add_candidate": match._add_candidate,
+        "sort_candidates": match._sort_candidates,
+        "recommendation": match._recommendation,
+        "Proposal": match.Proposal,
+        "Recommendation": match.Recommendation,
+        "VA_ARTISTS": match.VA_ARTISTS,
+        "plugin_errors": maybe_handle_plugin_error,
+    }
+    shapes = {"add_candidate": ["source", "results", "info"],
+              "sort_candidates": ["candidates"], "recommendation": ["results"]}
+    for name, params in shapes.items():
+        got = list(inspect.signature(found[name]).parameters)
+        if got != params:
+            raise AttributeError(f"beets' {name} takes {got}, expected {params}")
+    if list(match.Proposal._fields) != ["candidates", "recommendation"]:
+        raise AttributeError(f"beets' Proposal is {match.Proposal._fields}")
+    return found
+
+
+def two_pass_tag_album(orig, discogs, skip_at, beets=None):
+    """beets' tag_album, with Discogs' search held back unless it's needed."""
+    from beets import plugins
+
+    b = beets or _beets_internals()
+    threshold = b["Recommendation"][skip_at]
 
     def tag_album(source, search_artist=None, search_name=None, search_ids=[]):
         if search_ids:
@@ -112,18 +142,22 @@ def two_pass_tag_album(orig, discogs, skip_at):
         # The search terms and VA guess exactly as tag_album computes them.
         if not (search_artist and search_name):
             search_artist, search_name = source.artist, source.name
-        va_likely = source.va_likely or (search_artist.lower() in match.VA_ARTISTS)
+        va_likely = source.va_likely or (search_artist.lower() in b["VA_ARTISTS"])
         results = {m.info.identifier: m for m in proposal.candidates}
-        with maybe_handle_plugin_error(discogs, "candidates"):
-            for info in discogs.candidates(source.items, search_artist, search_name,
-                                           va_likely):
-                if info is None:
-                    continue
-                # metadata_plugins.candidates sends this for every candidate.
-                plugins.send("albuminfo_received", info=info)
-                match._add_candidate(source, results, info)
-        ordered = match._sort_candidates(results.values())
-        return match.Proposal(ordered, match._recommendation(ordered))
+        # Only Discogs' own call is under beets' log-and-carry-on handler, as
+        # in metadata_plugins.candidates; scoring below it is not, so a bug
+        # there raises instead of quietly losing candidates.
+        infos = []
+        with b["plugin_errors"](discogs, "candidates"):
+            infos = [i for i in discogs.candidates(source.items, search_artist,
+                                                   search_name, va_likely)
+                     if i is not None]
+        for info in infos:
+            # metadata_plugins.candidates sends this for every candidate.
+            plugins.send("albuminfo_received", info=info)
+            b["add_candidate"](source, results, info)
+        ordered = b["sort_candidates"](results.values())
+        return b["Proposal"](ordered, b["recommendation"](ordered))
 
     tag_album._discogsfallback = True
     return tag_album
@@ -154,8 +188,15 @@ class DiscogsFallback(BeetsPlugin):
         if discogs is None:
             self._log.warning("not deferring Discogs: the discogs plugin is not loaded")
             return
+        try:
+            beets_internals = _beets_internals()
+        except (ImportError, AttributeError, TypeError, ValueError) as exc:
+            self._log.warning("not deferring Discogs: this beets differs from the "
+                              "one the plugin was written for ({})", exc)
+            return
         _skip_discogs_search_while_deferred(discogs)
-        tasks.tag_album = two_pass_tag_album(tasks.tag_album, discogs, skip_at)
+        tasks.tag_album = two_pass_tag_album(tasks.tag_album, discogs, skip_at,
+                                             beets_internals)
 
     def _report(self, **_kwargs):
         if _stats["albums"]:

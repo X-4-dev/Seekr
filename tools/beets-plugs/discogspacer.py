@@ -322,7 +322,14 @@ def install_lanes(proxy, lanes, direct=True, headroom=2, user_agent=""):
             lane, slot = pool.borrow(avoid=tried)
             response = None
             try:
-                response = lane.session.request(method=method, url=url, **kwargs)
+                # Per request, per attempt (a retry may go out on the direct
+                # lane): requests ranks HTTP(S)_PROXY from the environment
+                # above session.proxies, but below these. Left to the session,
+                # every lane would leave through that one proxy.
+                attempt = dict(kwargs)
+                if lane.session.proxies:
+                    attempt["proxies"] = dict(lane.session.proxies)
+                response = lane.session.request(method=method, url=url, **attempt)
                 return response
             except Exception as exc:
                 # A lane that can't connect (rotator down, dead exit) never

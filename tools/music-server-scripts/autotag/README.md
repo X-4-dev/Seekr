@@ -355,17 +355,25 @@ this hold, each found on a `debian:12` drive:
   killing shell... killed");
 - systemd and `timeout` each deliver a SIGTERM; importguard treats signals within
   5 seconds of the first as one request. A deliberate second stop, later, aborts
-  at once as beets' own Ctrl-C would (exit 143), and the run then runs `importcheck`;
+  at once as beets' own Ctrl-C would (exit 143);
+- the import runs in the background and the script waits for it, so a stop sent
+  to the script alone (Ctrl-C on a manual `sudo autotag.sh`, `kill <pid>`) is
+  passed on to the import instead of waiting out its 36h;
 - the script's `tee` ignores the stop, so the log and the summary survive it;
 - `TimeoutStopSec=20min` in the unit, longer than `IMPORT_STOP_GRACE` (15m).
 
 **What cannot drain is repaired before the next import.** SIGKILL, the OOM killer
 or a power cut stop beets mid-album. Every run starts with `beet importcheck
---repair` (and runs it again after an import that did not finish): albums with
-files outside the library are moved into place, their tags written and art fetched
-and embedded; with the window a killed import left, the files and art of every item
-it added are checked too. An album whose file is gone cannot be repaired: the run
-stops and imports stay blocked until it is fixed by hand (see [When something goes
+--repair --inbox $INBOX` (and runs it again after an import that did not finish,
+unless a stop is pending: the next run starts with it anyway): albums with items
+still in the inbox are put in place, their tags written and art fetched and
+embedded; with the window a killed import left, the files and art of every item it
+added are checked too. Only the inbox counts: an item kept outside the library on
+purpose is left alone. The repair records one file at a time with the stop held
+off, and recognises a file already moved whose row was not updated, so a repair
+that is itself killed is finished by the next one. It runs through `setpriv`, like
+the import. An album whose file is gone cannot be repaired: the run stops and
+imports stay blocked until it is fixed by hand (see [When something goes
 wrong](#when-something-goes-wrong)).
 
 ## Settings
@@ -552,7 +560,9 @@ repair, or not running at all (blocked, nothing imported); an import that crashe
 (`importcheck` right after, from that import's first id); a `systemctl stop`
 mid-import (SIGTERM to every process at once: beets drains, the run logs it and
 exits 143 with its summary, the window survives and the next run checks from it
-and imports the rest); `importcheck` in a dry run (no `--repair`).
+and imports the rest); `importcheck` in a dry run (no `--repair`); a stop sent to
+the script alone (passed on to the import, which drains); a stopped import that
+ends badly (no `importcheck` while stopping: the next run starts with it).
 It ends with `ALL PASS` or `SOME FAILED`.
 
 The stub `beet` cannot show what real beets does when stopped. That is

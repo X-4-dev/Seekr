@@ -133,6 +133,9 @@ discard_weak:
     path_min_similarity: 0.8
     relabel_import_log: yes
 
+importguard:
+    inbox: [/mnt/data/uploaded_music]   # importcheck: items still here were never moved
+
 zero:
   fields: comments
   update_database: true

@@ -765,15 +765,20 @@ ended split between the library and `discarded/`. beets' own Ctrl-C does the sam
   exit 130. Signals within 5 seconds of the first are the same request (`systemctl
   stop` plus `timeout` deliver two at once, and the second can arrive inside the
   first's handler). A later one aborts as Ctrl-C does, but exits 143 (beets alone
-  exits 0 there, which reads as a finished import). Only during an import: other
-  commands keep their Ctrl-C.
-- **`beet importcheck [--repair] [--since-item ID]`.** Albums with items outside
-  the library directory: with `--repair`, when every file still exists, moved into
-  place (as the import's `move`/`copy` setting), tags written, art fetched and
-  embedded. Items whose file is gone (for those albums, and every item above
-  `--since-item`): never repaired. Albums above `--since-item` with no art: fetched
-  and embedded. Exit 0 = clean (or all repaired), 2 = needs a human. The scan reads
-  raw ids and paths, so it is cheap on a million items.
+  exits 0 there, which reads as a finished import). Only during a quiet (`-q`)
+  import: other commands, and interactive imports (where a drain would wait on a
+  prompt), keep their Ctrl-C.
+- **`beet importcheck [--repair] [--since-item ID] [--inbox PATH]`.** Albums with
+  items whose path is still inside the inbox (`--inbox`, or `importguard: {inbox:
+  [...]}`): with `--repair`, when every file still exists, or already sits at its
+  library path (moved, row not updated), put in place and recorded one item at a
+  time with SIGTERM/SIGINT held, tags written, art fetched and embedded. Safe to
+  re-run after a kill. Items kept outside the library on purpose (in-place
+  imports, legacy paths) are not the inbox and are left alone. Items whose file
+  is gone (for those albums, and every item above `--since-item`): never repaired.
+  Albums above `--since-item` with no art: fetched and embedded, reported only.
+  Exit 0 = nothing needs a human, 2 = something does. The scan reads raw ids and
+  paths, so it is cheap on a million items.
 
 How `autotag.sh` uses it, and why the import must not run under `runuser`, is in
 `tools/music-server-scripts/autotag/README.md`, "Stopping a run, and
@@ -782,7 +787,9 @@ half-imported albums".
 1. Copy `importguard.py` into `/home/debian/beets/plugins`.
 2. Add `importguard` to `plugins:` **last**: it wraps the importer's stages after
    every other plugin loaded, and raises its exit code after `discard_weak` has
-   disposed of its albums on `cli_exit`.
+   disposed of its albums on `cli_exit`. Name the inbox:
+   `importguard: {inbox: [/mnt/data/uploaded_music]}` (`autotag.sh` also passes
+   `--inbox`).
 3. `beet importcheck` prints `importcheck: ok` on a healthy library.
 
 **Verified:** `tests/test_beets_importguard.py` (real imports: drain, real signal,

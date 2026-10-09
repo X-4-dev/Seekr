@@ -89,7 +89,7 @@ rm -f /run/lock/autotag.lock
 run
 check "exit 0" '[[ $(rc) == 0 ]]'
 check "Delta ids fetched in catch-up" 'grep -q "catchup.tsv id:128..130$" /ctl/calls'
-check "importcheck first, from the killed import's window" '[[ "$(head -1 /ctl/calls)" == "importcheck --repair --since-item 127" ]]'
+check "importcheck first, from the killed import's window" '[[ "$(head -1 /ctl/calls)" == "importcheck --repair --since-item 127 --inbox /mnt/data/uploaded_music" ]]'
 check "navidrome owed and scanned" '[[ $(calls "navidrome scan") == 1 ]]'
 check "killed import's folder queued and scanned in Seekr" '[[ $(calls "seekr-agent scan") == 1 ]]'
 check "nothing owed" '[[ ! -e $P && ! -e $W ]]'
@@ -204,7 +204,7 @@ echo lyrics=ok > /ctl/mode
 drop Lambda 2
 run
 check "exit 0" '[[ $(rc) == 0 ]]'
-check "importcheck --repair first, no window" '[[ "$(head -1 /ctl/calls)" == "importcheck --repair" ]]'
+check "importcheck --repair first, no window" '[[ "$(head -1 /ctl/calls)" == "importcheck --repair --inbox /mnt/data/uploaded_music" ]]'
 check "import ran as debian" '[[ $(cat /ctl/import-uid) == $(id -u debian) ]]'
 check "only one importcheck (the import finished)" '[[ $(calls "^importcheck") == 1 ]]'
 
@@ -228,7 +228,7 @@ before_id=$(python -c 'import sqlite3; print(sqlite3.connect("/home/debian/beets
 run
 check "exit 1" '[[ $(rc) == 1 ]]'
 check "says exited 1" 'grep -q "beets exited 1" /ctl/out'
-check "importcheck after the import" '[[ "$(grep ^importcheck /ctl/calls | tail -1)" == "importcheck --repair --since-item $before_id" && $(calls "^importcheck") == 2 ]]'
+check "importcheck after the import" '[[ "$(grep ^importcheck /ctl/calls | tail -1)" == "importcheck --repair --since-item $before_id --inbox /mnt/data/uploaded_music" && $(calls "^importcheck") == 2 ]]'
 
 echo "== 22. systemctl stop mid-import: beets drains, the run exits after it"
 printf 'lyrics=ok\nimport=slow\n' > /ctl/mode
@@ -258,14 +258,54 @@ echo lyrics=ok > /ctl/mode
 rm -f /run/lock/autotag.lock
 run
 check "next run: exit 0" '[[ $(rc) == 0 ]]'
-check "next run: importcheck from the window" '[[ "$(head -1 /ctl/calls)" == "importcheck --repair --since-item $wid" ]]'
+check "next run: importcheck from the window" '[[ "$(head -1 /ctl/calls)" == "importcheck --repair --since-item $wid --inbox /mnt/data/uploaded_music" ]]'
 check "next run: the rest of Nu imported" '[[ ! -e /mnt/data/uploaded_music/Nu ]]'
 
 echo "== 23. dry run: importcheck reports, repairs nothing"
 drop Xi 1
 : > /ctl/calls; $A/autotag.sh -n -q > /ctl/out 2>&1
-check "importcheck without --repair" '[[ "$(head -1 /ctl/calls)" == "importcheck" ]]'
+check "importcheck without --repair" '[[ "$(head -1 /ctl/calls)" == "importcheck --inbox /mnt/data/uploaded_music" ]]'
 rm -rf /mnt/data/uploaded_music/Xi
+
+echo "== 24. a stop sent to the script alone (Ctrl-C, kill <pid>) reaches beets"
+printf 'lyrics=ok\nimport=slow\n' > /ctl/mode
+rm -f /ctl/importing
+drop Omicron 6
+: > /ctl/calls
+setsid "$A/autotag.sh" -q > /ctl/out 2>&1 &
+apid=$!
+for _ in $(seq 100); do [[ -e /ctl/importing ]] && break; sleep 0.1; done
+sleep 0.7
+kill -TERM "$apid"     # autotag.sh only: timeout and beets get nothing directly
+for _ in $(seq 100); do kill -0 "$apid" 2>/dev/null || break; sleep 0.1; done
+wait $apid; arc=$?
+check "run exits 143, promptly" '[[ $arc == 143 ]]'
+check "beets drained (130)" 'grep -q "beets stopped early on request" /ctl/out'
+check "some of Omicron left in the inbox" '(( $(ls /mnt/data/uploaded_music/Omicron/Album | wc -l) > 0 ))'
+check "no importcheck while stopping" '[[ $(calls "^importcheck") == 1 ]]'
+echo lyrics=ok > /ctl/mode
+rm -f /run/lock/autotag.lock
+run
+check "next run imports the rest" '[[ $(rc) == 0 && ! -e /mnt/data/uploaded_music/Omicron ]]'
+
+echo "== 25. stopped, and the import ends badly: importcheck left to the next run"
+printf 'lyrics=ok\nimport=slow\nstopexit=1\n' > /ctl/mode
+rm -f /ctl/importing
+drop Pi 6
+: > /ctl/calls
+setsid "$A/autotag.sh" -q > /ctl/out 2>&1 &
+apid=$!
+for _ in $(seq 100); do [[ -e /ctl/importing ]] && break; sleep 0.1; done
+sleep 0.7
+kill -TERM "$apid"
+wait $apid; arc=$?
+check "run exits 143" '[[ $arc == 143 ]]'
+check "says beets exited 1" 'grep -q "beets exited 1" /ctl/out'
+check "no importcheck while a stop is pending" '[[ $(calls "^importcheck") == 1 ]]'
+echo lyrics=ok > /ctl/mode
+rm -f /run/lock/autotag.lock
+run
+check "next run starts with importcheck from the window" '[[ $(rc) == 0 && "$(head -1 /ctl/calls)" == "importcheck --repair --since-item "*" --inbox /mnt/data/uploaded_music" ]]'
 
 echo
 [[ $fail == 0 ]] && echo "ALL PASS" || echo "SOME FAILED"

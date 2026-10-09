@@ -106,6 +106,8 @@ import:
   incremental: no
 paths:
   default: $albumartist/$album/$track $title
+importguard:
+  inbox: [{inbox}]
 """
 
 
@@ -137,7 +139,8 @@ def env(tmp_path):
     def write_config(extra_plugins=""):
         (beetsdir / "config.yaml").write_text(CONFIG.format(
             music=(tmp_path / "music").as_posix(), library=(tmp_path / "lib.db").as_posix(),
-            plugs=PLUGS.as_posix(), fake=fake.as_posix(), extra_plugins=extra_plugins),
+            plugs=PLUGS.as_posix(), fake=fake.as_posix(), extra_plugins=extra_plugins,
+            inbox=inbox.as_posix()),
             encoding="utf-8")
 
     write_config()
@@ -311,11 +314,11 @@ def test_importcheck_finds_and_repairs_an_unmoved_album(env):
     f.save()
     found = _beet(env, "importcheck")
     assert found.returncode == 2
-    assert "unmoved: Guard Artist - Album 3" in found.stdout and "2 item(s)" in found.stdout
+    assert "unmoved: Guard Artist - Album 3" in found.stdout and "2 item(s) still in the inbox" in found.stdout
 
     repaired = _beet(env, "importcheck", "--repair")
     assert repaired.returncode == 0, repaired.stdout + repaired.stderr
-    assert "repaired: moved 2 file(s)" in repaired.stdout
+    assert "repaired: 2 file(s) in place" in repaired.stdout
     assert set(_state(env).values()) == {"imported"}
     db = sqlite3.connect(env["lib"])
     title, raw = db.execute("SELECT title, path FROM items WHERE album='Album 3' "
@@ -402,3 +405,80 @@ def test_a_signal_inside_the_first_handler_is_the_same_request():
     finally:
         importguard._state.update(stopped_at=None, log=saved)
     assert ReenteringLog.calls == 1
+
+
+def test_importcheck_ignores_items_kept_outside_the_library_on_purpose(env):
+    # Review finding: the first run after deploy scans a library of a million
+    # items. One stored outside the library (an in-place import, a legacy
+    # path) is not half-imported: never moved, never blocking.
+    _imported(env)
+    elsewhere = env["tmp"] / "elsewhere"
+    elsewhere.mkdir()
+    db = sqlite3.connect(env["lib"])
+    item_id, raw = db.execute("SELECT id, path FROM items WHERE album='Album 1'").fetchone()
+    src = env["music"] / os.fsdecode(raw)
+    dst = elsewhere / src.name
+    os.replace(src, dst)
+    db.execute("UPDATE items SET path=? WHERE id=?", (os.fsencode(str(dst)), item_id))
+    gone = db.execute("SELECT id FROM items WHERE album='Album 2'").fetchone()[0]
+    db.execute("UPDATE items SET path=? WHERE id=?",
+               (os.fsencode(str(elsewhere / "never-existed.mp3")), gone))
+    db.commit()
+    db.close()
+    out = _beet(env, "importcheck", "--repair")
+    assert out.returncode == 0 and "importcheck: ok" in out.stdout, out.stdout
+    assert dst.exists()
+
+
+def test_importcheck_records_a_file_moved_but_not_recorded(env):
+    # A kill between a move and its store (beets', or an earlier --repair's):
+    # the file is at its library path, the row still names the inbox.
+    _imported(env)
+    db = sqlite3.connect(env["lib"])
+    rows = db.execute("SELECT id, path FROM items WHERE album='Album 4' ORDER BY track"
+                      ).fetchall()
+    item_id, raw = rows[0]
+    library_file = env["music"] / os.fsdecode(raw)
+    stale = env["inbox"] / "Album 4" / library_file.name
+    db.execute("UPDATE items SET path=? WHERE id=?", (os.fsencode(str(stale)), item_id))
+    db.commit()
+    db.close()
+    found = _beet(env, "importcheck")
+    assert found.returncode == 2 and "1 already moved but not recorded" in found.stdout
+    assert "with no file" not in found.stdout
+    repaired = _beet(env, "importcheck", "--repair")
+    assert repaired.returncode == 0, repaired.stdout + repaired.stderr
+    assert set(_state(env).values()) == {"imported"}
+    assert library_file.exists()
+
+
+def test_importcheck_without_an_inbox_does_not_look_for_unmoved_albums(env):
+    _imported(env)
+    _crash_state(env, "Album 3", 1)
+    cfg = env["tmp"] / "beetsdir" / "config.yaml"
+    cfg.write_text(cfg.read_text(encoding="utf-8").split("importguard:\n")[0],
+                   encoding="utf-8")
+    out = _beet(env, "importcheck")
+    assert out.returncode == 0 and "no inbox given" in out.stdout
+    flagged = _beet(env, "importcheck", "--inbox", str(env["inbox"]))
+    assert flagged.returncode == 2 and "unmoved: Guard Artist - Album 3" in flagged.stdout
+
+
+def test_only_quiet_imports_take_over_the_signals(env):
+    # Review finding: at an interactive prompt a drain would wait on the
+    # keyboard. Interactive imports keep beets' own Ctrl-C.
+    script = (
+        "import signal\n"
+        "from beets import config, plugins\n"
+        "plugins.load_plugins()\n"
+        "guard = next(p for p in plugins.find_plugins() if p.name == 'importguard')\n"
+        "config['import']['quiet'] = False\n"
+        "guard._begin()\n"
+        "print(signal.getsignal(signal.SIGINT) is signal.default_int_handler)\n"
+        "config['import']['quiet'] = True\n"
+        "guard._begin()\n"
+        "import beetsplug.importguard as g\n"
+        "print(signal.getsignal(signal.SIGINT) is g.request_stop)\n")
+    out = subprocess.run([sys.executable, "-c", script], env=env["env"],
+                         capture_output=True, text=True, timeout=60)
+    assert out.stdout.split() == ["True", "True"], out.stderr

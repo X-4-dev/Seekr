@@ -44,7 +44,8 @@ if args[0] == "import":
                     time.sleep(0.5)
     con.commit()
     if stopped:
-        sys.exit(130)
+        # 130 as importguard drains; `stopexit=N` for one that ended otherwise.
+        sys.exit(int(mode.get("stopexit", "130")))
     if mode.get("import") == "crash":
         sys.exit(1)
     os.makedirs("/mnt/data/music/" + artist, exist_ok=True)

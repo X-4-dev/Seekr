@@ -123,11 +123,13 @@ def _write_track(path, album, n):
     f.save()
 
 
-def _import(tmp_path, plugins, extra=""):
+def _import(tmp_path, plugins, extra="", files=None):
     fakedir = tmp_path / "fakeplugs"
     fakedir.mkdir()
     (fakedir / "fakemb.py").write_text(FAKEMB, encoding="utf-8")
     (fakedir / "fakediscogs.py").write_text(FAKEDISCOGS, encoding="utf-8")
+    for name, text in (files or {}).items():
+        (fakedir / name).write_text(text, encoding="utf-8")
     beetsdir = tmp_path / "beetsdir"
     beetsdir.mkdir()
     lib = tmp_path / "lib.db"
@@ -219,3 +221,35 @@ def test_works_beside_beettiming_in_either_order(tmp_path, plugins):
     # The deferred search is timed and labelled with its album.
     assert any(s.get("album", "").endswith("Weak Album") and s.get("n") == 1
                for s in discogs), discogs
+
+
+BREAKMATCH = '''
+from beets.autotag import match
+from beets.plugins import BeetsPlugin
+
+# A beets whose private _add_candidate has changed shape.
+_orig = match._add_candidate
+
+
+def _add_candidate(source, candidates, info, extra=None):
+    return _orig(source, candidates, info)
+
+
+match._add_candidate = _add_candidate
+
+
+class BreakMatch(BeetsPlugin):
+    pass
+'''
+
+
+def test_a_beets_with_different_internals_leaves_discogs_alone(tmp_path):
+    # Review finding: pass 2 scores with beets' private helpers. If they change,
+    # the plugin must not install (Discogs asked for every album, as plain
+    # beets does), not fail album by album inside a log-only handler.
+    result, calls, applied = _import(
+        tmp_path, "breakmatch fakemb fakediscogs discogsfallback",
+        files={"breakmatch.py": BREAKMATCH})
+    assert "this beets differs from the one the plugin was written for" in result.stderr
+    assert _searched(calls, "Discogs") == ["Strong Album", "Weak Album"]
+    assert applied["Weak Album"] == "Discogs"
