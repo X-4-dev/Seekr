@@ -113,6 +113,11 @@ Every beets plugin in the repo lives here, for two deploy targets:
   beettiming measured at 30% of an import's wall time. See
   [Deploying `discogspacer`](#deploying-discogspacer) below.
   Tests: `tests/test_beets_discogspacer.py`.
+- `fastsources.py`: lets the metadata sources use the request rate they are
+  allowed. Today: removes beets' hidden 4-a-second cap on MusicBrainz, so
+  `musicbrainz.ratelimit` is the only limit. See
+  [Deploying `fastsources`](#deploying-fastsources) below.
+  Tests: `tests/test_beets_fastsources.py`.
 - `filenametracks.py`: fills in missing track numbers and titles from filenames,
   so beets stops swapping untagged tracks of similar length. Used by both. See
   [Deploying `filenametracks`](#deploying-filenametracks) below.
@@ -639,6 +644,26 @@ albums/hour from one IP.
 If Discogs traffic is ever sent through the proxy rotator (each exit has its own
 60 a minute), take `discogspacer` out of `plugins:`: it would hold the whole run to
 one IP's budget.
+
+## Deploying `fastsources`
+
+beets 2.14.1 paces MusicBrainz twice, in series: `musicbrainz.ratelimit`, and under
+it a `RateLimitAdapter` that `TimeoutAndRetrySession` mounts with a hardcoded 0.25s
+gap (`beetsplug/_utils/requests.py`). Whatever `ratelimit` says, beets sends at
+most 4 MusicBrainz requests a second. At ~4.3 requests per album that caps
+concurrent lookups at ~3,300 albums an hour, against a mirror that takes ~50 a
+second. `fastsources` sets that gap to 0 on the MusicBrainz session only.
+
+On its own this changes nothing measurable: beets still looks up one album at a
+time and used ~1 MusicBrainz request a second on the 2026-10-01 runs. It is the
+precondition for looking up several albums at once.
+
+1. Copy `fastsources.py` into `/home/debian/beets/plugins`.
+2. Add `fastsources` to `plugins:` (order does not matter) and set the rate the
+   forwarder should take, leaving room for WhatLastGenre and Seekr:
+   `musicbrainz: {ratelimit: 40, ratelimit_interval: 1}`.
+3. `beet version` lists `fastsources`. A beets without the internals it patches
+   logs `MusicBrainz left at beets' own pacing` and imports as before.
 
 ## Running `autotag.sh` automatically
 
