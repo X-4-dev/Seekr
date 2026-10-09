@@ -62,12 +62,16 @@ def main(drive, run, variant):
         cfg["discogspacer"] = {"user_agent": TEST_UA}
     elif variant == "B":
         cfg["discogspacer"]["user_agent"] = TEST_UA
+    elif variant == "Bnoguard":
+        # B without importguard, to show importguard changes no result.
+        cfg["discogspacer"]["user_agent"] = TEST_UA
+        cfg["plugins"] = " ".join(p for p in plugins if p != "importguard")
     elif variant == "Bdead":
         # The rotator down: nothing listens there.
         cfg["discogspacer"]["user_agent"] = TEST_UA
         cfg["discogspacer"]["proxy"] = "http://127.0.0.1:9"
     else:
-        raise SystemExit("variant is A, B or Bdead")
+        raise SystemExit("variant is A, B, Bnoguard or Bdead")
     with open(os.path.join(beetsdir, "config.yaml"), "w", encoding="utf-8") as fh:
         yaml.safe_dump(cfg, fh, allow_unicode=True, sort_keys=False)
 

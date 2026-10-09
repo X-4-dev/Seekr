@@ -123,6 +123,11 @@ Every beets plugin in the repo lives here, for two deploy targets:
   Deezer found no strong match (96% of albums did on the 2026-10-01 imports).
   See [Deploying `discogsfallback`](#deploying-discogsfallback) below.
   Tests: `tests/test_beets_discogsfallback.py`.
+- `importguard.py`: a stop (SIGTERM/SIGINT) drains `beet import` instead of
+  leaving half-imported albums, and `beet importcheck [--repair]` repairs what a
+  kill left. Music server. See [Deploying `importguard`](#deploying-importguard)
+  below. Tests: `tests/test_beets_importguard.py`, and
+  `importguard-drive/run.sh` (real beets in `debian:12`).
 - `filenametracks.py`: fills in missing track numbers and titles from filenames,
   so beets stops swapping untagged tracks of similar length. Used by both. See
   [Deploying `filenametracks`](#deploying-filenametracks) below.
@@ -743,6 +748,55 @@ exactly as before.
    matches too.
 3. `beet version` lists it. `beet -v import` ends with `Discogs searched for N of
    M albums`; in the beettiming report, Discogs' candidates count drops to N.
+
+## Deploying `importguard`
+
+beets adds an album to the library (`user_query`) before it fetches its art and
+moves and tags its files (`manipulate_files`), and several albums sit in between at
+any moment. Killed there, an album keeps library rows pointing at files still in
+the inbox. Live drive, 2026-10-09: the resumed import re-imported the 3 unmoved
+tracks of a 5-track album as a new album, which `discard_weak` discarded: the album
+ended split between the library and `discarded/`. beets' own Ctrl-C does the same
+(it aborts every stage thread, dropping queued albums, added ones included).
+
+- **Stop by draining.** During `beet import`, the first SIGINT/SIGTERM (SIGBREAK
+  on Windows) stops reading new albums, drops the ones not yet added (they stay in
+  the inbox; nothing was written for them) and lets every added album finish; then
+  exit 130. Signals within 5 seconds of the first are the same request (`systemctl
+  stop` plus `timeout` deliver two at once, and the second can arrive inside the
+  first's handler). A later one aborts as Ctrl-C does, but exits 143 (beets alone
+  exits 0 there, which reads as a finished import). Only during an import: other
+  commands keep their Ctrl-C.
+- **`beet importcheck [--repair] [--since-item ID]`.** Albums with items outside
+  the library directory: with `--repair`, when every file still exists, moved into
+  place (as the import's `move`/`copy` setting), tags written, art fetched and
+  embedded. Items whose file is gone (for those albums, and every item above
+  `--since-item`): never repaired. Albums above `--since-item` with no art: fetched
+  and embedded. Exit 0 = clean (or all repaired), 2 = needs a human. The scan reads
+  raw ids and paths, so it is cheap on a million items.
+
+How `autotag.sh` uses it, and why the import must not run under `runuser`, is in
+`tools/music-server-scripts/autotag/README.md`, "Stopping a run, and
+half-imported albums".
+
+1. Copy `importguard.py` into `/home/debian/beets/plugins`.
+2. Add `importguard` to `plugins:` **last**: it wraps the importer's stages after
+   every other plugin loaded, and raises its exit code after `discard_weak` has
+   disposed of its albums on `cli_exit`.
+3. `beet importcheck` prints `importcheck: ok` on a healthy library.
+
+**Verified:** `tests/test_beets_importguard.py` (real imports: drain, real signal,
+re-entrant and debounced signals, the repairs; mutation-checked), and
+`importguard-drive/run.sh`: real beets 2.14.1 in `debian:12`, stopped through the
+real chains. Results (6 albums, a stop while the first is in the slow stage):
+
+| Scenario | Exit | Albums |
+|---|---|---|
+| `runuser` chain, no importguard, `systemctl stop` | 143 | 1 half-imported, 5 in the inbox |
+| `runuser` chain + importguard | 143 | clean, but runuser SIGKILLs its child 2s in |
+| `timeout` -> `setpriv` -> beet + importguard | **130** | 1 imported, 5 in the inbox; rerun imports them |
+| the ceiling (`timeout` alone) | 124 | all 6 had been added: all 6 finished |
+| a deliberate second SIGTERM 5.5s later | **143** | 5 half-imported -> `importcheck --repair` -> all clean |
 
 ## Running `autotag.sh` automatically
 

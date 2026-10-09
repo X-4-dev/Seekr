@@ -18,8 +18,8 @@ and drops albums queued between stages, added ones included.
    the inbox for the next run; nothing about them was written), and every album
    already added finishes: art, file moves, tags. Then beets exits 130. A second
    signal (5 s or more after the first; ones sooner are the same request, as
-   `systemctl stop` + `timeout` deliver two at once) falls back to beets' own
-   abort. Signals are only taken over while an
+   `systemctl stop` + `timeout` deliver two at once) aborts the way beets' own
+   Ctrl-C does, exiting 143 (beets alone would exit 0 there). Signals are only taken over while an
    import runs, so other commands (`beet lyrics`) keep their Ctrl-C.
 
 2. `beet importcheck [--repair] [--since-item ID]`, for what a stop that could
@@ -50,8 +50,15 @@ from beets.plugins import BeetsPlugin
 from beets.util import MoveOperation, pipeline
 
 EXIT_STOPPED = 130
+# A second, deliberate stop aborts as beets' own Ctrl-C does, but beets swallows
+# KeyboardInterrupt and exits 0, which reads as a finished import. SystemExit
+# aborts the pipeline the same way (it catches BaseException) and keeps a
+# non-zero code, so autotag.sh knows to run importcheck.
+EXIT_ABORTED = 143
 DEBOUNCE = 5.0
-_state = {"stop": threading.Event(), "stopped_at": 0.0, "dropped": 0, "previous": {},
+# `stopped_at` is None until a stop is requested. Plain values, set by plain
+# assignments: a signal handler can be re-entered between any two bytecodes.
+_state = {"stopped_at": None, "dropped": 0, "previous": {},
           "log": None, "exit_hooked": False}
 
 
@@ -60,23 +67,30 @@ def _signals():
     return [getattr(signal, name) for name in wanted if hasattr(signal, name)]
 
 
+def stopping():
+    return _state["stopped_at"] is not None
+
+
 def request_stop(signum=None, frame=None):
-    """First call: drain. A later one: hand back to beets' own abort.
+    """First call: drain. A later one: abort, as beets' own Ctrl-C does, exit 143.
 
     Signals within DEBOUNCE seconds of the first are the same request: under
     `systemctl stop`, systemd SIGTERMs every process of the unit and `timeout`
     forwards its own SIGTERM to beets, so beets gets two at once."""
     log = _state["log"]
-    if _state["stop"].is_set():
-        if time.monotonic() - _state["stopped_at"] < DEBOUNCE:
+    now = time.monotonic()
+    first = _state["stopped_at"]
+    if first is not None:
+        if now - first < DEBOUNCE:
             return
         _restore_signals()
         if log:
             log.warning("second stop signal: aborting now (albums in flight may "
                         "be left half-imported; run `beet importcheck --repair`)")
-        raise KeyboardInterrupt
-    _state["stop"].set()
-    _state["stopped_at"] = time.monotonic()
+        raise SystemExit(EXIT_ABORTED)
+    # One store, before anything that can be interrupted: a second signal
+    # arriving from here on sees the stop and its time together.
+    _state["stopped_at"] = now
     if log:
         log.warning("stop requested: finishing the albums already added to the "
                     "library; the rest stay in the inbox for the next run")
@@ -88,7 +102,7 @@ def request_stop(signum=None, frame=None):
 
 
 def _exit_stopped(lib=None, **_kwargs):
-    if not _state["stop"].is_set():
+    if not stopping():
         return
     log = _state["log"]
     if log:
@@ -133,7 +147,7 @@ def _gate(inner, name):
     out = next(inner)
     while True:
         msg = yield out
-        if _state["stop"].is_set() and msg is not None and not _is_sentinel(msg):
+        if stopping() and msg is not None and not _is_sentinel(msg):
             _state["dropped"] += 1
             out = pipeline.BUBBLE
             continue
@@ -142,7 +156,7 @@ def _gate(inner, name):
 
 def _stop_reading(inner):
     for msg in inner:
-        if _state["stop"].is_set():
+        if stopping():
             return
         yield msg
 
@@ -323,7 +337,7 @@ class ImportGuard(BeetsPlugin):
         self.register_listener("import_begin", self._begin)
 
     def _begin(self, session=None, **_kwargs):
-        _state["stop"].clear()
+        _state["stopped_at"] = None
         _state["dropped"] = 0
         _install_signals()
 

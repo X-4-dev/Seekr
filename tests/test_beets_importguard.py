@@ -242,25 +242,26 @@ def test_a_real_signal_drains(env):
     assert "inbox" in states.values(), states
 
 
-def test_a_second_signal_falls_back_to_beets_abort():
+def test_a_later_second_signal_aborts_with_exit_143():
     sys.path.insert(0, str(PLUGS))
     try:
         import importguard
     finally:
         sys.path.remove(str(PLUGS))
-    importguard._state["stop"].clear()
+    importguard._state["stopped_at"] = None
     importguard._state["exit_hooked"] = True  # don't touch beets' listeners here
     importguard.request_stop()
-    assert importguard._state["stop"].is_set()
+    assert importguard.stopping()
     # systemd + timeout deliver two SIGTERMs at once: the same request.
     try:
         importguard.request_stop()
-    except KeyboardInterrupt:  # would stop pytest itself, not fail the test
+    except SystemExit:
         pytest.fail("a second signal right after the first aborted the import")
     importguard._state["stopped_at"] -= importguard.DEBOUNCE
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(SystemExit) as aborted:
         importguard.request_stop()
-    importguard._state["stop"].clear()
+    assert aborted.value.code == 143
+    importguard._state["stopped_at"] = None
 
 
 def test_signals_are_only_taken_over_during_an_import(env):
@@ -372,3 +373,32 @@ _PNG_1PX = bytes.fromhex(
     "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
     "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082"
 )
+
+
+def test_a_signal_inside_the_first_handler_is_the_same_request():
+    # Found on debian:12: systemd's SIGTERM and timeout's forwarded one arrive
+    # so close that the second handler runs inside the first. Here it re-enters
+    # from the first handler's log call.
+    sys.path.insert(0, str(PLUGS))
+    try:
+        import importguard
+    finally:
+        sys.path.remove(str(PLUGS))
+
+    class ReenteringLog:
+        calls = 0
+
+        def warning(self, *args):
+            ReenteringLog.calls += 1
+            if ReenteringLog.calls == 1:
+                importguard.request_stop()
+
+    saved = importguard._state["log"]
+    importguard._state.update(stopped_at=None, exit_hooked=True, log=ReenteringLog())
+    try:
+        importguard.request_stop()
+    except SystemExit:
+        pytest.fail("a signal inside the first handler aborted the import")
+    finally:
+        importguard._state.update(stopped_at=None, log=saved)
+    assert ReenteringLog.calls == 1
