@@ -78,7 +78,7 @@ case "${1:-}" in
             echo "lyrics:    nothing owed"
         fi
         if [[ -e "$NAVIDROME_PENDING_FILE" ]]; then
-            echo "navidrome: scan owed since $(when "$NAVIDROME_PENDING_FILE") - the next run that gets that far scans it"
+            echo "navidrome: scan owed since $(when "$NAVIDROME_PENDING_FILE") - the next run with -s that gets that far scans it"
         fi
         if [[ -e "$STAMP_FILE" ]]; then
             echo "last run:  started $(when "$STAMP_FILE")"

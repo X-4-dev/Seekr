@@ -33,6 +33,11 @@ AUTOTAG_MAX_WAIT_H=24
 # Exists while Navidrome owes a scan that a run did not get to.
 #AUTOTAG_NAVIDROME_PENDING_FILE=/var/lib/autotag/navidrome-pending
 
+# 1 = scan Navidrome at the end of a run when it owes one. 0 (the default)
+# skips it; the debt above stays for a run with autotag.sh -s, which sets it
+# for one run.
+#AUTOTAG_NAVIDROME_SCAN=0
+
 # autotag.sh leaves an Artist/Album folder for the next run while it holds a
 # WinSCP .filepart or a file that arrived less than this many minutes ago -
 # the guard for a ship that could not use its .pn-ship+ temp. Whole minutes;

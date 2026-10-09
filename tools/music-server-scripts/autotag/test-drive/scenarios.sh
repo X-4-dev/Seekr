@@ -11,13 +11,13 @@ drop() {  # drop <artist> <n>: n new tracks in the inbox
     for i in $(seq 1 "$2"); do : > "/mnt/data/uploaded_music/$1/Album/$i.mp3"; done
     chown -R debian:debian /mnt/data/uploaded_music
 }
-run() { : > /ctl/calls; "$A/autotag.sh" -q > /ctl/out 2>&1; echo $? > /ctl/rc; }
+run() { : > /ctl/calls; "$A/autotag.sh" -q "$@" > /ctl/out 2>&1; echo $? > /ctl/rc; }
 rc() { cat /ctl/rc; }
 calls() { grep -c -- "$1" /ctl/calls || true; }
 
 echo "== 1. lyrics pass"
 drop Alpha 12
-run
+run -s
 check "exit 0" '[[ $(rc) == 0 ]]'
 check "lyrics asked for the 12 new ids only" 'grep -q "lyrics -w -t 16 --skip-file /home/debian/beets/skips-lyrics-import.txt --log-file .* id:101..112$" /ctl/calls'
 check "nothing owed" '[[ ! -e $P && ! -e $W ]]'
@@ -86,7 +86,7 @@ sleep 1
 check "window left" '[[ -e $W ]]'
 echo "lyrics=ok" > /ctl/mode
 rm -f /run/lock/autotag.lock
-run
+run -s
 check "exit 0" '[[ $(rc) == 0 ]]'
 check "Delta ids fetched in catch-up" 'grep -q "catchup.tsv id:128..130$" /ctl/calls'
 check "importcheck first, from the killed import's window" '[[ "$(head -1 /ctl/calls)" == "importcheck --repair --since-item 127 --inbox /mnt/data/uploaded_music" ]]'
@@ -123,14 +123,14 @@ check "navidrome scan owed" '[[ -e /var/lib/autotag/navidrome-pending ]]'
 echo "== 10. catch-up passes, then the scrub fails: Navidrome still owed"
 printf 'lyrics=ok\nscrub=fail\n' > /ctl/mode
 drop Eta 2
-run
+run -s
 check "exit 1" '[[ $(rc) == 1 ]]'
 check "lyrics no longer owed" '[[ ! -e $P ]]'
 check "navidrome not scanned, still owed" '[[ $(calls "navidrome scan") == 0 && -e /var/lib/autotag/navidrome-pending ]]'
 st=$($A/autotag-ctl.sh status 2>/dev/null)
 check "ctl status shows the navidrome debt" '[[ "$st" == *"navidrome: scan owed"* ]]'
 echo "lyrics=ok" > /ctl/mode
-run
+run -s
 check "next run: exit 0" '[[ $(rc) == 0 ]]'
 check "next run scans navidrome, debt cleared" '[[ $(calls "navidrome scan") == 1 && ! -e /var/lib/autotag/navidrome-pending ]]'
 
@@ -306,6 +306,16 @@ echo lyrics=ok > /ctl/mode
 rm -f /run/lock/autotag.lock
 run
 check "next run starts with importcheck from the window" '[[ $(rc) == 0 && "$(head -1 /ctl/calls)" == "importcheck --repair --since-item "*" --inbox /mnt/data/uploaded_music" ]]'
+
+echo "== 26. without -s: Navidrome not scanned, the scan stays owed"
+echo lyrics=ok > /ctl/mode
+drop Rho 2
+run
+check "exit 0" '[[ $(rc) == 0 ]]'
+check "seekr scanned" '[[ $(calls "seekr-agent scan") == 1 ]]'
+check "navidrome not scanned, still owed" '[[ $(calls "navidrome scan") == 0 && -e /var/lib/autotag/navidrome-pending ]]'
+run -s
+check "-s with nothing new: the owed scan runs, debt cleared" '[[ $(rc) == 0 && $(calls "navidrome scan") == 1 && ! -e /var/lib/autotag/navidrome-pending ]]'
 
 echo
 [[ $fail == 0 ]] && echo "ALL PASS" || echo "SOME FAILED"

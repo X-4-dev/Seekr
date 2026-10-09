@@ -2,12 +2,13 @@
 #
 # autotag.sh - move new music in from the upload directory, genre-tag it,
 #              import it into beets, fetch the new tracks' lyrics, then
-#              refresh Seekr and Navidrome.
+#              refresh Seekr (and Navidrome, with -s).
 #
-# Usage: sudo ./autotag.sh [-n] [-q] [-w N] [-h]
+# Usage: sudo ./autotag.sh [-n] [-q] [-s] [-w N] [-h]
 #
 #   -n   dry run: write nothing, skip the container scans
 #   -q   quiet: print warnings and errors only
+#   -s   scan Navidrome at the end of the run (default: skip it)
 #   -w N tag scrubber worker count (default: SCRUB_WORKERS in the config)
 #   -h   show this help
 
@@ -65,6 +66,11 @@ LYRICS_PENDING_FILE="${AUTOTAG_LYRICS_PENDING_FILE:-/var/lib/autotag/lyrics-pend
 # run that stops before its scan (a failed lyrics step, a failed scrub or
 # whatlastgenre after a catch-up) leaves it for the next run.
 NAVIDROME_PENDING_FILE="${AUTOTAG_NAVIDROME_PENDING_FILE:-/var/lib/autotag/navidrome-pending}"
+
+# 1 = scan Navidrome at the end of the run when it owes one; 0 (the default)
+# skips the scan and leaves the debt above for a later run with -s. -s sets it
+# for one run.
+NAVIDROME_SCAN="${AUTOTAG_NAVIDROME_SCAN:-0}"
 
 # Local upload directory to pull new music from before tagging. Set
 # UPLOAD_DIR to "" to skip the move and only process whatever is already
@@ -179,12 +185,13 @@ AUDIO_EXT=(mp3 flac m4a aac ogg opus wma wav aiff aif ape wv mpc)
 DRY_RUN=0
 QUIET=0
 
-usage() { sed -n '3,13p' "$0" | sed 's/^# \?//'; }
+usage() { sed -n '3,14p' "$0" | sed 's/^# \?//'; }
 
-while getopts ':nqw:h' opt; do
+while getopts ':nqsw:h' opt; do
     case "$opt" in
         n) DRY_RUN=1 ;;
         q) QUIET=1 ;;
+        s) NAVIDROME_SCAN=1 ;;
         w) SCRUB_WORKERS="$OPTARG" ;;
         h) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
@@ -346,6 +353,8 @@ command -v setpriv >/dev/null || die "setpriv is not in PATH (util-linux)"
 [[ -d "$SKIP_LOG_DIR" ]] || die "skip log directory does not exist: $SKIP_LOG_DIR"
 [[ "$SETTLE_MIN" =~ ^[0-9]+$ ]] ||
     die "AUTOTAG_SETTLE_MIN must be whole minutes, got '$SETTLE_MIN'"
+[[ "$NAVIDROME_SCAN" == [01] ]] ||
+    die "AUTOTAG_NAVIDROME_SCAN must be 0 or 1, got '$NAVIDROME_SCAN'"
 [[ "$SCRUB_WORKERS" =~ ^[1-9][0-9]*$ ]] ||
     die "scrub workers (-w / AUTOTAG_SCRUB_WORKERS) must be at least 1, got '$SCRUB_WORKERS'"
 if (( LYRICS_STEP )); then
@@ -911,9 +920,17 @@ navidrome_owe() {
     : > "$NAVIDROME_PENDING_FILE"
 }
 
-# navidrome_scan_pending - scan Navidrome if it owes a scan, and clear the
-# debt only when the scan succeeds.
+# navidrome_scan_pending - scan Navidrome if it owes a scan and -s asked for
+# one, and clear the debt only when the scan succeeds.
 navidrome_scan_pending() {
+    if (( ! NAVIDROME_SCAN )); then
+        if [[ -e "$NAVIDROME_PENDING_FILE" ]]; then
+            log "Skipping the Navidrome scan (pass -s to run it) - it stays owed in $NAVIDROME_PENDING_FILE"
+        else
+            log "Skipping the Navidrome scan (pass -s to run it)"
+        fi
+        return 0
+    fi
     if (( DRY_RUN )); then
         log "[dry run] would run: docker exec $NAVIDROME_CONTAINER navidrome scan"
         return 0

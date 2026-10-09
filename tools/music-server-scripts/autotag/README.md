@@ -9,7 +9,7 @@ server and gets them into the library:
 4. imports them into beets;
 5. fetches lyrics for the tracks the import added;
 6. has Seekr scan the artist folders the import wrote into;
-7. has Navidrome rescan.
+7. has Navidrome rescan - only with `-s` (or `AUTOTAG_NAVIDROME_SCAN=1`); skipped by default.
 
 A systemd timer checks every 15 minutes whether enough is waiting to be worth a run.
 Everything here runs on the music server, as root, out of
@@ -96,10 +96,12 @@ summary at the end, on every exit path (including errors).
     and Navidrome are not refreshed, and later runs import nothing new until the
     lyrics are fetched ([The lyrics step](#the-lyrics-step)).
 12. **Seekr scan** of the queued folders only ([Seekr's scan](#seekrs-scan)).
-13. **Navidrome scan**, when Navidrome owes one: this run or an earlier one imported
-    something, or step 2 fetched lyrics, and no scan has succeeded since. The debt
-    is cleared only by a scan that succeeds; a run that stops earlier, or a
-    Navidrome that is down, leaves it for the next run.
+13. **Navidrome scan**, only with `-s` (or `AUTOTAG_NAVIDROME_SCAN=1`), and only
+    when Navidrome owes one: this run or an earlier one imported something, or
+    step 2 fetched lyrics, and no scan has succeeded since. Without `-s` the scan is
+    skipped and the debt stays. The debt is cleared only by a scan that succeeds; a
+    run without `-s`, a run that stops earlier, or a Navidrome that is down, leaves
+    it for the next run with `-s`.
 14. **Prune logs** older than 30 days (`run-*.log`, `lyrics-*.tsv`).
 
 Every long step runs under `timeout -k 30`: SIGTERM at its ceiling, SIGKILL 30
@@ -108,12 +110,13 @@ is `/dev/null`, so a hidden prompt fails at once instead of waiting out the ceil
 
 ### Options
 
-    sudo ./autotag.sh [-n] [-q] [-w N] [-h]
+    sudo ./autotag.sh [-n] [-q] [-s] [-w N] [-h]
 
 | Option | Effect |
 |---|---|
 | `-n` | Dry run: rclone `--dry-run`, scrub and whatlastgenre dry runs, `beet import --pretend`; no state files are written; the lyrics step and the container scans only say what they would do. |
 | `-q` | Quiet: warnings, errors and the end summary only. |
+| `-s` | Scan Navidrome at the end of the run, if it owes a scan. Without it (the default) the scan is skipped and stays owed. `AUTOTAG_NAVIDROME_SCAN=1` in `/etc/default/autotag` does the same for every run, the timer's included. |
 | `-w N` | Scrubber worker count for this run. |
 
 ## The lyrics step
@@ -224,7 +227,7 @@ started for `AUTOTAG_LYRICS_RETRY_MIN` minutes (default 60), whatever is waiting
 and starts none in between, however much upload piles up.
 A run whose catch-up passes goes on to a normal import of whatever is waiting.
 Navidrome owes a scan from the moment the catch-up starts, and gets it at the end
-of the first run that gets that far.
+of the first run with `-s` that gets that far.
 
 To see the state:
 
@@ -400,6 +403,7 @@ applies from the next tick without a daemon-reload. Keep it plain `KEY=value`.
 | `AUTOTAG_LYRICS_WINDOW_FILE` | `/var/lib/autotag/lyrics-window` | all | import window not yet turned into ids |
 | `AUTOTAG_LYRICS_PENDING_FILE` | `/var/lib/autotag/lyrics-pending-ids` | all | item ids whose lyrics are owed |
 | `AUTOTAG_NAVIDROME_PENDING_FILE` | `/var/lib/autotag/navidrome-pending` | autotag.sh, ctl | exists while Navidrome owes a scan |
+| `AUTOTAG_NAVIDROME_SCAN` | 0 | autotag.sh | 1 = scan Navidrome at the end of every run, like `-s`; 0 = skip it |
 | `AUTOTAG_LRCLIB_STARTED_FILE` | `/var/lib/autotag/lrclib-started` | autotag.sh | exists while an lrclib that autotag started may be running |
 | `AUTOTAG_LRCLIB_READY_SEC` | 300 | autotag.sh | how long the lyrics step waits for lrclib's search to answer 200 |
 
@@ -491,6 +495,7 @@ can still carry CRLF, which fails with `bad interpreter: /usr/bin/env bash^M`.
                                                  # without --no-block it waits out the run
     sudo $D/autotag.sh                           # run now, ungated
     sudo $D/autotag.sh -n                        # dry run
+    sudo $D/autotag.sh -s                        # run now, and scan Navidrome at the end
     sudo systemctl stop autotag                  # stop the run in progress: an import first
                                                  # finishes the albums it added (up to 15 min)
     sudo systemctl disable --now autotag.timer   # back to manual only
@@ -526,7 +531,7 @@ starts importing then rather than at the next quarter hour. It is still gated.
 | "another run is already in progress" | A run (timer or manual) holds the lock. `status` shows it. |
 | Albums stay in the inbox | beets skipped them: `skipped.log`. `discard_weak`'s verdicts are in the run log. |
 | Seekr does not show new albums | `/var/lib/autotag/seekr-pending-dirs` still lists them: the scan failed or was skipped (container down, a scan already running). The next run retries. |
-| Navidrome does not show new albums | `status` shows `navidrome: scan owed`: a run stopped before its scan, or the scan failed. The next run that gets that far scans it; `sudo docker exec navidrome navidrome scan` does it now (then remove `/var/lib/autotag/navidrome-pending`). |
+| Navidrome does not show new albums | `status` shows `navidrome: scan owed`: runs skip the scan unless given `-s` (or `AUTOTAG_NAVIDROME_SCAN=1`), or a run stopped before its scan, or the scan failed. `sudo $D/autotag.sh -s` scans it (with nothing new to import it does only the owed scans); so does `sudo docker exec navidrome navidrome scan` (then remove `/var/lib/autotag/navidrome-pending`). |
 | "beet importcheck found albums it could not repair - imports are BLOCKED" | A killed import left an album whose files are gone. `sudo -u debian /home/debian/beets/venv/bin/beet importcheck` lists it (`unmoved: ... with no file`, or `missing file: item ...`). Find the files (the inbox, `discarded/`) or `beet remove` the album, then run again. |
 | "beet importcheck failed ... is importguard in the beets config's plugins?" | `importguard` is missing from `plugins:` (it must be last), or beets cannot start. |
 | A run never starts | `autotag-ctl.sh status` (stopped?), then the last gate line: under the threshold and the max wait not reached is a normal skip. |
