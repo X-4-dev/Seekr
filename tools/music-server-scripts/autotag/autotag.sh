@@ -132,6 +132,18 @@ GENRE_LIMIT=5
 # sitecustomize.py. A run that blows through these is stuck, not slow.
 WLG_TIMEOUT=12h
 IMPORT_TIMEOUT=36h
+# A stop (`systemctl stop autotag`, or the ceiling above) does not kill the
+# import: importguard (tools/beets-plugs/importguard.py) drains it - beets
+# stops taking new albums and finishes the ones it already added to the
+# library (art, moves, tags), then exits. This is how long it gets before
+# SIGKILL. autotag.service's TimeoutStopSec must be longer.
+IMPORT_STOP_GRACE=15m
+# `beet importcheck --repair` (importguard) before every run, and after an
+# import that did not finish: an album a killed import left half-done (rows in
+# the library, files still in the inbox) is moved into place, tagged and given
+# art before beets resumes over it. What it cannot repair blocks imports.
+IMPORTCHECK=1
+IMPORTCHECK_TIMEOUT=2h
 
 # Lyrics. The import itself fetches none (lyrics.auto: no in the beets
 # config): `beet lyrics` fetches them afterwards on LYRICS_THREADS threads,
@@ -278,10 +290,42 @@ on_error() {
 }
 trap on_error ERR
 
+# `systemctl stop` SIGTERMs every process of the unit at once. Bash runs this
+# only when the step in progress has ended, so a draining import (see
+# IMPORT_STOP_GRACE) finishes the albums it added before the run exits.
+# During the import (which runs in the background, see IMPORT_PID) it passes
+# the stop on to the import - a stop sent to this script alone (Ctrl-C on a
+# manual run, `kill <pid>`) reaches beets too - and only takes note: the
+# import block logs how beets ended and then calls stop_point.
+IN_IMPORT=0
+IMPORT_PID=""
+STOP_REQUESTED=0
+on_stop() {
+    STOP_REQUESTED=1
+    if (( IN_IMPORT )); then
+        [[ -n "$IMPORT_PID" ]] && kill -TERM "$IMPORT_PID" 2>/dev/null
+        return 0
+    fi
+    stop_point
+}
+stop_point() {
+    (( STOP_REQUESTED )) || return 0
+    trap - TERM INT
+    warn "stop requested - exiting after the step in progress"
+    exit 143
+}
+trap on_stop TERM INT
+
 # --- Preflight ------------------------------------------------------------
 (( EUID == 0 )) || die "needs root for runuser and docker - run it with sudo"
 id -u "$MUSIC_USER" >/dev/null 2>&1 || die "no such user: $MUSIC_USER"
 MUSIC_GROUP="$(id -gn "$MUSIC_USER")"
+# For the import: setpriv execs the command as $MUSIC_USER with no process of
+# its own in between. runuser stays a parent and, on SIGTERM, SIGKILLs its
+# child 2s later ("Session terminated, killing shell... killed", debian:12),
+# which would cut the import's drain short.
+MUSIC_USER_EXEC=(setpriv --reuid="$MUSIC_USER" --regid="$MUSIC_GROUP" --init-groups
+                 env HOME="$MUSIC_HOME" USER="$MUSIC_USER" LOGNAME="$MUSIC_USER")
 
 for exe in "$PYTHON" "$BEET" "$WLG"; do
     [[ -x "$exe" ]] || die "missing or not executable: $exe"
@@ -295,6 +339,7 @@ command -v docker  >/dev/null || die "docker is not in PATH"
 command -v flock   >/dev/null || die "flock is not installed (util-linux)"
 command -v numfmt  >/dev/null || die "numfmt is not in PATH (coreutils)"
 command -v timeout >/dev/null || die "timeout is not in PATH (coreutils)"
+command -v setpriv >/dev/null || die "setpriv is not in PATH (util-linux)"
 [[ -z "$UPLOAD_DIR" ]] || command -v rclone >/dev/null ||
     die "rclone is not in PATH"
 
@@ -335,7 +380,11 @@ RUN_STAMP="$(date +%Y%m%d-%H%M%S)"
 [[ -d "$LOG_DIR" ]] || install -d -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0775 "$LOG_DIR"
 RUN_LOG="$LOG_DIR/run-$RUN_STAMP.log"
 # 9>&-: tee must not inherit the lock fd, or it holds the lock past our exit.
-exec > >(tee -a "$RUN_LOG" 9>&-) 2>&1
+# tee ignores SIGTERM/SIGINT (an ignored signal stays ignored across exec):
+# `systemctl stop` signals the whole unit at once, and a tee that died then
+# would kill this script with SIGPIPE on its next line, losing the drained
+# import's outcome and the summary. tee ends when this script closes the pipe.
+exec > >(trap '' TERM INT; exec tee -a "$RUN_LOG" 9>&-) 2>&1
 TEE_PID=$!
 
 # One skip log per run, created just before the import (below) so a run that
@@ -903,6 +952,36 @@ scan() {
     took "$container scan" "$t0"
 }
 
+# --- Half-imported albums -------------------------------------------------
+# importcheck <when> [since-item] - `beet importcheck` (importguard): albums a
+# killed import left half-done (rows in the library, files still in the inbox)
+# are moved into place, tagged and given art before beets resumes over them;
+# with since-item, the files and art of every item above it are checked too.
+# Dies when something cannot be repaired (a file is gone): imports stay
+# blocked until a human has looked (`beet importcheck` lists it).
+importcheck() {
+    (( IMPORTCHECK )) || return 0
+    local args=(importcheck) rc=0
+    (( DRY_RUN )) || args+=(--repair)
+    [[ -n "${2:-}" ]] && args+=(--since-item "$2")
+    args+=(--inbox "$INBOX")
+    log "Checking for albums a stopped import left half-done ($1) ..."
+    # setpriv, not runuser (see MUSIC_USER_EXEC): importcheck holds a stop
+    # between a file's move and its row's update; runuser would SIGKILL it 2s in.
+    timeout -k 30 "$IMPORTCHECK_TIMEOUT" "${MUSIC_USER_EXEC[@]}" "$BEET" "${args[@]}" \
+        < /dev/null || rc=$?
+    case "$rc" in
+        0) ;;
+        2)  if (( DRY_RUN )); then
+                warn "beet importcheck found problems (dry run: nothing repaired)"
+                return 0
+            fi
+            die "beet importcheck found albums it could not repair (see above) - imports are BLOCKED until they are fixed by hand" ;;
+        *)  ceiling_warning "$rc" "beet importcheck" "$IMPORTCHECK_TIMEOUT" || true
+            die "beet importcheck failed (exit $rc) - is importguard in the beets config's plugins? Imports are BLOCKED until it runs" ;;
+    esac
+}
+
 # --- Work -----------------------------------------------------------------
 (( DRY_RUN )) && log "DRY RUN - no files or libraries will be modified"
 log "Run started at $START_TIME"
@@ -913,6 +992,15 @@ if (( ! DRY_RUN )) && [[ -n "$LRCLIB_CONTAINER" && -e "$LRCLIB_STARTED_FILE" ]];
     LRCLIB_TOUCHED=1
     lrclib_down
 fi
+
+# Albums a killed import left half-done come before anything reads or resumes
+# over them. A window left behind names the first item that import could add.
+window_since=""
+if [[ -e "$LYRICS_WINDOW_FILE" ]]; then
+    read -r window_since _ < "$LYRICS_WINDOW_FILE" || true
+    [[ "$window_since" =~ ^[0-9]+$ ]] || window_since=""
+fi
+importcheck "before this run" "$window_since"
 
 # Lyrics an earlier run still owes come first: until they pass, nothing new
 # is imported. Their tracks were imported and never shown to Navidrome (the
@@ -1017,16 +1105,47 @@ t0=$SECONDS
 install -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0644 /dev/null "$SKIPPED_LOG"
 beet_args=(import --quiet --log "$SKIPPED_LOG")
 (( DRY_RUN )) && beet_args+=(--pretend)
-if as_music_user timeout -k 30 "$IMPORT_TIMEOUT" "$BEET" \
-        "${beet_args[@]}" "$INBOX" < /dev/null; then
+# timeout -> setpriv -> beet, nothing else in between: a stop reaches beets
+# and beets alone decides how it ends (importguard drains, exit 130), with
+# IMPORT_STOP_GRACE before SIGKILL. See MUSIC_USER_EXEC on why not runuser.
+beet_rc=0
+IN_IMPORT=1
+# In the background, waited for below: bash cannot run a trap while a
+# foreground child runs, so this is what lets on_stop pass a stop on.
+timeout -k "$IMPORT_STOP_GRACE" "$IMPORT_TIMEOUT" "${MUSIC_USER_EXEC[@]}" \
+    "$BEET" "${beet_args[@]}" "$INBOX" < /dev/null &
+IMPORT_PID=$!
+# `wait` also returns (>128) when a trapped signal arrives; the import is
+# still running then, so wait again until it has really ended.
+while :; do
+    wait "$IMPORT_PID" && beet_rc=0 || beet_rc=$?
+    kill -0 "$IMPORT_PID" 2>/dev/null || break
+done
+IMPORT_PID=""
+if (( beet_rc == 0 )); then
     import_ok=1
 else
-    beet_rc=$?
     import_ok=0
-    ceiling_warning "$beet_rc" beets "$IMPORT_TIMEOUT" ||
-        warn "beets exited $beet_rc - see $SKIPPED_LOG"
+    case "$beet_rc" in
+        130) warn "beets stopped early on request: the albums it had added are complete, the rest stay in the inbox for the next run" ;;
+        124) warn "beets hit the $IMPORT_TIMEOUT ceiling and was stopped: what it had not added stays in the inbox" ;;
+        137) warn "beets was SIGKILLed - it did not finish within $IMPORT_STOP_GRACE of a stop, or the OOM killer took it" ;;
+        *)   warn "beets exited $beet_rc - see $SKIPPED_LOG" ;;
+    esac
 fi
 took "beets import" "$t0"
+# Anything but a finished or drained import may have left an album half-done.
+# 124 is not proof of a drain: `timeout` reports 124 however beets ended after
+# the ceiling (a beets without importguard dies on the SIGTERM), so check.
+# Not while a stop is pending: systemd's SIGKILL may be minutes away, and the
+# next run starts with the same check (from this import's window) anyway.
+case "$beet_rc" in
+    0|130) ;;
+    *) (( STOP_REQUESTED )) ||
+           importcheck "after an import that did not finish" "$beets_max_id" ;;
+esac
+IN_IMPORT=0
+stop_point
 
 if [[ -s "$SKIPPED_LOG" ]]; then
     log "Skipped entries written to $SKIPPED_LOG"

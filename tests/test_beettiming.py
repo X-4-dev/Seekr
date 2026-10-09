@@ -558,3 +558,107 @@ def test_plugin_reads_http_timeout_and_a_typo_keeps_the_guard_on(tmp_path):
                          capture_output=True, text=True, timeout=60)
     assert out.returncode == 0, out.stderr
     assert json.loads(out.stdout.strip().splitlines()[-1]) == [[5, 45], None, [10, 30]]
+
+
+class _Task:
+    def __init__(self, path):
+        self.paths = [path]
+
+
+def test_concurrent_lookups_label_each_source_span_with_its_own_album(monkeypatch):
+    # Two albums in the lookup stage at once (concurrent lookups), each fanning
+    # out to a source on its own executor, as beets' _yield_from_plugins does.
+    # One global "album being looked up" would give both spans the same album.
+    from concurrent.futures import ThreadPoolExecutor
+
+    bt = _beettiming()
+    records = []
+    monkeypatch.setattr(bt, "_emit", records.append)
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", ThreadPoolExecutor.submit)
+    bt._install_executor()
+    both_in_lookup = threading.Barrier(2)
+    both_in_source = threading.Barrier(2)
+
+    def source(name):
+        with bt._span("source", "candidates", plugin=name):
+            both_in_source.wait(timeout=5)
+
+    def lookup(path, name):
+        with bt._span("task", "lookup", task=_Task(path)):
+            both_in_lookup.wait(timeout=5)
+            with ThreadPoolExecutor() as pool:
+                pool.submit(source, name).result()
+
+    threads = [threading.Thread(target=lookup, args=(f"/in/{n}", n)) for n in ("a", "b")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    sources = {r["plugin"]: r for r in records if r["kind"] == "source"}
+    lookups = {r["album"]: r for r in records if r["kind"] == "task"}
+    assert set(sources) == {"a", "b"}
+    for name in ("a", "b"):
+        assert sources[name]["album"] == f"/in/{name}"
+        assert sources[name]["task"] == lookups[f"/in/{name}"]["task"]
+        assert sources[name]["thread"] != lookups[f"/in/{name}"]["thread"]
+
+
+def test_work_submitted_outside_any_album_carries_none(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    bt = _beettiming()
+    records = []
+    monkeypatch.setattr(bt, "_emit", records.append)
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", ThreadPoolExecutor.submit)
+    bt._install_executor()
+
+    def work():
+        with bt._span("http", "example.org"):
+            return 7
+
+    with ThreadPoolExecutor() as pool:
+        assert pool.submit(work).result() == 7
+    assert "task" not in records[0]
+
+
+def test_report_stage_busy_is_the_union_of_overlapping_spans():
+    busy_ms = _report_module().busy_ms
+    # Serial spans: the sum, as before.
+    assert busy_ms([{"t": 0.0, "ms": 1000.0}, {"t": 2.0, "ms": 500.0}]) == 1500.0
+    # Four lookups in flight over the same 10s: 10s busy, not 40s.
+    assert busy_ms([{"t": 0.0, "ms": 10000.0} for _ in range(4)]) == 10000.0
+    # Partial overlap, one nested inside another, then a gap.
+    assert busy_ms([{"t": 0.0, "ms": 2000.0}, {"t": 1.0, "ms": 2000.0},
+                    {"t": 1.5, "ms": 100.0}, {"t": 5.0, "ms": 1000.0}]) == 4000.0
+    assert busy_ms([]) == 0.0
+
+
+def test_work_fanned_out_inside_a_source_call_counts_as_nested(monkeypatch):
+    # fastsources fetches a source's candidates on pool threads, inside its
+    # albums_for_ids span. Those album_for_id spans must read as nested (the
+    # report counts only outermost source time per album), not as new calls.
+    from concurrent.futures import ThreadPoolExecutor
+
+    bt = _beettiming()
+    records = []
+    monkeypatch.setattr(bt, "_emit", records.append)
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", ThreadPoolExecutor.submit)
+    bt._install_executor()
+
+    def fetch(n):
+        with bt._span("source", "album_for_id", plugin="mb"):
+            return n
+
+    with bt._span("task", "lookup", task=_Task("/in/x")):
+        with bt._span("source", "albums_for_ids", plugin="mb"):
+            with ThreadPoolExecutor(2) as pool:
+                assert list(pool.map(fetch, [1, 2])) == [1, 2]
+
+    fetched = [r for r in records if r["name"] == "album_for_id"]
+    assert len(fetched) == 2
+    assert {r["parent"] for r in fetched} == {"albums_for_ids"}
+    assert {r["album"] for r in fetched} == {"/in/x"}
+    rows, per_lookup = _report_module().source_times(records)
+    outer = [r for r in records if r["name"] == "albums_for_ids"][0]
+    assert list(per_lookup.values()) == [{"mb": outer["ms"]}]

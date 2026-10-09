@@ -25,7 +25,10 @@ What is timed, and why it has to be read with the pipeline in mind:
   kind "listener"  one plugin's handler for one event (scrub on import_task_files...).
   kind "source"    one metadata source's `candidates` etc. for one album. beets (2.12,
                    2.14) runs the sources CONCURRENTLY, so an album's lookup takes as long
-                   as its slowest source, not the sum of them.
+                   as its slowest source, not the sum of them. They run on executor
+                   threads; each span still names its album because the submitting
+                   thread's album travels with the work (`_install_executor`), so
+                   several albums can be looked up at once without mislabelling.
   kind "item"      `move` / `write` of one file (parent says who asked: the
                    importer's `files` stage or a listener such as scrub).
   kind "http"      one requests call, outermost only: `ms` includes any client-side
@@ -47,7 +50,8 @@ What is timed, and why it has to be read with the pipeline in mind:
 With `threaded: yes` (the default) the importer is a pipeline: each stage has its
 own thread, so album N+1's lookup overlaps album N's file work. Stage times do not
 add up to wall time. The stage whose busy time is closest to the wall time is the
-bottleneck; that is what the report computes.
+bottleneck; that is what the report computes. A stage that works on several albums
+at once (concurrent lookups) is busy for the union of its spans, not their sum.
 
 Every record carries `self_ms` (its time minus its children's on the same thread)
 and `parent`, so nested spans are never counted twice.
@@ -80,11 +84,6 @@ _state = {
     "disabled": False,    # set on the first write failure
     "http_timeout": None,  # (connect, read) for requests calls that set none
 }
-# The album currently in the lookup stage. That stage is ONE pipeline thread, so
-# there is at most one. beets fans each lookup out to metadata sources on a fresh
-# ThreadPoolExecutor, whose threads cannot see the lookup thread's locals; source
-# spans fall back to this.
-_lookup_task = [None]
 
 # `write`, not `try_write`: try_write calls write, and some callers (the patched
 # lyrics plugin) call write directly.
@@ -230,8 +229,14 @@ def _span(kind, name, plugin=None, task=None, **extra):
     ref = _task_ref(task) if task is not None else None
     if ref is None and parent is not None:
         ref = parent["task"]
-    if ref is None and kind == "source":
-        ref = _lookup_task[0]
+    # Outermost span on an executor thread: the album and span of whoever
+    # submitted the work (beets' per-lookup source fan-out, fastsources'
+    # parallel candidate fetches), so it is labelled and nested as if inline.
+    carried = getattr(_local, "carried", None) if parent is None else None
+    if ref is None and carried is not None:
+        ref = carried[0]
+    parent_name = (parent["name"] if parent is not None
+                   else carried[1] if carried is not None else None)
     frame = {"name": name if kind != "listener" else f"{plugin}:{name}",
              "task": ref, "child_ms": 0.0, "extra": dict(extra)}
     stack.append(frame)
@@ -250,8 +255,7 @@ def _span(kind, name, plugin=None, task=None, **extra):
             if parent is not None:
                 parent["child_ms"] += ms
             _emit(_record(kind, name, t0, ms, ms - frame["child_ms"], plugin,
-                          parent["name"] if parent is not None else None, ref, err,
-                          frame["extra"]))
+                          parent_name, ref, err, frame["extra"]))
         except Exception:
             pass
 
@@ -307,17 +311,7 @@ def _task_wrapper(orig, span_name):
     @functools.wraps(orig)
     def wrapper(self, *args, **kwargs):
         with _span("task", span_name, task=self) as frame:
-            if span_name == "lookup":
-                # Restore, don't clear: beets can run a lookup inline on the
-                # user_query thread (duplicate merge, as-tracks) while the lookup
-                # stage is mid-album.
-                previous = _lookup_task[0]
-                _lookup_task[0] = frame["task"]
-            try:
-                result = orig(self, *args, **kwargs)
-            finally:
-                if span_name == "lookup":
-                    _lookup_task[0] = previous
+            result = orig(self, *args, **kwargs)
             if span_name == "lookup":
                 _describe_lookup(self, frame)
             elif span_name == "choose":
@@ -494,6 +488,46 @@ def _source_wrapper(plugin_name, method, orig):
                 frame["extra"]["n"] = len(result)
             return result
     return _mark(wrapper)
+
+
+def _current_context():
+    """(album, span name) of this thread's innermost span, or what it carried."""
+    stack = getattr(_local, "stack", None)
+    if stack:
+        return stack[-1]["task"], stack[-1]["name"]
+    return getattr(_local, "carried", None)
+
+
+def _install_executor():
+    """Hand the submitting thread's album to work it puts on a ThreadPoolExecutor.
+
+    beets fans each lookup out to the metadata sources on a fresh executor, whose
+    threads can't see the lookup thread's span stack. Carrying the album with each
+    submitted callable (rather than one global "album being looked up") keeps the
+    labels right when several albums are looked up at once."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    orig = ThreadPoolExecutor.submit
+    if _wrapped(orig):
+        return
+
+    @functools.wraps(orig)
+    def submit(self, fn, /, *args, **kwargs):
+        context = _current_context()
+        if context is None or context[0] is None:
+            return orig(self, fn, *args, **kwargs)
+
+        def carried(*a, **kw):
+            previous = getattr(_local, "carried", None)
+            _local.carried = context
+            try:
+                return fn(*a, **kw)
+            finally:
+                _local.carried = previous
+
+        return orig(self, carried, *args, **kwargs)
+
+    ThreadPoolExecutor.submit = _mark(submit)
 
 
 def _with_default_timeout(timeout, default):
@@ -758,6 +792,7 @@ class BeetTimingPlugin(BeetsPlugin):
             lambda: _install_listeners(self),
             lambda: _install_plugin_stages(self),
             _install_sources,
+            _install_executor,
             _install_http,
             _install_sleeps,
             _install_images,

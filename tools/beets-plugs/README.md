@@ -113,6 +113,21 @@ Every beets plugin in the repo lives here, for two deploy targets:
   beettiming measured at 30% of an import's wall time. See
   [Deploying `discogspacer`](#deploying-discogspacer) below.
   Tests: `tests/test_beets_discogspacer.py`.
+- `fastsources.py`: lets the metadata sources use the request rate they are
+  allowed: no hidden 4-a-second MusicBrainz cap, candidates fetched in
+  parallel, Deezer on one kept-alive paced session that rides out its quota
+  error, and no MBID read as a Deezer or Discogs id. See
+  [Deploying `fastsources`](#deploying-fastsources) below.
+  Tests: `tests/test_beets_fastsources.py`.
+- `discogsfallback.py`: asks Discogs about an album only when MusicBrainz and
+  Deezer found no strong match (96% of albums did on the 2026-10-01 imports).
+  See [Deploying `discogsfallback`](#deploying-discogsfallback) below.
+  Tests: `tests/test_beets_discogsfallback.py`.
+- `importguard.py`: a stop (SIGTERM/SIGINT) drains `beet import` instead of
+  leaving half-imported albums, and `beet importcheck [--repair]` repairs what a
+  kill left. Music server. See [Deploying `importguard`](#deploying-importguard)
+  below. Tests: `tests/test_beets_importguard.py`, and
+  `importguard-drive/run.sh` (real beets in `debian:12`).
 - `filenametracks.py`: fills in missing track numbers and titles from filenames,
   so beets stops swapping untagged tracks of similar length. Used by both. See
   [Deploying `filenametracks`](#deploying-filenametracks) below.
@@ -636,9 +651,159 @@ albums/hour from one IP.
    sleeps, and the pacer's own waits appear as
    `beetsplug.discogspacer.acquire`.
 
-If Discogs traffic is ever sent through the proxy rotator (each exit has its own
-60 a minute), take `discogspacer` out of `plugins:`: it would hold the whole run to
-one IP's budget.
+### Discogs over the proxy rotator (lanes)
+
+Set `discogspacer.proxy` and the requests go out over lanes instead of one IP:
+`lanes` of them through the rotator (one per exit; a lane holds one kept-alive
+connection, and the rotator keeps a connection on one exit), plus this host's own
+IP with `direct_lane`. Each lane is paced to one IP's 60 a minute from that IP's
+`X-Discogs-Ratelimit-Used`, so Seekr's Discogs sync on the same exit is counted
+too. A request takes the free lane whose budget allows it soonest. A 429 with
+Retry-After and no ratelimit headers is Discogs' second limiter (IP + User-Agent),
+seen across every exit at once: it parks every lane until it expires (at most 15
+minutes). A lane that can't connect (rotator down, dead exit) is benched for a
+minute and the request goes out on another lane, so an outage costs speed, not
+candidates (driven live 2026-10-09 with the proxy unreachable: same results).
+Lanes also keep their connections alive; discogs_client alone opens a new TLS
+connection per request.
+
+```yaml
+discogspacer:
+    proxy: http://100.64.10.14:3128
+    lanes: 13          # one per rotator exit
+    direct_lane: yes   # plus the server's own IP
+    user_agent: ""     # empty = beets' own; never an account email
+```
+
+The music server must reach the rotator (it is on the tailnet). Without `proxy`
+the plugin paces one IP exactly as before. With `discogsfallback` most albums
+never reach Discogs, so the lanes mainly cut the wait for the ones that do.
+
+## Deploying `fastsources`
+
+On the 2026-10-01 imports, lookups used under 10% of what MusicBrainz and Deezer
+allow, because beets sends one request at a time. Four changes, each on by
+default and each switchable:
+
+1. **MusicBrainz's hidden cap.** beets 2.14.1 paces MusicBrainz twice, in series:
+   `musicbrainz.ratelimit`, and under it a `RateLimitAdapter` that
+   `TimeoutAndRetrySession` mounts with a hardcoded 0.25s gap
+   (`beetsplug/_utils/requests.py`). Whatever `ratelimit` says, beets sends at most
+   4 a second (~3,300 albums an hour at ~4.3 per album). The gap is set to 0 on the
+   MusicBrainz session only.
+2. **Parallel candidates** (`parallel_fetches: 4`). A search returns a few ids and
+   beets fetches them one after another; MusicBrainz, Deezer and Discogs now fetch
+   them at once, results in the same order. Deezer also fetches an album's track
+   list at the same time as the album. A lookup takes "search + slowest fetch"
+   instead of "search + every fetch".
+3. **Deezer on one session** (`deezer_session: yes`, `deezer_per_5s: 40`). The
+   plugin's bare `requests.get` opened a new TLS connection per call with no retry,
+   and dropped Deezer's over-quota answer (HTTP 200, error code 4) as a missing
+   candidate. Now: one kept-alive session that retries connection errors, timeouts
+   and 5xx, paced to 40 requests per 5 seconds (Deezer allows 50), and a quota
+   error is waited out and asked again. Deezer stays direct: its edge refuses the
+   rotator's exits.
+4. **MBID guard** (`mbid_guard: yes`). With an album MBID in the files, beets asks
+   every source for it; Deezer read `3f1e…` as album 3 (and Discogs an all-digit
+   first block) and scored the unrelated album as a candidate. A whole MBID is no
+   longer a Deezer or Discogs id. The only part that changes results: it removes
+   those junk candidates.
+
+Not measured on the server yet. Against a local stand-in for Deezer with 0.2s per
+request, one Deezer lookup went from 6 rounds to 3 (`tests/test_beets_fastsources.py`).
+
+1. Copy `fastsources.py` into `/home/debian/beets/plugins`.
+2. Add `fastsources` to `plugins:` (order does not matter) and set the rate the
+   forwarder should take, leaving room for WhatLastGenre and Seekr:
+   `musicbrainz: {ratelimit: 40, ratelimit_interval: 1}`. Optional:
+   `fastsources: {parallel_fetches: 4, deezer_session: yes, deezer_per_5s: 40,
+   mbid_guard: yes}` (the defaults).
+3. `beet version` lists `fastsources`. A beets without the internals a part
+   patches logs a warning naming that part (for example `MusicBrainz left at
+   beets' own pacing`) and imports with beets' own behaviour there.
+4. In the beettiming report, Deezer's and MusicBrainz's `album_for_id` rows show
+   as nested inside `albums_for_ids`, and the per-album source times drop.
+
+## Deploying `discogsfallback`
+
+Discogs allows 60 requests a minute per IP and beets spends ~3.5 per album on it,
+which caps an import at ~1,000 albums an hour from one IP. On the 2026-10-01
+imports, 1,818 of 1,886 lookups (96%) ended in a strong match whose best
+candidate came from MusicBrainz or Deezer.
+
+With the plugin, each album is first looked up with Discogs' text search held
+back. Only if that pass is below `skip_at` (default `strong`) does Discogs search,
+and its candidates are scored and ranked with the others as beets would. Lookup
+by an id in the files, and single-track imports, ask Discogs as before.
+
+**Behaviour change:** an album that MusicBrainz or Deezer match strongly no
+longer gets a Discogs candidate, so Discogs can't win it with a closer one (at
+most 50 of the 1,886 albums above). Weak, medium and unmatched albums are asked
+exactly as before.
+
+1. Copy `discogsfallback.py` into `/home/debian/beets/plugins`.
+2. Add `discogsfallback` to `plugins:`, after `beettiming` so beettiming doesn't
+   record the held-back searches as near-zero Discogs spans (either order works).
+   Optional: `discogsfallback: {skip_at: medium}` to skip Discogs for medium
+   matches too.
+3. `beet version` lists it. `beet -v import` ends with `Discogs searched for N of
+   M albums`; in the beettiming report, Discogs' candidates count drops to N.
+
+## Deploying `importguard`
+
+beets adds an album to the library (`user_query`) before it fetches its art and
+moves and tags its files (`manipulate_files`), and several albums sit in between at
+any moment. Killed there, an album keeps library rows pointing at files still in
+the inbox. Live drive, 2026-10-09: the resumed import re-imported the 3 unmoved
+tracks of a 5-track album as a new album, which `discard_weak` discarded: the album
+ended split between the library and `discarded/`. beets' own Ctrl-C does the same
+(it aborts every stage thread, dropping queued albums, added ones included).
+
+- **Stop by draining.** During `beet import`, the first SIGINT/SIGTERM (SIGBREAK
+  on Windows) stops reading new albums, drops the ones not yet added (they stay in
+  the inbox; nothing was written for them) and lets every added album finish; then
+  exit 130. Signals within 5 seconds of the first are the same request (`systemctl
+  stop` plus `timeout` deliver two at once, and the second can arrive inside the
+  first's handler). A later one aborts as Ctrl-C does, but exits 143 (beets alone
+  exits 0 there, which reads as a finished import). Only during a quiet (`-q`)
+  import: other commands, and interactive imports (where a drain would wait on a
+  prompt), keep their Ctrl-C.
+- **`beet importcheck [--repair] [--since-item ID] [--inbox PATH]`.** Albums with
+  items whose path is still inside the inbox (`--inbox`, or `importguard: {inbox:
+  [...]}`): with `--repair`, when every file still exists, or already sits at its
+  library path (moved, row not updated), put in place and recorded one item at a
+  time with SIGTERM/SIGINT held, tags written, art fetched and embedded. Safe to
+  re-run after a kill. Items kept outside the library on purpose (in-place
+  imports, legacy paths) are not the inbox and are left alone. Items whose file
+  is gone (for those albums, and every item above `--since-item`): never repaired.
+  Albums above `--since-item` with no art: fetched and embedded, reported only.
+  Exit 0 = nothing needs a human, 2 = something does. The scan reads raw ids and
+  paths, so it is cheap on a million items.
+
+How `autotag.sh` uses it, and why the import must not run under `runuser`, is in
+`tools/music-server-scripts/autotag/README.md`, "Stopping a run, and
+half-imported albums".
+
+1. Copy `importguard.py` into `/home/debian/beets/plugins`.
+2. Add `importguard` to `plugins:` **last**: it wraps the importer's stages after
+   every other plugin loaded, and raises its exit code after `discard_weak` has
+   disposed of its albums on `cli_exit`. Name the inbox:
+   `importguard: {inbox: [/mnt/data/uploaded_music]}` (`autotag.sh` also passes
+   `--inbox`).
+3. `beet importcheck` prints `importcheck: ok` on a healthy library.
+
+**Verified:** `tests/test_beets_importguard.py` (real imports: drain, real signal,
+re-entrant and debounced signals, the repairs; mutation-checked), and
+`importguard-drive/run.sh`: real beets 2.14.1 in `debian:12`, stopped through the
+real chains. Results (6 albums, a stop while the first is in the slow stage):
+
+| Scenario | Exit | Albums |
+|---|---|---|
+| `runuser` chain, no importguard, `systemctl stop` | 143 | 1 half-imported, 5 in the inbox |
+| `runuser` chain + importguard | 143 | clean, but runuser SIGKILLs its child 2s in |
+| `timeout` -> `setpriv` -> beet + importguard | **130** | 1 imported, 5 in the inbox; rerun imports them |
+| the ceiling (`timeout` alone) | 124 | all 6 had been added: all 6 finished |
+| a deliberate second SIGTERM 5.5s later | **143** | 5 half-imported -> `importcheck --repair` -> all clean |
 
 ## Running `autotag.sh` automatically
 

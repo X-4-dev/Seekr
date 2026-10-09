@@ -349,3 +349,254 @@ def test_beets_plugin_installs_the_pacer(restore_request, dp):
         assert dp.installed_pacer().headroom == 3
     finally:
         config["discogspacer"].set({})
+
+
+# --- lanes over the proxy rotator --------------------------------------------------
+
+
+class _Resp:
+    def __init__(self, status=200, headers=None):
+        self.status_code = status
+        self.headers = CaseInsensitiveDict(headers or {})
+
+
+def _pool(dp, clock, n, limit=3):
+    lanes = [dp.Lane(f"l{i}", None, dp.Pacer(headroom=0, limit=limit, clock=clock,
+                                             sleep=clock.sleep))
+             for i in range(n)]
+    return dp.LanePool(lanes, clock=clock, sleep=clock.sleep)
+
+
+def test_lanes_add_up_their_budgets(dp):
+    clock = FakeClock()
+    pool = _pool(dp, clock, n=2, limit=3)
+    used = []
+    for _ in range(6):
+        lane, slot = pool.borrow()
+        used.append(lane.name)
+        pool.give_back(lane, slot, _Resp())
+    assert clock.slept == []                     # 2 lanes x 3: no waiting
+    assert sorted(used) == ["l0"] * 3 + ["l1"] * 3
+    lane, slot = pool.borrow()                   # the 7th waits for a window
+    assert clock.slept and abs(sum(clock.slept) - dp.WINDOW) < 1e-6
+    pool.give_back(lane, slot, _Resp())
+
+
+def test_a_borrowed_lane_is_not_lent_twice(dp):
+    clock = FakeClock()
+    pool = _pool(dp, clock, n=2, limit=10)
+    first, s1 = pool.borrow()
+    second, s2 = pool.borrow()
+    assert first is not second
+    pool.give_back(first, s1)
+    pool.give_back(second, s2)
+
+
+def test_all_lanes_busy_waits_for_one_back(dp):
+    pool = dp.LanePool([dp.Lane("only", None, dp.Pacer(headroom=0, limit=100))])
+    lane, slot = pool.borrow()
+    got = []
+    t = threading.Thread(target=lambda: got.append(pool.borrow()))
+    t.start()
+    time.sleep(0.2)
+    assert not got                               # still waiting
+    pool.give_back(lane, slot, _Resp())
+    t.join(timeout=5)
+    assert got and got[0][0] is lane
+
+
+def test_ip_and_user_agent_429_parks_every_lane(dp):
+    clock = FakeClock()
+    pool = _pool(dp, clock, n=3, limit=60)
+    lane, slot = pool.borrow()
+    # Discogs' second limiter: Retry-After, no ratelimit headers.
+    pool.give_back(lane, slot, _Resp(429, {"Retry-After": "392"}))
+    lane, slot = pool.borrow()
+    assert sum(clock.slept) == pytest.approx(392)
+    pool.give_back(lane, slot, _Resp())
+
+
+def test_a_per_ip_429_fills_that_lane_only(dp):
+    clock = FakeClock()
+    pool = _pool(dp, clock, n=2, limit=5)
+    lane, slot = pool.borrow()
+    pool.give_back(lane, slot, _Resp(429, {"X-Discogs-Ratelimit": "5",
+                                           "X-Discogs-Ratelimit-Used": "5",
+                                           "Retry-After": "60"}))
+    assert pool.parked_until == 0.0
+    other, slot = pool.borrow()
+    assert other is not lane and clock.slept == []
+    pool.give_back(other, slot, _Resp())
+
+
+@pytest.mark.parametrize("value, expected", [
+    (None, 60.0), ("abc", 60.0), ("0", 1.0), ("392", 392.0), ("100000", 900.0),
+])
+def test_retry_after_is_bounded(dp, value, expected):
+    headers = CaseInsensitiveDict({"Retry-After": value} if value is not None else {})
+    assert dp._retry_after(headers) == expected
+
+
+class _Exits(http.server.BaseHTTPRequestHandler):
+    """Discogs behind a sticky rotator, in one: requests arrive as a proxy gets
+    them (absolute URL), and each client connection is its own exit IP with its
+    own rolling budget."""
+    protocol_version = "HTTP/1.1"
+    limit = 4
+    window = 0.6
+    log = []
+    arrivals = {}
+    lock = threading.Lock()
+
+    def do_GET(self):
+        exit_ip = self.client_address
+        now = time.monotonic()
+        with self.lock:
+            recent = [t for t in self.arrivals.get(exit_ip, []) if t > now - self.window]
+            status = 429 if len(recent) >= self.limit else 200
+            if status == 200:
+                recent.append(now)
+            self.arrivals[exit_ip] = recent
+            self.log.append((exit_ip, status, self.path, self.headers.get("User-Agent")))
+        body = b'{"id": 1}'
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Discogs-Ratelimit", str(self.limit))
+        self.send_header("X-Discogs-Ratelimit-Used", str(len(recent)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def exits():
+    _Exits.log = []
+    _Exits.arrivals = {}
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Exits)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_lanes_spread_discogs_client_over_the_exits(exits, restore_request, dp, monkeypatch):
+    monkeypatch.setattr(dp, "WINDOW", _Exits.window)
+    pool = dp.install_lanes(exits, lanes=3, direct=False, headroom=0,
+                            user_agent="seekr-beets-test/1.0")
+    for lane in pool.lanes:
+        lane.pacer.limit = _Exits.limit
+    t0 = time.monotonic()
+    # 12 = 3 exits x 4: inside one window, with no 429 and no waiting.
+    _run("http://discogs.invalid", 12)
+    assert time.monotonic() - t0 < _Exits.window
+    assert [s for _, s, _, _ in _Exits.log] == [200] * 12
+    # One kept-alive connection (one exit) per lane, each used to its budget.
+    per_exit = {}
+    for exit_ip, _s, path, _ua in _Exits.log:
+        per_exit[exit_ip] = per_exit.get(exit_ip, 0) + 1
+        assert path.startswith("http://discogs.invalid/releases/")   # via the proxy
+    assert sorted(per_exit.values()) == [4, 4, 4]
+    assert {ua for *_, ua in _Exits.log} == {"seekr-beets-test/1.0"}
+    assert dp.installed_pool() is pool and dp.install_lanes(exits, 5) is pool
+
+
+def test_beets_plugin_installs_lanes_when_a_proxy_is_set(restore_request, dp):
+    from beets import config
+
+    config["discogspacer"].set({"proxy": "http://127.0.0.1:9", "lanes": 2,
+                                "direct_lane": True})
+    try:
+        dp.DiscogsPacer()
+        pool = dp.installed_pool()
+        assert [lane.name for lane in pool.lanes] == ["direct", "proxy-1", "proxy-2"]
+        assert pool.lanes[0].session.proxies == {}
+        assert pool.lanes[1].session.proxies["https"] == "http://127.0.0.1:9"
+        assert dp.installed_pacer() is None
+    finally:
+        config["discogspacer"].set({})
+
+
+def test_no_lanes_at_all_falls_back_to_pacing_one_ip(restore_request, dp):
+    from beets import config
+
+    config["discogspacer"].set({"proxy": "http://127.0.0.1:9", "lanes": 0,
+                                "direct_lane": False})
+    try:
+        dp.DiscogsPacer()
+        assert dp.installed_pool() is None and dp.installed_pacer() is not None
+    finally:
+        config["discogspacer"].set({})
+
+
+def test_a_benched_lane_is_lent_only_when_nothing_else_is_left(dp):
+    clock = FakeClock()
+    pool = _pool(dp, clock, n=2, limit=60)
+    pool.bench(pool.lanes[0], 60)
+    for _ in range(3):
+        lane, slot = pool.borrow()
+        assert lane is pool.lanes[1]
+        pool.give_back(lane, slot, _Resp())
+    # Avoiding the healthy one leaves only the benched lane: it is lent.
+    lane, slot = pool.borrow(avoid=[pool.lanes[1]])
+    assert lane is pool.lanes[0]
+    pool.give_back(lane, slot, _Resp())
+    clock.now += 61                               # the bench is over
+    lane, slot = pool.borrow()
+    assert lane is pool.lanes[0]
+    pool.give_back(lane, slot, _Resp())
+
+
+def test_a_dead_proxy_falls_back_to_a_working_lane(exits, restore_request, dp, monkeypatch):
+    # The rotator down: its lanes can't connect. Every request must still be
+    # answered (by the direct lane), not lost as a missing candidate.
+    monkeypatch.setattr(dp, "WINDOW", _Exits.window)
+    pool = dp.install_lanes("http://127.0.0.1:9", lanes=2, direct=True, headroom=0)
+    for lane in pool.lanes:
+        lane.pacer.limit = _Exits.limit
+    _run(exits, 8)                                # 2 windows' worth on one IP
+    assert [s for _, s, _, _ in _Exits.log] == [200] * 8
+    dead = [lane for lane in pool.lanes if lane.name != "direct"]
+    # (A refused connect takes ~2s on Windows, so the direct lane may refill
+    # before the second dead lane is ever tried.)
+    assert any(lane.benched_until > 0 for lane in dead)
+    assert not any(lane.busy for lane in pool.lanes)
+
+
+def test_a_request_that_may_have_reached_discogs_is_not_resent(dp):
+    import requests
+    from urllib3.exceptions import NewConnectionError, ProtocolError
+
+    assert dp._never_sent(requests.exceptions.ProxyError("proxy down"))
+    assert dp._never_sent(requests.exceptions.ConnectTimeout("no handshake"))
+    refused = requests.exceptions.ConnectionError(
+        type("E", (), {"reason": NewConnectionError(None, "refused")})())
+    assert dp._never_sent(refused)
+    assert not dp._never_sent(requests.exceptions.ReadTimeout("sent, no answer"))
+    assert not dp._never_sent(requests.exceptions.ConnectionError(
+        ProtocolError("connection reset mid-response")))
+
+
+def test_a_shorter_retry_after_never_cuts_a_park_short(dp):
+    clock = FakeClock()
+    pool = _pool(dp, clock, n=1, limit=60)
+    pool.park(300)
+    pool.park(10)
+    assert pool.parked_until == clock.now + 300
+
+
+def test_an_environment_proxy_does_not_take_the_lanes_over(exits, restore_request, dp,
+                                                           monkeypatch):
+    # Review finding: requests ranks HTTP(S)_PROXY above session.proxies, so a
+    # proxy in beets' environment would carry every lane through one IP.
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setattr(dp, "WINDOW", _Exits.window)
+    pool = dp.install_lanes(exits, lanes=2, direct=False, headroom=0)
+    for lane in pool.lanes:
+        lane.pacer.limit = _Exits.limit
+    _run("http://discogs.invalid", 4)
+    assert [s for _, s, _, _ in _Exits.log] == [200] * 4
+    assert not any(lane.benched_until for lane in pool.lanes)

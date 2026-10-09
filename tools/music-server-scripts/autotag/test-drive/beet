@@ -14,19 +14,40 @@ with open("/ctl/calls", "a") as fh:
     fh.write(" ".join(args) + "\n")
 
 con = sqlite3.connect(DB)
+if args[0] == "importcheck":
+    # importguard's check: ok (0), broken (2: needs a human), fail (1).
+    sys.exit({"ok": 0, "broken": 2, "fail": 1}[mode.get("importcheck", "ok")])
+
 if args[0] == "import":
     inbox = args[-1]
     now = time.time()
+    with open("/ctl/import-uid", "w") as fh:
+        fh.write(str(os.getuid()))
+    stopped = []
+    artist = "X"
+    if mode.get("import") == "slow":
+        # As importguard drains: a stop finishes the file in hand, then 130.
+        import signal
+        signal.signal(signal.SIGTERM, lambda *a: stopped.append(1))
+        open("/ctl/importing", "w").close()
     for root, _, files in os.walk(inbox):
         for f in sorted(files):
-            if f.endswith(".mp3"):
+            if f.endswith(".mp3") and not stopped:
                 artist = os.path.basename(root)
                 # beets 2.x stores paths relative to `directory`.
                 con.execute(
                     "INSERT INTO items (path, added, lyrics) VALUES (?,?,'')",
                     (f"{artist}/X/{f}".encode(), now))
                 os.remove(os.path.join(root, f))
+                con.commit()
+                if mode.get("import") == "slow":
+                    time.sleep(0.5)
     con.commit()
+    if stopped:
+        # 130 as importguard drains; `stopexit=N` for one that ended otherwise.
+        sys.exit(int(mode.get("stopexit", "130")))
+    if mode.get("import") == "crash":
+        sys.exit(1)
     os.makedirs("/mnt/data/music/" + artist, exist_ok=True)
     if mode.get("import") == "hang":
         open("/ctl/imported", "w").close()

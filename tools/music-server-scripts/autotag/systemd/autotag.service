@@ -18,3 +18,8 @@ ExecCondition=/home/debian/import_tracks/scripts/autotag-gate.sh
 ExecStart=/home/debian/import_tracks/scripts/autotag.sh
 # The oneshot default is 90s. autotag.sh has its own per-step ceilings.
 TimeoutStartSec=infinity
+# `systemctl stop` SIGTERMs the whole unit; a beets import then finishes the
+# albums it already added before exiting (importguard), within autotag.sh's
+# IMPORT_STOP_GRACE (15m). Longer than that, so systemd's SIGKILL never cuts
+# the drain short. The default (90s) would.
+TimeoutStopSec=20min
