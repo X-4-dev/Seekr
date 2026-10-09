@@ -585,7 +585,9 @@ for (path,) in con.execute(
         "SELECT path FROM items WHERE id > ? OR added >= ?", (since_id, since)):
     if isinstance(path, bytes):
         path = os.fsdecode(path)
-    rel = os.path.relpath(os.path.abspath(path), root)
+    # beets 2.x stores a path inside `directory` relative to it; join leaves
+    # an absolute one (an item outside the library) as it is.
+    rel = os.path.relpath(os.path.join(root, path), root)
     top = rel.split(os.sep, 1)[0]
     if top in ("", os.curdir, os.pardir) or os.path.isabs(rel) or "\n" in top:
         print("not under %s, not scanned: %s" % (root, path), file=sys.stderr)
