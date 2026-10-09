@@ -42,14 +42,14 @@ echo "== 3. next run, still down: nothing new imported"
 drop Gamma 5
 run
 check "exit 1" '[[ $(rc) == 1 ]]'
-check "beet import not called" '[[ $(calls "^import") == 0 ]]'
+check "beet import not called" '[[ $(calls "^import ") == 0 ]]'
 check "Gamma still in the inbox" '[[ $(ls /mnt/data/uploaded_music/Gamma/Album | wc -l) == 5 ]]'
 check "still owed" '[[ -s $P ]]'
 
 echo "== 3b. lyrics crashes (non-zero exit)"
 echo "lyrics=crash" > /ctl/mode
 run
-check "exit 1, import not called" '[[ $(rc) == 1 && $(calls "^import") == 0 ]]'
+check "exit 1, import not called" '[[ $(rc) == 1 && $(calls "^import ") == 0 ]]'
 check "says exited 1" 'grep -q "beet lyrics exited 1" /ctl/out'
 
 echo "== 4. gate retries owed lyrics"
@@ -89,6 +89,7 @@ rm -f /run/lock/autotag.lock
 run
 check "exit 0" '[[ $(rc) == 0 ]]'
 check "Delta ids fetched in catch-up" 'grep -q "catchup.tsv id:128..130$" /ctl/calls'
+check "importcheck first, from the killed import's window" '[[ "$(head -1 /ctl/calls)" == "importcheck --repair --since-item 127" ]]'
 check "navidrome owed and scanned" '[[ $(calls "navidrome scan") == 1 ]]'
 check "killed import's folder queued and scanned in Seekr" '[[ $(calls "seekr-agent scan") == 1 ]]'
 check "nothing owed" '[[ ! -e $P && ! -e $W ]]'
@@ -197,6 +198,74 @@ check "exit 1, another run in progress" '[[ $(rc) == 1 ]] && grep -q "another ru
 check "lrclib not stopped" '[[ $(calls "docker stop") == 0 && $(cat /ctl/lrclib) == true && -e $L ]]'
 exec 8>&-
 rm -f $L
+
+echo "== 18. importcheck before every run; the import runs as debian, via setpriv"
+echo lyrics=ok > /ctl/mode
+drop Lambda 2
+run
+check "exit 0" '[[ $(rc) == 0 ]]'
+check "importcheck --repair first, no window" '[[ "$(head -1 /ctl/calls)" == "importcheck --repair" ]]'
+check "import ran as debian" '[[ $(cat /ctl/import-uid) == $(id -u debian) ]]'
+check "only one importcheck (the import finished)" '[[ $(calls "^importcheck") == 1 ]]'
+
+echo "== 19. importcheck finds what it cannot repair: blocked"
+printf 'lyrics=ok\nimportcheck=broken\n' > /ctl/mode
+drop Mu 2
+run
+check "exit 1" '[[ $(rc) == 1 ]]'
+check "says BLOCKED" 'grep -q "could not repair (see above) - imports are BLOCKED" /ctl/out'
+check "import not called" '[[ $(calls "^import ") == 0 ]]'
+
+echo "== 20. importcheck fails to run (no importguard): blocked"
+printf 'lyrics=ok\nimportcheck=fail\n' > /ctl/mode
+run
+check "exit 1, import not called" '[[ $(rc) == 1 && $(calls "^import ") == 0 ]]'
+check "names importguard" 'grep -q "is importguard in the beets config" /ctl/out'
+
+echo "== 21. import crashes: importcheck right after, from this import's first id"
+printf 'lyrics=ok\nimport=crash\n' > /ctl/mode
+before_id=$(python -c 'import sqlite3; print(sqlite3.connect("/home/debian/beets/library.db").execute("select max(id) from items").fetchone()[0])')
+run
+check "exit 1" '[[ $(rc) == 1 ]]'
+check "says exited 1" 'grep -q "beets exited 1" /ctl/out'
+check "importcheck after the import" '[[ "$(grep ^importcheck /ctl/calls | tail -1)" == "importcheck --repair --since-item $before_id" && $(calls "^importcheck") == 2 ]]'
+
+echo "== 22. systemctl stop mid-import: beets drains, the run exits after it"
+printf 'lyrics=ok\nimport=slow\n' > /ctl/mode
+rm -f /ctl/importing
+drop Nu 6
+: > /ctl/calls
+setsid "$A/autotag.sh" -q > /ctl/out 2>&1 &
+apid=$!
+for _ in $(seq 100); do [[ -e /ctl/importing ]] && break; sleep 0.1; done
+sleep 0.7
+# systemd's control-group kill: SIGTERM to every process of the unit at once
+# (no procps here: the session id is field 6 of /proc/<pid>/stat).
+sid=$(awk '{print $6}' /proc/$apid/stat)
+for p in /proc/[0-9]*; do
+    [[ "$(awk '{print $6}' "$p/stat" 2>/dev/null)" == "$sid" ]] && kill -TERM "${p#/proc/}" 2>/dev/null
+done
+wait $apid; arc=$?
+check "run exits 143" '[[ $arc == 143 ]]'
+check "beets drained (130), not killed" 'grep -q "beets stopped early on request" /ctl/out'
+check "says it stops after the step" 'grep -q "stop requested - exiting after the step in progress" /ctl/out'
+check "summary still printed" 'grep -q "  Started .*, finished " /ctl/out'
+check "some of Nu left in the inbox" '(( $(ls /mnt/data/uploaded_music/Nu/Album | wc -l) > 0 ))'
+check "no lyrics step after the stop" '[[ $(calls "^lyrics") == 0 ]]'
+check "window left for the next run" '[[ -e $W ]]'
+wid=$(cut -d" " -f1 $W)
+echo lyrics=ok > /ctl/mode
+rm -f /run/lock/autotag.lock
+run
+check "next run: exit 0" '[[ $(rc) == 0 ]]'
+check "next run: importcheck from the window" '[[ "$(head -1 /ctl/calls)" == "importcheck --repair --since-item $wid" ]]'
+check "next run: the rest of Nu imported" '[[ ! -e /mnt/data/uploaded_music/Nu ]]'
+
+echo "== 23. dry run: importcheck reports, repairs nothing"
+drop Xi 1
+: > /ctl/calls; $A/autotag.sh -n -q > /ctl/out 2>&1
+check "importcheck without --repair" '[[ "$(head -1 /ctl/calls)" == "importcheck" ]]'
+rm -rf /mnt/data/uploaded_music/Xi
 
 echo
 [[ $fail == 0 ]] && echo "ALL PASS" || echo "SOME FAILED"

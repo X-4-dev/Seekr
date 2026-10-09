@@ -42,9 +42,12 @@ summary at the end, on every exit path (including errors).
 
 1. **Preflight.** Must run as root (for `runuser` and `docker`). Checks the
    executables, the inbox and the tools it needs (`docker`, `flock`, `numfmt`,
-   `timeout`, `rclone`). Takes the lock (`/run/lock/autotag.lock`): one run at a
+   `timeout`, `setpriv`, `rclone`). Takes the lock (`/run/lock/autotag.lock`): one run at a
    time, so a second start dies with "another run is already in progress". Stamps
-   `/var/lib/autotag/last-run`: its mtime is when this run started.
+   `/var/lib/autotag/last-run`: its mtime is when this run started. Then
+   `beet importcheck --repair`: an album a killed import left half-done is put
+   right before beets resumes over it; what it cannot repair stops the run and
+   blocks imports ([Stopping a run, and half-imported albums](#stopping-a-run-and-half-imported-albums)).
 2. **Owed lyrics first.** If an earlier run's lyrics step failed, or a run died
    between its import and its lyrics step, those lyrics are owed. They are fetched
    now, before anything new is imported. If that fails again, the run stops here
@@ -332,6 +335,39 @@ inbox: albums beets skipped stay in the inbox for good (unless `discard_weak` mo
 them out) and would otherwise start runs over and over. `.pn-ship+...` folders are
 excluded from both the measurement and the move.
 
+## Stopping a run, and half-imported albums
+
+beets adds an album to its library before it moves and tags the album's files, and
+with lookups fast, several albums sit between those two points at any moment. A
+`beet import` killed there leaves an album whose library rows point at files still
+in the inbox; the next run resumes past it, and on a 2026-10-09 drive re-imported
+the leftover tracks as a new album that `discard_weak` then discarded, splitting
+the album. Two things stop that (`importguard`, `tools/beets-plugs/importguard.py`):
+
+**A stop drains the import.** `systemctl stop autotag` (or reaching
+`IMPORT_TIMEOUT`) SIGTERMs beets, which then stops taking new albums, leaves the
+ones it has not added to the library in the inbox, finishes every album it did add
+(art, moves, tags) and exits 130. `autotag.sh` logs that, writes its summary and
+exits 143; the albums left behind are imported by the next run. Details that make
+this hold, each found on a `debian:12` drive:
+- the import runs as `timeout -k 15m 36h setpriv ... beet`, not under `runuser`:
+  on SIGTERM `runuser` SIGKILLs its child 2 seconds later ("Session terminated,
+  killing shell... killed");
+- systemd and `timeout` each deliver a SIGTERM; importguard treats signals within
+  5 seconds of the first as one request. A deliberate second stop, later, aborts
+  at once as beets' own Ctrl-C would (exit 143), and the run then runs `importcheck`;
+- the script's `tee` ignores the stop, so the log and the summary survive it;
+- `TimeoutStopSec=20min` in the unit, longer than `IMPORT_STOP_GRACE` (15m).
+
+**What cannot drain is repaired before the next import.** SIGKILL, the OOM killer
+or a power cut stop beets mid-album. Every run starts with `beet importcheck
+--repair` (and runs it again after an import that did not finish): albums with
+files outside the library are moved into place, their tags written and art fetched
+and embedded; with the window a killed import left, the files and art of every item
+it added are checked too. An album whose file is gone cannot be repaired: the run
+stops and imports stay blocked until it is fixed by hand (see [When something goes
+wrong](#when-something-goes-wrong)).
+
 ## Settings
 
 ### `/etc/default/autotag`
@@ -369,7 +405,9 @@ The `Configuration` block at the top of the script. These change rarely:
 | `SCRUB_TIMEOUT`, `ABORT_ON_SCRUB_FAILURE` | 2h, 1 | scrub ceiling; stop the run if it fails |
 | `GENRE_LIMIT` | 5 | genres per album |
 | `WLG_TIMEOUT`, `ABORT_ON_TAG_FAILURE` | 12h, 1 | whatlastgenre ceiling; stop the run if it fails |
-| `IMPORT_TIMEOUT` | 36h | beets import ceiling |
+| `IMPORT_TIMEOUT` | 36h | beets import ceiling; reaching it drains the import like a stop |
+| `IMPORT_STOP_GRACE` | 15m | after a stop, how long a draining import gets before SIGKILL; `autotag.service`'s `TimeoutStopSec` (20min) must be longer |
+| `IMPORTCHECK`, `IMPORTCHECK_TIMEOUT` | 1, 2h | `beet importcheck --repair` before every run and after an import that did not finish; 0 = off |
 | `LYRICS_STEP` | 1 | 0 = no lyrics step ([Turning it off](#turning-it-off)) |
 | `LYRICS_THREADS`, `LYRICS_TIMEOUT` | 16, 6h | `beet lyrics -t`, and its ceiling |
 | `LYRICS_SKIP_FILE` | `$BEETS_DIR/skips-lyrics-import.txt` | the import pass's own skip file |
@@ -414,6 +452,13 @@ venv's python, so they need no execute bit.
 - `lyrics.auto: no` in `/home/debian/.config/beets/config.yaml`. Without it the
   import fetches lyrics too, and does the slow work twice.
 
+**Stopping safely needs the beets plugin and the unit together:** `importguard.py`
+in `/home/debian/beets/plugins` and listed LAST in `plugins:`
+(`tools/beets-plugs/README.md`, "Deploying importguard"), and the updated
+`autotag.service` (`TimeoutStopSec=20min`; `daemon-reload`). Without importguard
+the run refuses to import (`beet importcheck` fails); without the unit, systemd
+SIGKILLs a draining import after 90s.
+
 **Seekr deploy order:** Seekr first, then the collection-agent image, then
 `autotag.sh`. An agent CLI older than `--dirs-from` makes every scan fail, and the
 folders pile up in the pending file until the agent is updated. A Seekr older than
@@ -436,7 +481,8 @@ can still carry CRLF, which fails with `bad interpreter: /usr/bin/env bash^M`.
                                                  # without --no-block it waits out the run
     sudo $D/autotag.sh                           # run now, ungated
     sudo $D/autotag.sh -n                        # dry run
-    sudo systemctl stop autotag                  # SIGTERM the run in progress
+    sudo systemctl stop autotag                  # stop the run in progress: an import first
+                                                 # finishes the albums it added (up to 15 min)
     sudo systemctl disable --now autotag.timer   # back to manual only
 
 A manual `autotag.sh` takes the same lock, so it and the timer cannot run together,
@@ -471,6 +517,8 @@ starts importing then rather than at the next quarter hour. It is still gated.
 | Albums stay in the inbox | beets skipped them: `skipped.log`. `discard_weak`'s verdicts are in the run log. |
 | Seekr does not show new albums | `/var/lib/autotag/seekr-pending-dirs` still lists them: the scan failed or was skipped (container down, a scan already running). The next run retries. |
 | Navidrome does not show new albums | `status` shows `navidrome: scan owed`: a run stopped before its scan, or the scan failed. The next run that gets that far scans it; `sudo docker exec navidrome navidrome scan` does it now (then remove `/var/lib/autotag/navidrome-pending`). |
+| "beet importcheck found albums it could not repair - imports are BLOCKED" | A killed import left an album whose files are gone. `sudo -u debian /home/debian/beets/venv/bin/beet importcheck` lists it (`unmoved: ... with no file`, or `missing file: item ...`). Find the files (the inbox, `discarded/`) or `beet remove` the album, then run again. |
+| "beet importcheck failed ... is importguard in the beets config's plugins?" | `importguard` is missing from `plugins:` (it must be last), or beets cannot start. |
 | A run never starts | `autotag-ctl.sh status` (stopped?), then the last gate line: under the threshold and the max wait not reached is a normal skip. |
 
 ## Testing
@@ -498,8 +546,19 @@ does it); more than 500 id ranges (split across several `beet lyrics` calls, eac
 id asked); lrclib stopped (started, ready, lyrics, stopped, in that order); lrclib
 already running (left running); lrclib never answering or not starting (blocked,
 stopped again); a killed run's lrclib (stopped by the next run); a run refused by
-the lock (leaves lrclib alone).
+the lock (leaves lrclib alone); `importcheck --repair` first in every run, the
+import run as `debian` through `setpriv`; `importcheck` finding what it cannot
+repair, or not running at all (blocked, nothing imported); an import that crashes
+(`importcheck` right after, from that import's first id); a `systemctl stop`
+mid-import (SIGTERM to every process at once: beets drains, the run logs it and
+exits 143 with its summary, the window survives and the next run checks from it
+and imports the rest); `importcheck` in a dry run (no `--repair`).
 It ends with `ALL PASS` or `SOME FAILED`.
+
+The stub `beet` cannot show what real beets does when stopped. That is
+`tools/beets-plugs/importguard-drive/run.sh`: real beets 2.14.1 in a `debian:12`
+container, stopped through the real `runuser`/`setpriv`/`timeout` chains
+(`tools/beets-plugs/README.md`, "Deploying importguard").
 
 What it cannot cover: real beets and real lyrics sources, systemd itself (the
 timer, `ExecCondition=`), and rclone. Those were last verified in a Debian bookworm
