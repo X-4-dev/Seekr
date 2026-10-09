@@ -114,8 +114,9 @@ Every beets plugin in the repo lives here, for two deploy targets:
   [Deploying `discogspacer`](#deploying-discogspacer) below.
   Tests: `tests/test_beets_discogspacer.py`.
 - `fastsources.py`: lets the metadata sources use the request rate they are
-  allowed. Today: removes beets' hidden 4-a-second cap on MusicBrainz, so
-  `musicbrainz.ratelimit` is the only limit. See
+  allowed: no hidden 4-a-second MusicBrainz cap, candidates fetched in
+  parallel, Deezer on one kept-alive paced session that rides out its quota
+  error, and no MBID read as a Deezer or Discogs id. See
   [Deploying `fastsources`](#deploying-fastsources) below.
   Tests: `tests/test_beets_fastsources.py`.
 - `discogsfallback.py`: asks Discogs about an album only when MusicBrainz and
@@ -672,23 +673,48 @@ never reach Discogs, so the lanes mainly cut the wait for the ones that do.
 
 ## Deploying `fastsources`
 
-beets 2.14.1 paces MusicBrainz twice, in series: `musicbrainz.ratelimit`, and under
-it a `RateLimitAdapter` that `TimeoutAndRetrySession` mounts with a hardcoded 0.25s
-gap (`beetsplug/_utils/requests.py`). Whatever `ratelimit` says, beets sends at
-most 4 MusicBrainz requests a second. At ~4.3 requests per album that caps
-concurrent lookups at ~3,300 albums an hour, against a mirror that takes ~50 a
-second. `fastsources` sets that gap to 0 on the MusicBrainz session only.
+On the 2026-10-01 imports, lookups used under 10% of what MusicBrainz and Deezer
+allow, because beets sends one request at a time. Four changes, each on by
+default and each switchable:
 
-On its own this changes nothing measurable: beets still looks up one album at a
-time and used ~1 MusicBrainz request a second on the 2026-10-01 runs. It is the
-precondition for looking up several albums at once.
+1. **MusicBrainz's hidden cap.** beets 2.14.1 paces MusicBrainz twice, in series:
+   `musicbrainz.ratelimit`, and under it a `RateLimitAdapter` that
+   `TimeoutAndRetrySession` mounts with a hardcoded 0.25s gap
+   (`beetsplug/_utils/requests.py`). Whatever `ratelimit` says, beets sends at most
+   4 a second (~3,300 albums an hour at ~4.3 per album). The gap is set to 0 on the
+   MusicBrainz session only.
+2. **Parallel candidates** (`parallel_fetches: 4`). A search returns a few ids and
+   beets fetches them one after another; MusicBrainz, Deezer and Discogs now fetch
+   them at once, results in the same order. Deezer also fetches an album's track
+   list at the same time as the album. A lookup takes "search + slowest fetch"
+   instead of "search + every fetch".
+3. **Deezer on one session** (`deezer_session: yes`, `deezer_per_5s: 40`). The
+   plugin's bare `requests.get` opened a new TLS connection per call with no retry,
+   and dropped Deezer's over-quota answer (HTTP 200, error code 4) as a missing
+   candidate. Now: one kept-alive session that retries connection errors, timeouts
+   and 5xx, paced to 40 requests per 5 seconds (Deezer allows 50), and a quota
+   error is waited out and asked again. Deezer stays direct: its edge refuses the
+   rotator's exits.
+4. **MBID guard** (`mbid_guard: yes`). With an album MBID in the files, beets asks
+   every source for it; Deezer read `3f1e…` as album 3 (and Discogs an all-digit
+   first block) and scored the unrelated album as a candidate. A whole MBID is no
+   longer a Deezer or Discogs id. The only part that changes results: it removes
+   those junk candidates.
+
+Not measured on the server yet. Against a local stand-in for Deezer with 0.2s per
+request, one Deezer lookup went from 6 rounds to 3 (`tests/test_beets_fastsources.py`).
 
 1. Copy `fastsources.py` into `/home/debian/beets/plugins`.
 2. Add `fastsources` to `plugins:` (order does not matter) and set the rate the
    forwarder should take, leaving room for WhatLastGenre and Seekr:
-   `musicbrainz: {ratelimit: 40, ratelimit_interval: 1}`.
-3. `beet version` lists `fastsources`. A beets without the internals it patches
-   logs `MusicBrainz left at beets' own pacing` and imports as before.
+   `musicbrainz: {ratelimit: 40, ratelimit_interval: 1}`. Optional:
+   `fastsources: {parallel_fetches: 4, deezer_session: yes, deezer_per_5s: 40,
+   mbid_guard: yes}` (the defaults).
+3. `beet version` lists `fastsources`. A beets without the internals a part
+   patches logs a warning naming that part (for example `MusicBrainz left at
+   beets' own pacing`) and imports with beets' own behaviour there.
+4. In the beettiming report, Deezer's and MusicBrainz's `album_for_id` rows show
+   as nested inside `albums_for_ids`, and the per-album source times drop.
 
 ## Deploying `discogsfallback`
 
