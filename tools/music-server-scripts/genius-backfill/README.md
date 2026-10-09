@@ -19,11 +19,11 @@ never overlap an import, and no import starts while they hold it.
 
 | File | What it is |
 |---|---|
-| `genius-backfill.sh` | The commands: `snapshot`, `start`, `stop`, `status`, `export`, `merge [--snapshot FILE] [--apply]`, `write`. Run as root. |
-| `backfill.py` | The database side: the snapshot and export (`VACUUM INTO`), the start preflight, the merge, and the still-owed check. |
+| `genius-backfill.sh` | The commands: `snapshot`, `partition N`, `start [QUERY]`, `stop`, `status`, `export`, `merge [--snapshot FILE] [--apply]`, `write`. Run as root. |
+| `backfill.py` | The database side: the snapshot and export (`VACUUM INTO`), the partition, the start preflight, the merge, and the still-owed check. |
 | `overlay.yaml` | The run's beets config, layered over the normal one with `beet -c`. |
 | `probe-genius-exit.py` | Checks whether Genius serves lyrics through a given exit (proxy) before you use it. |
-| `test-drive/` | `run.sh`: a debian:12 container drive of every command, against real beets and silent MP3s. The run happens on a second "host" with its own user, venv and paths (36 checks). |
+| `test-drive/` | `run.sh`: a debian:12 container drive of every command, against real beets and silent MP3s. Two run "hosts", each with its own user, venv, paths and partition, run the backfill and send their exports back (51 checks). |
 
 The unit tests are in `tests/test_genius_backfill.py`. They cover the snapshot, the
 merge rules, the preflight and the write step's hand-off to the lyrics fork.
@@ -122,6 +122,57 @@ server after merging the last export. Then on the run host, `stop`, replace
 highest id out again when the newest track is deleted, so a re-imported track
 can inherit a skipped id; delete the skip file to ask every track again.)
 
+## Several run hosts
+
+More hosts, each with its own IP that passes, finish the pass sooner. Each
+host asks a different part of the library, set by an id range.
+
+**Each host needs its own public IP.** Cloudflare's challenge and its 1015 ban
+are per IP. Two hosts behind one NAT or VPN exit share one budget, and at full
+pace they risk the 1-hour ban together. Probe each host from itself. The keys
+file can be shared: the fork never spends the key quota.
+
+1. On the music server, after `snapshot`:
+
+       sudo genius-backfill.sh partition 3
+
+   This prints one beets query per host, for example `1/3  id:0..412345  98000
+   tracks`. The ranges hold about the same number of tracks *without lyrics*;
+   ids are not spread evenly, so equal halves of `1..max_id` would not be
+   balanced. Tracks already in a skip file in the work directory
+   (`skips-genius.txt`, or `skips-genius-<anything>.txt` copied back from run
+   hosts) are left out of the count. The first range starts at 0 and the last
+   has no upper end, so together they cover every id, including ones beets
+   hands out later.
+2. Copy the same snapshot to every host and set each one up as in "Running on
+   another server".
+3. On host n: `sudo genius-backfill.sh start 'id:...'`, with that host's query.
+   - **Quote the query.** It is saved in the work directory (`partition`), and
+     every later `start`, including the 15-minute crash restart, reuses it. A
+     plain `start` then resumes the same part. `start` refuses a different
+     query; delete the `partition` file to change it.
+   - `start` checks the query with `beet ls` before starting, so a typo stops
+     there. That takes about a minute for a few hundred thousand tracks.
+   - The run passes `--missing-only` with the query: it asks only the tracks
+     in the range without lyrics, as a run with no query does. Without it,
+     every track in the range that has lyrics would be logged `present` on
+     every start.
+4. Export from each host and merge each export on the music server, one after
+   another (`merge --snapshot`, then `--apply`). Merges queue on the autotag
+   lock. One `write` afterwards covers them all.
+
+Overlapping or wrong ranges cost Genius requests, never data: a track found
+twice merges once, and the second merge reports it `already` or `has_lyrics`.
+
+**Changing the split later**, e.g. adding a host: stop the hosts and merge
+their exports. Copy each host's `skips-genius.txt` to the music server's work
+directory as `skips-genius-<host>.txt`. Take a new snapshot, run `partition`
+again, and on each host replace the snapshot, delete `partition`, then `start`
+with its new query. Then also give every host the combined skip file
+(concatenate them): a host would otherwise ask again the tracks another host
+already found nothing for. Skip files only hold item ids, so combining them is
+safe.
+
 ## Choosing the exit
 
 Set `lyrics.proxy` in the installed `overlay.yaml`, and leave its
@@ -186,6 +237,7 @@ The run's files, all in `$GB_BEETS_DIR/genius-backfill/` (on the music server,
 | `skips-genius.txt` | Tracks Genius has no lyrics for. A restart skips them. |
 | `error-lyrics.log` | Tag-write failures (from the write step). |
 | `export-<time>.db` | Exports, run host only. Delete them once merged. |
+| `partition` | This host's query, when it runs one part of the library (see "Several run hosts"). |
 | `merge-<time>.tsv`, `write-owed-ids.txt`, `written-ids-<time>.txt`, `write.tsv` | Merge reports, and the write step's queue, archive and item log. Music server only. |
 
 `failed` tracks were never really asked: the exit was challenged, the ban

@@ -721,6 +721,50 @@ class TestLogFile:
         assert [r[1] for r in self.rows(log)[1:]] == ["not_found"] * 5
 
     @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_missing_only_keeps_a_query_to_the_items_without_lyrics(
+            self, lib, lyrics, monkeypatch, tmp_path, threads):
+        # A partition of the Genius backfill is an id range over the whole
+        # library: without --missing-only every item in it that has lyrics
+        # is logged "present", on every start.
+        config["lyrics"]["sources"] = ["lrclib"]
+        asked = []
+        monkeypatch.setattr(lyrics.LRCLib, "fetch",
+                            lambda self, artist, title, *_: asked.append(title))
+        add_item(lib, title="has", lyrics="words")
+        add_item(lib, title="empty")
+        add_item(lib, title="outside")  # id 3: not in the query
+        log = tmp_path / "lyrics.tsv"
+
+        # Without it, the query's item with lyrics is logged present. (This
+        # run first: the command stores its options in the shared config, so
+        # a --missing-only run would carry over to the next one in-process.)
+        run_lyrics(lyrics, lib, "-t", threads, "--log-file", str(log),
+                   "id:1..2")
+        assert [r[1] for r in self.rows(log)[1:]] == ["present", "not_found"]
+
+        asked.clear()
+        run_lyrics(lyrics, lib, "-t", threads, "--missing-only",
+                   "--log-file", str(log), "id:1..2")
+        assert asked == ["empty"]
+        assert [r[3] for r in self.rows(log)[3:]] == ["2"]
+
+    def test_missing_only_with_write_keeps_items_owing_a_write(
+            self, lib, lyrics, monkeypatch, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib"]
+        monkeypatch.setattr(lyrics.LRCLib, "fetch", lambda *_: None)
+        monkeypatch.setattr(Item, "write", lambda self, *a, **k: None)
+        owing = add_item(lib, lyrics="stored")
+        owing["lyrics_write_failed"] = True
+        owing.store()
+        add_item(lib, lyrics="done")
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "-w", "--missing-only", "--log-file",
+                   str(log), "id:1..2")
+        assert [r[1:4] for r in self.rows(log)[1:]] == [
+            ["rewritten", "", "1"]]
+
+    @pytest.mark.parametrize("threads", ["1", "2"])
     def test_the_command_waits_while_its_only_source_paused_itself(
             self, lib, lyrics, monkeypatch, tmp_path, threads):
         # A Genius-only run (the backfill): Genius pausing itself for 10

@@ -83,6 +83,7 @@ class LyricsCLIOpts(Protocol):
     rest_directory: str | None
     write: bool
     force: bool
+    missing_only: bool
     skip_file: str | None
     reset_skips: bool
     threads: int
@@ -2996,6 +2997,8 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 "lrcmux": {"url": LRCMux.DEFAULT_URL, "sources": []},
                 "fallback": None,
                 "force": False,
+                # `beet lyrics --missing-only`: see its help.
+                "missing_only": False,
                 "keep_synced": False,
                 "local": False,
                 "print": False,
@@ -3065,6 +3068,15 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             action="store_true",
             default=self.config["force"].get(),
             help="always re-download lyrics",
+        )
+        cmd.parser.add_option(
+            "--missing-only",
+            dest="missing_only",
+            action="store_true",
+            default=self.config["missing_only"].get(bool),
+            help="with a query: only the matched items without lyrics (and,"
+                 " with -w, those owing a tag write), as with no query; the"
+                 " rest are not logged 'present'",
         )
         cmd.parser.add_option(
             "--keep-synced",
@@ -3224,29 +3236,43 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 if item_log:
                     item_log.write(item, status, lyrics, problems)
 
+            def owed_ids_sql(order: bool) -> str:
+                """The items without lyrics, and with -w the items whose
+                last tag write failed: their lyrics are stored, the file
+                lacks them."""
+                pending = (
+                    " OR id IN (SELECT entity_id FROM item_attributes"
+                    " WHERE key = 'lyrics_write_failed')"
+                    if write else ""
+                )
+                return (
+                    "SELECT id FROM items"
+                    " WHERE lyrics IS NULL OR lyrics = ''" + pending
+                    + (" ORDER BY albumartist, album, disc, track"
+                       if order else "")
+                )
+
             # Get item IDs without constructing full Item objects.
             if args:
                 item_ids = [item.id for item in lib.items(args)]
                 gc.collect()
+                if opts.missing_only:
+                    # Only what the query matches AND is owed, as with no
+                    # query: a query over a big id range would otherwise log
+                    # every item that has lyrics "present", on every run.
+                    conn = sqlite3.connect(os.fsdecode(lib.path))
+                    try:
+                        owed = {r[0] for r in conn.execute(owed_ids_sql(False))}
+                    finally:
+                        conn.close()
+                    item_ids = [i for i in item_ids if i in owed]
             else:
                 conn = sqlite3.connect(os.fsdecode(lib.path))
                 try:
                     if opts.force:
                         sql = "SELECT id FROM items ORDER BY albumartist, album, disc, track"
                     else:
-                        # With -w, also the items whose last tag write
-                        # failed: their lyrics are stored, the file lacks
-                        # them.
-                        pending = (
-                            " OR id IN (SELECT entity_id FROM item_attributes"
-                            " WHERE key = 'lyrics_write_failed')"
-                            if write else ""
-                        )
-                        sql = (
-                            "SELECT id FROM items"
-                            " WHERE lyrics IS NULL OR lyrics = ''" + pending
-                            + " ORDER BY albumartist, album, disc, track"
-                        )
+                        sql = owed_ids_sql(True)
                     item_ids = [r[0] for r in conn.execute(sql)]
                 finally:
                     conn.close()

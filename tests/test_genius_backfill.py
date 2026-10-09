@@ -271,6 +271,52 @@ class TestMerge:
         assert capsys.readouterr().out.split() == ["2"]
 
 
+class TestPartition:
+    def test_even_parts_that_cover_every_id(self, backfill, prod, tmp_path):
+        for n in range(10):
+            add(prod, f"t{n}", lyrics="words" if n in (0, 1, 2, 3) else "")
+        snap = take(backfill, prod, tmp_path)
+        # Owed: ids 5..10 (six tracks); ids 1..4 have lyrics.
+        parts = backfill.partition(str(snap), 3)
+        assert parts == [("id:0..6", 2), ("id:7..8", 2), ("id:9..", 2)]
+
+    def test_skipped_tracks_do_not_count(self, backfill, prod, tmp_path):
+        for n in range(6):
+            add(prod, f"t{n}")
+        snap = take(backfill, prod, tmp_path)
+        skips = tmp_path / "skips.txt"
+        skips.write_text("1\n2\n3\n")
+        # Owed: ids 4..6.
+        assert backfill.partition(str(snap), 2, [str(skips)]) == [
+            ("id:0..4", 1), ("id:5..", 2)]
+
+    def test_more_parts_than_tracks(self, backfill, prod, tmp_path):
+        add(prod, "a")
+        add(prod, "b")
+        snap = take(backfill, prod, tmp_path)
+        assert backfill.partition(str(snap), 5) == [("id:0..1", 1), ("id:2..", 1)]
+
+    def test_one_part_is_everything(self, backfill, prod, tmp_path):
+        add(prod, "a")
+        snap = take(backfill, prod, tmp_path)
+        assert backfill.partition(str(snap), 1) == [("id:0..", 1)]
+
+    def test_nothing_left(self, backfill, prod, tmp_path):
+        add(prod, "a", lyrics="words")
+        snap = take(backfill, prod, tmp_path)
+        with pytest.raises(backfill.Refused, match="no track"):
+            backfill.partition(str(snap), 2)
+
+    def test_beets_reads_the_queries_as_the_parts(self, backfill, prod,
+                                                  tmp_path):
+        for n in range(7):
+            add(prod, f"t{n}")
+        snap = take(backfill, prod, tmp_path)
+        found = [sorted(i.id for i in prod.items(q))
+                 for q, _ in backfill.partition(str(snap), 3)]
+        assert found == [[1, 2], [3, 4], [5, 6, 7]]
+
+
 class TestPreflight:
     @pytest.fixture
     def beetsdir(self, tmp_path, monkeypatch):

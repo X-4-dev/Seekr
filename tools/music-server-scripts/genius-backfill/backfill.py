@@ -9,6 +9,8 @@
 #                          [--backend genius ...] [--report TSV]
 #                          [--ids-out FILE] [--apply]
 #        backfill.py owed --library PROD_DB IDS_FILE
+#        backfill.py partition --snapshot SNAPSHOT_DB --parts N
+#                              [--skip-file FILE ...]
 #
 #   snapshot   copy the production library to SNAPSHOT_DB with VACUUM INTO: one
 #              read transaction, so the copy is consistent even while beets
@@ -36,6 +38,9 @@
 #              an earlier merge and still flagged).
 #   owed       print the ids in IDS_FILE whose tag write is still owed (still
 #              flagged lyrics_write_failed in production).
+#   partition  print N beets queries (id ranges) that split the snapshot's
+#              tracks without lyrics, minus those in the skip files, evenly
+#              between N run hosts: "<n>/<N> <query> <tracks> tracks".
 #
 # Exit codes: 0 done, 1 refused (the reason is printed), 2 bad usage.
 
@@ -458,6 +463,45 @@ def still_owed(library, ids_file):
         print(i)
 
 
+def partition(snapshot_db, parts, skip_files=()):
+    """Split the snapshot's tracks without lyrics into ``parts`` contiguous id
+    ranges holding about as many each, for that many run hosts. Ids in the
+    ``skip_files`` (tracks Genius already had nothing for) do not count. The
+    first range starts at 0 and the last is open above, so together they
+    cover every id, including ones beets hands out after the snapshot.
+
+    Returns [(query, tracks)], the query being one beets argument."""
+    if parts < 1:
+        raise Refused("--parts must be at least 1")
+    skipped = set()
+    for path in skip_files:
+        with open(path, encoding="utf-8") as fh:
+            skipped.update(int(x) for x in (ln.strip() for ln in fh) if x.isdigit())
+    snap = connect_ro(snapshot_db)
+    try:
+        check_schema(snap, snapshot_db)
+        ids = [r[0] for r in snap.execute(
+            "SELECT id FROM items WHERE lyrics IS NULL OR lyrics = ''"
+            " ORDER BY id") if r[0] not in skipped]
+    finally:
+        snap.close()
+    if not ids:
+        raise Refused("no track without lyrics left to ask")
+    parts = min(parts, len(ids))
+    # Part k starts at the (k * n // parts)-th owed id: sizes differ by at
+    # most one, the larger parts last.
+    starts = [ids[k * len(ids) // parts] for k in range(parts)]
+    result = []
+    for k, start in enumerate(starts):
+        end = starts[k + 1] - 1 if k + 1 < parts else None
+        low = "0" if k == 0 else str(start)  # ids start at 1
+        high = "" if end is None else str(end)
+        count = sum(1 for i in ids if (k == 0 or i >= start)
+                    and (end is None or i <= end))
+        result.append((f"id:{low}..{high}", count))
+    return result
+
+
 def show(path):
     if isinstance(path, bytes):
         return path.decode("utf-8", "surrogateescape").encode(
@@ -485,6 +529,10 @@ def main(argv=None):
     m.add_argument("--report")
     m.add_argument("--ids-out")
     m.add_argument("--apply", action="store_true")
+    t = sub.add_parser("partition")
+    t.add_argument("--snapshot", required=True)
+    t.add_argument("--parts", type=int, required=True)
+    t.add_argument("--skip-file", action="append", dest="skip_files", default=[])
     o = sub.add_parser("owed")
     o.add_argument("--library", required=True)
     o.add_argument("ids_file")
@@ -496,6 +544,10 @@ def main(argv=None):
             preflight(args.overlay, args.library)
         elif args.cmd == "owed":
             still_owed(args.library, args.ids_file)
+        elif args.cmd == "partition":
+            found = partition(args.snapshot, args.parts, args.skip_files)
+            for n, (query, tracks) in enumerate(found, 1):
+                print(f"{n}/{len(found)}\t{query}\t{tracks} tracks")
         else:
             merge(args.snapshot, args.library, args.backends or ["genius"],
                   args.apply, args.report, args.ids_out)
