@@ -183,19 +183,32 @@ def preflight(overlay, library):
         problems.append("plugins does not list lyrics")
     problems += fork_problems(config["pluginpath"].as_str_seq())
     lyr = config["lyrics"]
+
+    def opt(key):
+        # The plugin is not loaded here, so its defaults are not either: a
+        # key no config sets raises NotFoundError on .get().
+        return lyr[key].get() if lyr[key].exists() else None
+
     sources = lyr["sources"].as_str_seq() if lyr["sources"].exists() else []
     if sources != ["genius"]:
         problems.append(f"lyrics.sources is {sources}, expected [genius]")
-    keys_file = lyr["genius_api_keys_file"].get()
+    keys_file = opt("genius_api_keys_file")
     if keys_file and not os.path.isfile(os.path.expanduser(keys_file)):
         problems.append(f"genius_api_keys_file {keys_file} does not exist")
-    elif not (keys_file or lyr["genius_api_key"].get()):
+    elif not (keys_file or opt("genius_api_key")):
         problems.append("no genius_api_keys_file / genius_api_key")
-    if lyr["auto"].get(bool):
+    if lyr["auto"].exists() and lyr["auto"].get(bool):
         problems.append("lyrics.auto is on")
 
-    proxy = (lyr["genius_proxy"].get() if lyr["genius_proxy"].exists() else None) \
-        or (lyr["proxy"].get() if lyr["proxy"].exists() else None)
+    # The fork asks Genius through genius_proxy, else proxy: a genius_proxy
+    # from the user's config would override the exit the overlay chose.
+    genius_proxy, base_proxy = opt("genius_proxy"), opt("proxy")
+    if genius_proxy and genius_proxy != base_proxy:
+        problems.append(
+            f"lyrics.genius_proxy ({mask(genius_proxy)}) overrides the"
+            " overlay's proxy for Genius: set genius_proxy: '' in the overlay"
+        )
+    proxy = genius_proxy or base_proxy
     threads = lyr["threads"].get(int) if lyr["threads"].exists() else 1
     interval = (
         lyr["genius_min_interval"].as_number()

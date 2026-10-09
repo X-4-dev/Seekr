@@ -326,6 +326,28 @@ class TestPreflight:
             backfill.preflight(self.overlay(tmp_path, text),
                                str(tmp_path / "library.db"))
 
+    def test_a_single_key_config_passes(self, backfill, beetsdir, tmp_path):
+        # No genius_api_keys_file anywhere: the plugin's defaults are not
+        # loaded, so reading it used to raise NotFoundError.
+        cfg = beetsdir / "config.yaml"
+        cfg.write_text(cfg.read_text().replace(
+            "genius_api_keys_file:", "genius_api_key: k\n    unused:"))
+        ov = self.overlay(tmp_path, self.GOOD.format(snap=tmp_path / "snap.db"))
+        backfill.preflight(ov, str(tmp_path / "library.db"))
+
+    def test_refuses_a_genius_proxy_overriding_the_overlay(
+            self, backfill, beetsdir, tmp_path):
+        cfg = beetsdir / "config.yaml"
+        cfg.write_text(cfg.read_text()
+                       + "    genius_proxy: http://user:pw@other:3128\n")
+        ov = self.overlay(tmp_path, self.GOOD.format(snap=tmp_path / "snap.db"))
+        with pytest.raises(backfill.Refused, match=r"genius_proxy \(http://\*\*\*@other"):
+            backfill.preflight(ov, str(tmp_path / "library.db"))
+        # The shipped overlay's genius_proxy: '' puts the overlay's exit back.
+        ov = self.overlay(tmp_path, self.GOOD.format(snap=tmp_path / "snap.db")
+                          + "    genius_proxy: ''\n")
+        backfill.preflight(ov, str(tmp_path / "library.db"))
+
     def test_refuses_a_missing_dependency(self, backfill, beetsdir, tmp_path,
                                           monkeypatch):
         # Without lyricsgenius the fork logs every track failed, fast.

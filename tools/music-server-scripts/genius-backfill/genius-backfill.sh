@@ -66,7 +66,22 @@ LYRICS_GATE="${LYRICS_GATE:-/home/debian/import_tracks/scripts/lyrics-gate.py}"
 usage() { sed -n '3,27p' "$0" | sed 's/^# \?//'; }
 die() { echo "genius-backfill: $*" >&2; exit 1; }
 need_root() { (( EUID == 0 )) || die "needs root - run it with sudo"; }
-running() { systemctl is-active -q "$UNIT"; }
+# running - the unit is up, or waiting out RestartSec after a crash
+# ("activating", auto-restart): is-active -q is false then, and the unit
+# would come back up under a replaced snapshot or after "Not running.".
+running() {
+    local state
+    state="$(systemctl is-active "$UNIT" 2>/dev/null || true)"
+    case "$state" in
+        active|activating|deactivating|reloading) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+# tally LOG - the count of each outcome in an item log (column 2).
+tally() {
+    awk -F'\t' '$2 != "status" { n[$2]++ } END { for (s in n) printf "  %-12s %d\n", s, n[s] }' \
+        "$1" | sort
+}
 as_music_user() {
     setpriv --reuid="$MUSIC_USER" --regid="$MUSIC_GROUP" --init-groups \
         env HOME="$MUSIC_HOME" "$@"
@@ -133,7 +148,7 @@ cmd_stop() {
 
 cmd_status() {
     if running; then
-        echo "run:      active since $(systemctl show -p ActiveEnterTimestamp --value "$UNIT")"
+        echo "run:      $(systemctl show -p SubState --value "$UNIT") (active since $(systemctl show -p ActiveEnterTimestamp --value "$UNIT"))"
     else
         local result
         result="$(systemctl show -p Result --value "$UNIT" 2>/dev/null || true)"
@@ -149,8 +164,7 @@ cmd_status() {
     fi
     if [[ -f "$FOUND_LOG" ]]; then
         echo "outcomes (all runs):"
-        awk -F'\t' '$2 != "status" { n[$2]++ } END { for (s in n) printf "  %-12s %d\n", s, n[s] }' \
-            "$FOUND_LOG" | sort
+        tally "$FOUND_LOG"
         local blocked
         blocked="$(tail -n 2000 "$FOUND_LOG" | grep -c -a 'genius:' || true)"
         echo "  (last 2000 rows: $blocked with a Genius problem - challenge, ban or error)"
@@ -224,23 +238,27 @@ cmd_write() {
         echo "  batch $((batch + 1))/$batches done"
     done
     # Ids whose write failed are still flagged: they stay owed for the next
-    # `write`; the rest are archived.
+    # `write`; the rest are archived. Under the lock: a `merge --apply`
+    # appends to $OWED_FILE while it holds it, and ids appended between the
+    # read and the archive would be archived unwritten.
     local left
     left="$(mktemp "$WORK/owed.XXXXXX")"
+    take_autotag_lock
     as_music_user "$PYTHON" "$BACKFILL" owed --library "$PROD_DB" "$OWED_FILE" > "$left" ||
         { rm -f -- "$left"; die "could not read which writes are still owed - $OWED_FILE kept"; }
     mv -- "$OWED_FILE" "$WORK/written-ids-$(date +%Y%m%d-%H%M%S).txt"
     if [[ -s "$left" ]]; then
         chown "$MUSIC_USER:$MUSIC_GROUP" "$left"
         mv -- "$left" "$OWED_FILE"
+        release_autotag_lock
         echo "Done, but $(grep -c . "$OWED_FILE") write(s) failed (see $ERROR_LOG) - they stay owed; '$0 write' retries them."
     else
         rm -f -- "$left"
+        release_autotag_lock
         echo "Done: every merged item's lyrics are in its file's tags."
     fi
     echo "Write outcomes, all write runs (rewritten = written, present = already done):"
-    awk -F'\t' '$2 != "status" { n[$2]++ } END { for (s in n) printf "  %-12s %d\n", s, n[s] }' \
-        "$WRITE_LOG" | sort
+    tally "$WRITE_LOG"
 }
 
 case "${1:-}" in

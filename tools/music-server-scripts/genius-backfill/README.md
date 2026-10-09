@@ -108,11 +108,16 @@ far, and merging an older one again is harmless (`already`/`owed`).
 **Follow-up pass** for tracks imported since: take a new snapshot on the music
 server after merging the last export. Then on the run host, `stop`, replace
 `library-snapshot.db` with the new one, and `start`. Keep the run host's
-`skips-genius.txt`: item ids are the same on both sides.
+`skips-genius.txt`: item ids are the same on both sides. (beets hands the
+highest id out again when the newest track is deleted, so a re-imported track
+can inherit a skipped id; delete the skip file to ask every track again.)
 
 ## Choosing the exit
 
-Set `lyrics.proxy` in the installed `overlay.yaml`. Genius has three limits
+Set `lyrics.proxy` in the installed `overlay.yaml`, and leave its
+`genius_proxy: ''`: the fork asks Genius through `genius_proxy` first, so one
+in the server's config would override the overlay (the preflight refuses
+that). Genius has three limits
 (measured 2026-09-19, `docs/handoff-2026-09-16-genius-cloudflare-challenge.md`):
 
 - a Cloudflare **challenge** on IPs it distrusts. The fork cannot pass one.

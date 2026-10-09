@@ -1710,7 +1710,7 @@ class Genius(Backend):
         """While genius.com blocks every exit (``_block_all``) or every key
         is rate-limited, the seconds until a client may be used again."""
         with self._lock:
-            clients = getattr(self, "_genius_clients", None)
+            clients = self._genius_clients
             if not clients:
                 # No key at all: unusable for good, waiting fixes nothing.
                 return 0.0
@@ -3960,7 +3960,9 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 )
                 if resume <= now:
                     return
-                announce = resume != self._announced_resume
+                # Within a second, not equal: a pause's resume is
+                # now + paused_for(), whose clock read differs per call.
+                announce = abs(resume - self._announced_resume) > 1.0
                 self._announced_resume = resume
             if announce:
                 self.info(

@@ -32,6 +32,9 @@ lyrics:
     #   '' (empty): direct, from the music server's own IP
     # Check an exit first with `probe-genius-exit.py`.
     proxy: http://100.64.10.14:3128
+    # Keep empty: the fork asks Genius through genius_proxy before proxy, so
+    # a genius_proxy in the server's config would override the choice above.
+    genius_proxy: ''
     # Pace. Cloudflare bans an IP for an hour (1015) at a burst of ~20 req/s;
     # ~1 req/s per exit IP is safe (measured 2026-09-19). Each thread holds
     # one connection and waits genius_min_interval between its requests, so
@@ -39,6 +42,6 @@ lyrics:
     # and a track takes ~2 (search + lyrics page).
     #   rotator (~3 of 13 exits pass the challenge): threads 3, interval 1.0
     #   one dedicated IP: threads 1, interval 1.0; two: threads 2, interval 1.0
-#   (a host whose own IP passes, proxy '': threads 1, interval 1.0)
+    #   (a host whose own IP passes, proxy '': threads 1, interval 1.0)
     threads: 3
     genius_min_interval: 1.0
