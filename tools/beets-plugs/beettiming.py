@@ -229,10 +229,14 @@ def _span(kind, name, plugin=None, task=None, **extra):
     ref = _task_ref(task) if task is not None else None
     if ref is None and parent is not None:
         ref = parent["task"]
-    if ref is None and parent is None:
-        # Outermost span on an executor thread: the album of whoever submitted
-        # the work (beets' per-lookup source fan-out).
-        ref = getattr(_local, "carried", None)
+    # Outermost span on an executor thread: the album and span of whoever
+    # submitted the work (beets' per-lookup source fan-out, fastsources'
+    # parallel candidate fetches), so it is labelled and nested as if inline.
+    carried = getattr(_local, "carried", None) if parent is None else None
+    if ref is None and carried is not None:
+        ref = carried[0]
+    parent_name = (parent["name"] if parent is not None
+                   else carried[1] if carried is not None else None)
     frame = {"name": name if kind != "listener" else f"{plugin}:{name}",
              "task": ref, "child_ms": 0.0, "extra": dict(extra)}
     stack.append(frame)
@@ -251,8 +255,7 @@ def _span(kind, name, plugin=None, task=None, **extra):
             if parent is not None:
                 parent["child_ms"] += ms
             _emit(_record(kind, name, t0, ms, ms - frame["child_ms"], plugin,
-                          parent["name"] if parent is not None else None, ref, err,
-                          frame["extra"]))
+                          parent_name, ref, err, frame["extra"]))
         except Exception:
             pass
 
@@ -487,9 +490,12 @@ def _source_wrapper(plugin_name, method, orig):
     return _mark(wrapper)
 
 
-def _current_ref():
+def _current_context():
+    """(album, span name) of this thread's innermost span, or what it carried."""
     stack = getattr(_local, "stack", None)
-    return stack[-1]["task"] if stack else getattr(_local, "carried", None)
+    if stack:
+        return stack[-1]["task"], stack[-1]["name"]
+    return getattr(_local, "carried", None)
 
 
 def _install_executor():
@@ -507,13 +513,13 @@ def _install_executor():
 
     @functools.wraps(orig)
     def submit(self, fn, /, *args, **kwargs):
-        ref = _current_ref()
-        if ref is None:
+        context = _current_context()
+        if context is None or context[0] is None:
             return orig(self, fn, *args, **kwargs)
 
         def carried(*a, **kw):
             previous = getattr(_local, "carried", None)
-            _local.carried = ref
+            _local.carried = context
             try:
                 return fn(*a, **kw)
             finally:
