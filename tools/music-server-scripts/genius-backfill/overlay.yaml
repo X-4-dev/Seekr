@@ -1,0 +1,47 @@
+# Genius lyrics backfill: the config the long run uses (README.md).
+#
+# Installed as /home/debian/beets/genius-backfill/overlay.yaml. `beet -c` reads
+# it over the normal beets config, so only what differs is here. The run's
+# skip file, item log and error log are passed on the command line by
+# genius-backfill.sh, so the production ones are never touched.
+#
+# `genius-backfill.sh start` runs `backfill.py preflight` first, which refuses
+# to start unless `library` is not the production library, import.write is
+# off and Genius is the only source.
+
+# The snapshot taken by `genius-backfill.sh snapshot`, never library.db.
+# `start` rewrites this line to the host's own snapshot path on install.
+library: /home/debian/beets/genius-backfill/library-snapshot.db
+
+# The lyrics fork only. The production list adds import-time plugins, and
+# beettiming would log every Genius request of the run into the production
+# profile file.
+plugins: lyrics
+
+import:
+    # Never write tags here: a file holding lyrics the production database does
+    # not know about would lose them to the next `beet write` or mbsync.
+    write: no
+
+lyrics:
+    auto: no
+    sources: [genius]
+    # Which IP Genius sees - see README "Choosing the exit". One of:
+    #   the rotator (the production setting): http://100.64.10.14:3128
+    #   a dedicated exit, e.g. tinyproxy on a VPS: http://<host>:<port>
+    #   '' (empty): direct, from the music server's own IP
+    # Check an exit first with `probe-genius-exit.py`.
+    proxy: http://100.64.10.14:3128
+    # Keep empty: the fork asks Genius through genius_proxy before proxy, so
+    # a genius_proxy in the server's config would override the choice above.
+    genius_proxy: ''
+    # Pace. Cloudflare bans an IP for an hour (1015) at a burst of ~20 req/s;
+    # ~1 req/s per exit IP is safe (measured 2026-09-19). Each thread holds
+    # one connection and waits genius_min_interval between its requests, so
+    # the whole run makes at most threads / genius_min_interval requests/s,
+    # and a track takes ~2 (search + lyrics page).
+    #   rotator (~3 of 13 exits pass the challenge): threads 3, interval 1.0
+    #   one dedicated IP: threads 1, interval 1.0; two: threads 2, interval 1.0
+    #   (a host whose own IP passes, proxy '': threads 1, interval 1.0)
+    threads: 3
+    genius_min_interval: 1.0

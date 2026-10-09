@@ -33,7 +33,9 @@ The unit tests for `lyrics-gate.py` are in `tests/test_autotag_lyrics_gate.py`. 
 beets plugins the import uses (`discard_weak`, `beettiming`, `indexedpaths`, the
 lyrics fork and others) and the beets config are documented in
 `tools/beets-plugs/README.md`. `tag-census.py` and `strip-census-tags.py` in the
-parent directory are separate, manual tools, not part of a run.
+parent directory are separate, manual tools, not part of a run. So is
+`../genius-backfill/`: the one-off Genius pass over the tracks the import's
+lyrics sources missed. Its `merge` and `write` take this pipeline's lock.
 
 ## What a run does
 

@@ -975,6 +975,11 @@ class Backend(LyricsRequestHandler, metaclass=BackendClass):
         """
         _ = self.dist_thresh
         _ = self.session
+    def paused_for(self) -> float:
+        """Seconds until the source will be asked again after pausing itself
+        (it raises ``SourceUnavailable`` until then); 0 when it is not
+        paused. ``beet lyrics`` waits while every source is paused."""
+        return 0.0
     def fetch(
         self, artist: str, title: str, album: str, length: int
     ) -> Lyrics | None:
@@ -1700,6 +1705,22 @@ class Genius(Backend):
     def warm(self) -> None:
         super().warm()
         _ = self.genius_available, self.max_rotations, self.min_interval
+
+    def paused_for(self) -> float:
+        """While genius.com blocks every exit (``_block_all``) or every key
+        is rate-limited, the seconds until a client may be used again."""
+        with self._lock:
+            clients = self._genius_clients
+            if not clients:
+                # No key at all: unusable for good, waiting fixes nothing.
+                return 0.0
+            now = time.monotonic()
+            if self._blocked_until > now:
+                return self._blocked_until - now
+            soonest = min(
+                self._client_cooldown.get(id(c), 0.0) for c in clients
+            )
+            return max(soonest - now, 0.0)
 
     @cached_property
     def max_rotations(self) -> int:
@@ -3914,20 +3935,34 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         the only source, 16 threads failed ~150k items "cooling down" per
         300s pause (measured 2026-10-07). Imports do not wait: Soularr
         kills one at 900s. Returns early once ``stop`` is set (interrupt).
+
+        A source that paused itself (``Backend.paused_for``: Genius blocked
+        by Cloudflare) counts as cooling down too: with Genius the only
+        source, a 10-minute pause otherwise failed every item the threads
+        reached in it.
         """
         while not stop.is_set():
+            # Outside _health_lock: paused_for takes the backend's own lock.
+            paused = [b.paused_for() for b in self.backends]
             with self._health_lock:
                 now = time.monotonic()
                 resume = min(
                     (
-                        self._backend_cooldown_until.get(b.__class__.name, 0.0)
-                        for b in self.backends
+                        max(
+                            self._backend_cooldown_until.get(
+                                b.__class__.name, 0.0
+                            ),
+                            now + pause,
+                        )
+                        for b, pause in zip(self.backends, paused)
                     ),
                     default=0.0,
                 )
                 if resume <= now:
                     return
-                announce = resume != self._announced_resume
+                # Within a second, not equal: a pause's resume is
+                # now + paused_for(), whose clock read differs per call.
+                announce = abs(resume - self._announced_resume) > 1.0
                 self._announced_resume = resume
             if announce:
                 self.info(
