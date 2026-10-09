@@ -720,6 +720,41 @@ class TestLogFile:
         assert time.monotonic() - start >= 0.3
         assert [r[1] for r in self.rows(log)[1:]] == ["not_found"] * 5
 
+    @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_the_command_waits_while_its_only_source_paused_itself(
+            self, lib, lyrics, monkeypatch, tmp_path, threads):
+        # A Genius-only run (the backfill): Genius pausing itself for 10
+        # minutes over a Cloudflare streak failed every item the threads
+        # reached in the pause.
+        config["lyrics"]["sources"] = ["genius"]
+        config["lyrics"]["genius_api_key"] = "key"
+        resume = time.monotonic() + 0.3
+        monkeypatch.setattr(lyrics.Genius, "warm", lambda self: None)
+        monkeypatch.setattr(lyrics.Genius, "paused_for",
+                            lambda self: max(resume - time.monotonic(), 0.0))
+        monkeypatch.setattr(lyrics.Genius, "fetch", lambda *_: None)
+        for n in range(5):
+            add_item(lib, title=f"t{n}")
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "-t", threads, "--log-file", str(log))
+        assert time.monotonic() >= resume
+        assert [r[1] for r in self.rows(log)[1:]] == ["not_found"] * 5
+
+    def test_a_paused_source_does_not_hold_up_one_that_answers(
+            self, lib, lyrics, monkeypatch, tmp_path):
+        config["lyrics"]["sources"] = ["lrclib", "genius"]
+        config["lyrics"]["genius_api_key"] = "key"
+        monkeypatch.setattr(lyrics.Genius, "warm", lambda self: None)
+        monkeypatch.setattr(lyrics.Genius, "paused_for", lambda self: 60.0)
+        monkeypatch.setattr(lyrics.Genius, "fetch", lambda *_: None)
+        monkeypatch.setattr(lyrics.LRCLib, "fetch", lambda *_: None)
+        add_item(lib)
+
+        start = time.monotonic()
+        run_lyrics(lyrics, lib, "--log-file", str(tmp_path / "l.tsv"))
+        assert time.monotonic() - start < 5
+
     def test_a_source_on_cooldown_is_failed_while_another_answers(
             self, lib, lyrics, monkeypatch, tmp_path):
         config["lyrics"]["sources"] = ["lrclib", "lrcmux"]
@@ -1824,6 +1859,34 @@ def challenge(lyrics):
 def unavailable(lyrics, result, why=""):
     """Genius said it could not ask (not "no lyrics"), and why."""
     return isinstance(result, lyrics.SourceUnavailable) and why in str(result)
+
+
+class TestGeniusPausedFor:
+    def test_not_paused(self, lib, lyrics):
+        g = make_genius(lyrics, [FakeGeniusClient("a")])
+        assert g.paused_for() == 0.0
+
+    def test_while_every_exit_is_blocked(self, lib, lyrics):
+        g = make_genius(lyrics, [FakeGeniusClient("a")])
+        g._block_all(challenge(lyrics), 600)
+        assert 590 < g.paused_for() <= 600
+
+    def test_while_every_key_is_rate_limited_until_the_soonest(self, lib, lyrics):
+        a, b = FakeGeniusClient("a"), FakeGeniusClient("b")
+        g = make_genius(lyrics, [a, b])
+        now = time.monotonic()
+        g._client_cooldown = {id(a): now + 100, id(b): now + 50}
+        assert 40 < g.paused_for() <= 50
+
+    def test_one_usable_key_is_enough(self, lib, lyrics):
+        a, b = FakeGeniusClient("a"), FakeGeniusClient("b")
+        g = make_genius(lyrics, [a, b])
+        g._client_cooldown = {id(a): time.monotonic() + 100}
+        assert g.paused_for() == 0.0
+
+    def test_no_key_is_not_a_pause(self, lib, lyrics):
+        # Unusable for good: a wait would never end.
+        assert make_genius(lyrics, []).paused_for() == 0.0
 
 
 class TestGeniusFetch:
