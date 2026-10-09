@@ -49,6 +49,12 @@ deezer:
     data_source_mismatch_penalty: 0.2
     search_limit: 2
 
+discogspacer:
+    proxy: http://100.64.10.14:3128   # Discogs over the rotator's 13 exits + this IP
+    lanes: 13
+    direct_lane: yes
+    user_agent: ""                   # TODO operator: contact for the UA (never the account email)
+
 discogs:
     user_token: YOUR_DISCOGS_TOKEN
     index_tracks: no

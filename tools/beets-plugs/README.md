@@ -645,9 +645,30 @@ albums/hour from one IP.
    sleeps, and the pacer's own waits appear as
    `beetsplug.discogspacer.acquire`.
 
-If Discogs traffic is ever sent through the proxy rotator (each exit has its own
-60 a minute), take `discogspacer` out of `plugins:`: it would hold the whole run to
-one IP's budget.
+### Discogs over the proxy rotator (lanes)
+
+Set `discogspacer.proxy` and the requests go out over lanes instead of one IP:
+`lanes` of them through the rotator (one per exit; a lane holds one kept-alive
+connection, and the rotator keeps a connection on one exit), plus this host's own
+IP with `direct_lane`. Each lane is paced to one IP's 60 a minute from that IP's
+`X-Discogs-Ratelimit-Used`, so Seekr's Discogs sync on the same exit is counted
+too. A request takes the free lane whose budget allows it soonest. A 429 with
+Retry-After and no ratelimit headers is Discogs' second limiter (IP + User-Agent),
+seen across every exit at once: it parks every lane until it expires (at most 15
+minutes). Lanes also keep their connections alive; discogs_client alone opens a
+new TLS connection per request.
+
+```yaml
+discogspacer:
+    proxy: http://100.64.10.14:3128
+    lanes: 13          # one per rotator exit
+    direct_lane: yes   # plus the server's own IP
+    user_agent: ""     # empty = beets' own; never an account email
+```
+
+The music server must reach the rotator (it is on the tailnet). Without `proxy`
+the plugin paces one IP exactly as before. With `discogsfallback` most albums
+never reach Discogs, so the lanes mainly cut the wait for the ones that do.
 
 ## Deploying `fastsources`
 
