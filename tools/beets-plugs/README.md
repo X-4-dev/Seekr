@@ -656,8 +656,11 @@ IP with `direct_lane`. Each lane is paced to one IP's 60 a minute from that IP's
 too. A request takes the free lane whose budget allows it soonest. A 429 with
 Retry-After and no ratelimit headers is Discogs' second limiter (IP + User-Agent),
 seen across every exit at once: it parks every lane until it expires (at most 15
-minutes). Lanes also keep their connections alive; discogs_client alone opens a
-new TLS connection per request.
+minutes). A lane that can't connect (rotator down, dead exit) is benched for a
+minute and the request goes out on another lane, so an outage costs speed, not
+candidates (driven live 2026-10-09 with the proxy unreachable: same results).
+Lanes also keep their connections alive; discogs_client alone opens a new TLS
+connection per request.
 
 ```yaml
 discogspacer:

@@ -531,6 +531,54 @@ def test_no_lanes_at_all_falls_back_to_pacing_one_ip(restore_request, dp):
         config["discogspacer"].set({})
 
 
+def test_a_benched_lane_is_lent_only_when_nothing_else_is_left(dp):
+    clock = FakeClock()
+    pool = _pool(dp, clock, n=2, limit=60)
+    pool.bench(pool.lanes[0], 60)
+    for _ in range(3):
+        lane, slot = pool.borrow()
+        assert lane is pool.lanes[1]
+        pool.give_back(lane, slot, _Resp())
+    # Avoiding the healthy one leaves only the benched lane: it is lent.
+    lane, slot = pool.borrow(avoid=[pool.lanes[1]])
+    assert lane is pool.lanes[0]
+    pool.give_back(lane, slot, _Resp())
+    clock.now += 61                               # the bench is over
+    lane, slot = pool.borrow()
+    assert lane is pool.lanes[0]
+    pool.give_back(lane, slot, _Resp())
+
+
+def test_a_dead_proxy_falls_back_to_a_working_lane(exits, restore_request, dp, monkeypatch):
+    # The rotator down: its lanes can't connect. Every request must still be
+    # answered (by the direct lane), not lost as a missing candidate.
+    monkeypatch.setattr(dp, "WINDOW", _Exits.window)
+    pool = dp.install_lanes("http://127.0.0.1:9", lanes=2, direct=True, headroom=0)
+    for lane in pool.lanes:
+        lane.pacer.limit = _Exits.limit
+    _run(exits, 8)                                # 2 windows' worth on one IP
+    assert [s for _, s, _, _ in _Exits.log] == [200] * 8
+    dead = [lane for lane in pool.lanes if lane.name != "direct"]
+    # (A refused connect takes ~2s on Windows, so the direct lane may refill
+    # before the second dead lane is ever tried.)
+    assert any(lane.benched_until > 0 for lane in dead)
+    assert not any(lane.busy for lane in pool.lanes)
+
+
+def test_a_request_that_may_have_reached_discogs_is_not_resent(dp):
+    import requests
+    from urllib3.exceptions import NewConnectionError, ProtocolError
+
+    assert dp._never_sent(requests.exceptions.ProxyError("proxy down"))
+    assert dp._never_sent(requests.exceptions.ConnectTimeout("no handshake"))
+    refused = requests.exceptions.ConnectionError(
+        type("E", (), {"reason": NewConnectionError(None, "refused")})())
+    assert dp._never_sent(refused)
+    assert not dp._never_sent(requests.exceptions.ReadTimeout("sent, no answer"))
+    assert not dp._never_sent(requests.exceptions.ConnectionError(
+        ProtocolError("connection reset mid-response")))
+
+
 def test_a_shorter_retry_after_never_cuts_a_park_short(dp):
     clock = FakeClock()
     pool = _pool(dp, clock, n=1, limit=60)

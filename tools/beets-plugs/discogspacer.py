@@ -29,7 +29,10 @@ whose budget allows it soonest. Lanes also keep their connection alive, where
 discogs_client opens a new TLS connection per request. Discogs' second limiter,
 keyed on IP and User-Agent, answers 429 with Retry-After and no ratelimit
 headers, and has been seen across every exit at once: that parks every lane
-until it expires (at most 15 minutes).
+until it expires (at most 15 minutes). A lane that cannot connect (the rotator
+down, a dead exit) never reached Discogs, so the request is sent again on
+another lane and that lane sits out for a minute; without this a rotator outage
+would silently drop Discogs candidates.
 
 Config (optional):
 
@@ -44,7 +47,10 @@ import bisect
 import threading
 import time
 
+from beets import logging
 from beets.plugins import BeetsPlugin
+
+_log = logging.getLogger("beets")
 
 WINDOW = 60.0
 DEFAULT_LIMIT = 60  # Discogs' authenticated limit, until a response says otherwise
@@ -169,6 +175,7 @@ class Lane:
         self.session = session
         self.pacer = pacer
         self.busy = False
+        self.benched_until = 0.0  # set when it could not connect (bench())
 
 
 class LanePool:
@@ -187,18 +194,22 @@ class LanePool:
         self._cond = threading.Condition()
         self.parked_until = 0.0
 
-    def borrow(self):
+    def borrow(self, avoid=()):
         """Block until a lane may send. Returns (lane, slot); give both back to
-        give_back()."""
+        give_back(). Lanes in `avoid`, and benched lanes, are used only when no
+        other lane is left."""
         while True:
             with self._cond:
                 now = self._clock()
                 any_busy = any(lane.busy for lane in self.lanes)
+                fresh = [lane for lane in self.lanes if lane not in avoid]
+                usable = ([lane for lane in fresh if lane.benched_until <= now]
+                          or fresh or self.lanes)
                 if self.parked_until > now:
                     wait = self.parked_until - now
                 else:
                     soonest = None
-                    for lane in self.lanes:
+                    for lane in usable:
                         if lane.busy:
                             continue
                         slot, free_at, _ = lane.pacer.try_acquire()
@@ -230,6 +241,12 @@ class LanePool:
             lane.busy = False
             self._cond.notify()
 
+    def bench(self, lane, seconds):
+        """Take `lane` out of use for `seconds` (it could not connect)."""
+        with self._cond:
+            lane.benched_until = self._clock() + seconds
+            self._cond.notify_all()
+
     def park(self, seconds):
         """Hold every lane for `seconds` from now. Only ever extends a park."""
         with self._cond:
@@ -237,6 +254,21 @@ class LanePool:
 
 
 MAX_PARK = 900.0
+# How long a lane that could not connect (proxy down, exit dead) sits out.
+BENCH = 60.0
+
+
+def _never_sent(exc):
+    """True when the request failed before reaching Discogs (the proxy or the
+    connection could not be set up), so sending it again can't double it."""
+    import requests
+    from urllib3.exceptions import NewConnectionError
+
+    if isinstance(exc, (requests.exceptions.ProxyError, requests.exceptions.ConnectTimeout)):
+        return True
+    if isinstance(exc, requests.exceptions.ConnectionError) and exc.args:
+        return isinstance(getattr(exc.args[0], "reason", None), NewConnectionError)
+    return False
 
 
 def _retry_after(headers):
@@ -285,14 +317,28 @@ def install_lanes(proxy, lanes, direct=True, headroom=2, user_agent=""):
     def request(method, url, **kwargs):
         if user_agent:
             kwargs["headers"] = {**(kwargs.get("headers") or {}), "User-Agent": user_agent}
-        lane, slot = pool.borrow()
-        response = None
-        try:
-            response = lane.session.request(method=method, url=url, **kwargs)
-            return response
-        finally:
-            # A request that failed may still have reached Discogs: settle it.
-            pool.give_back(lane, slot, response)
+        tried = []
+        while True:
+            lane, slot = pool.borrow(avoid=tried)
+            response = None
+            try:
+                response = lane.session.request(method=method, url=url, **kwargs)
+                return response
+            except Exception as exc:
+                # A lane that can't connect (rotator down, dead exit) never
+                # reached Discogs: bench it and send on another lane, once per
+                # lane, rather than lose the candidate.
+                if not _never_sent(exc) or len(tried) + 1 >= len(pool.lanes):
+                    raise
+                pool.bench(lane, BENCH)
+                tried.append(lane)
+                # The exception text carries the URL and so the token: name only.
+                _log.warning("discogspacer: Discogs lane {} could not connect ({}); "
+                             "benched for {:.0f}s, retrying on another lane",
+                             lane.name, type(exc).__name__, BENCH)
+            finally:
+                # A request that failed may still have reached Discogs: settle it.
+                pool.give_back(lane, slot, response)
 
     request.pool = pool
     fetchers.request = request
