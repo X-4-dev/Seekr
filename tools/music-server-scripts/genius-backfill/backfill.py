@@ -3,6 +3,7 @@
 # backfill.py - the database side of the Genius lyrics backfill (see README.md).
 #
 # Usage: backfill.py snapshot --library PROD_DB --out SNAPSHOT_DB [--replace]
+#                             [--no-wal]
 #        backfill.py preflight --overlay OVERLAY --library PROD_DB
 #        backfill.py merge --snapshot SNAPSHOT_DB --library PROD_DB
 #                          [--backend genius ...] [--report TSV]
@@ -13,7 +14,9 @@
 #              read transaction, so the copy is consistent even while beets
 #              writes, and production is never locked (WAL readers block no
 #              writer). The copy's highest item id and the time go to
-#              SNAPSHOT_DB.info.
+#              SNAPSHOT_DB.info. --no-wal leaves the copy in rollback-journal
+#              mode: one self-contained file to carry to another host (the
+#              export of a run's snapshot).
 #   preflight  load the beets config the run would use (the user's config plus
 #              OVERLAY, as `beet -c OVERLAY` does) and refuse (exit 1) unless
 #              it points at a snapshot rather than PROD_DB, never writes tags
@@ -102,7 +105,7 @@ def check_schema(conn, what):
 
 # --- snapshot ----------------------------------------------------------------
 
-def snapshot(library, out, replace=False):
+def snapshot(library, out, replace=False, wal=True):
     if same_file(library, out):
         raise Refused("the snapshot cannot be the production library")
     if os.path.exists(out) and not replace:
@@ -129,9 +132,10 @@ def snapshot(library, out, replace=False):
         missing = copy.execute(
             "SELECT COUNT(*) FROM items WHERE lyrics IS NULL OR lyrics = ''"
         ).fetchone()[0]
-        # beets opens it in WAL mode itself; set it now so the first `beet`
-        # does not need an exclusive moment for the switch.
-        copy.execute("PRAGMA journal_mode = WAL")
+        if wal:
+            # beets opens it in WAL mode itself; set it now so the first
+            # `beet` does not need an exclusive moment for the switch.
+            copy.execute("PRAGMA journal_mode = WAL")
     finally:
         copy.close()
     for stale in (out + "-wal", out + "-shm"):
@@ -161,10 +165,13 @@ def preflight(overlay, library):
         from beets import config
     except ImportError:
         raise Refused("preflight needs beets: run it with the beets venv's python")
+    # Fresh, as `beet` starts: sources an earlier read left would sit above
+    # the user's config (confuse adds a re-read config at the bottom).
+    config.clear()
     config.read()
     config.set_file(overlay)
     run_lib = config["library"].as_filename()
-    problems = []
+    problems = missing_dependencies()
     if same_file(run_lib, library):
         problems.append(f"library is the production library ({run_lib})")
     elif not os.path.isfile(run_lib):
@@ -174,6 +181,7 @@ def preflight(overlay, library):
     plugins = config["plugins"].as_str_seq()
     if "lyrics" not in plugins:
         problems.append("plugins does not list lyrics")
+    problems += fork_problems(config["pluginpath"].as_str_seq())
     lyr = config["lyrics"]
     sources = lyr["sources"].as_str_seq() if lyr["sources"].exists() else []
     if sources != ["genius"]:
@@ -204,6 +212,48 @@ def preflight(overlay, library):
     if problems:
         raise Refused("; ".join(problems))
     print("preflight: OK")
+
+
+def missing_dependencies():
+    """What this interpreter lacks to run the fork's Genius source. Without
+    lyricsgenius the fork still starts, but logs every track `failed` -
+    on a freshly built host the whole library in minutes."""
+    import importlib.util
+
+    import beets
+
+    problems = []
+    if tuple(int(p) for p in beets.__version__.split(".")[:2]) < (2, 13):
+        problems.append(
+            f"beets {beets.__version__}: the lyrics fork needs >= 2.13"
+            " (the music server runs 2.14.1)"
+        )
+    for module, package in (("lyricsgenius", "lyricsgenius"),
+                            ("bs4", "beautifulsoup4"),
+                            ("requests", "requests")):
+        if importlib.util.find_spec(module) is None:
+            problems.append(f"{package} is not installed in this venv")
+    return problems
+
+
+def fork_problems(pluginpath):
+    """Whether `beet` will load the lyrics fork, new enough for this run.
+    A pluginpath without lyrics.py (a config copied from another host) loads
+    beets' bundled plugin instead, which lacks the run's options."""
+    for directory in pluginpath:
+        fork = os.path.join(os.path.expanduser(directory), "lyrics.py")
+        if os.path.isfile(fork):
+            with open(fork, encoding="utf-8") as fh:
+                if "def paused_for" not in fh.read():
+                    return [
+                        f"{fork} predates the Genius pause wait: deploy"
+                        " tools/beets-plugs/lyrics.py there"
+                    ]
+            return []
+    return [
+        f"no lyrics.py in pluginpath {list(pluginpath)}: beets would load its"
+        " bundled lyrics plugin, not the fork"
+    ]
 
 
 def mask(url):
@@ -411,6 +461,7 @@ def main(argv=None):
     s.add_argument("--library", required=True)
     s.add_argument("--out", required=True)
     s.add_argument("--replace", action="store_true")
+    s.add_argument("--no-wal", dest="wal", action="store_false")
     p = sub.add_parser("preflight")
     p.add_argument("--overlay", required=True)
     p.add_argument("--library", required=True)
@@ -427,7 +478,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.cmd == "snapshot":
-            snapshot(args.library, args.out, args.replace)
+            snapshot(args.library, args.out, args.replace, args.wal)
         elif args.cmd == "preflight":
             preflight(args.overlay, args.library)
         elif args.cmd == "owed":

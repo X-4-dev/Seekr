@@ -9,7 +9,10 @@
 #        sudo genius-backfill.sh stop
 #             stop it; it commits what it found first (SIGINT)
 #             genius-backfill.sh status
-#        sudo genius-backfill.sh merge [--apply]
+#        sudo genius-backfill.sh export
+#             a consistent copy of the snapshot, safe while the run goes on,
+#             to take to the music server (README "Running on another server")
+#        sudo genius-backfill.sh merge [--snapshot FILE] [--apply]
 #             copy what the run found into library.db (dry run without --apply)
 #        sudo genius-backfill.sh write
 #             write the merged lyrics from library.db to the files' tags
@@ -18,16 +21,25 @@
 # so they never run beside an autotag run and no autotag run starts beside
 # them: merge holds it for the whole merge (minutes), write for one batch of
 # items at a time, so a waiting import gets in between batches.
+#
+# Settings: /etc/default/genius-backfill, when present, may set GB_USER,
+# GB_GROUP, GB_HOME, GB_BEETS_DIR, GB_VENV, GB_PROD_DB and GENIUS_BACKFILL_DIR;
+# the defaults are the music server's.
 
 set -euo pipefail
 
-MUSIC_USER="debian"
-MUSIC_GROUP="debian"
-MUSIC_HOME="/home/debian"
-BEETS_DIR="$MUSIC_HOME/beets"
-PYTHON="$BEETS_DIR/venv/bin/python"
-BEET="$BEETS_DIR/venv/bin/beet"
-PROD_DB="$BEETS_DIR/library.db"
+if [[ -r /etc/default/genius-backfill ]]; then
+    # shellcheck source=/dev/null
+    . /etc/default/genius-backfill
+fi
+MUSIC_USER="${GB_USER:-debian}"
+MUSIC_GROUP="${GB_GROUP:-$MUSIC_USER}"
+MUSIC_HOME="${GB_HOME:-/home/$MUSIC_USER}"
+BEETS_DIR="${GB_BEETS_DIR:-$MUSIC_HOME/beets}"
+VENV="${GB_VENV:-$BEETS_DIR/venv}"
+PYTHON="$VENV/bin/python"
+BEET="$VENV/bin/beet"
+PROD_DB="${GB_PROD_DB:-$BEETS_DIR/library.db}"
 
 WORK="${GENIUS_BACKFILL_DIR:-$BEETS_DIR/genius-backfill}"
 SNAPSHOT="$WORK/library-snapshot.db"
@@ -51,7 +63,7 @@ fi
 AUTOTAG_LOCK="${AUTOTAG_LOCK_FILE:-/run/lock/autotag.lock}"
 LYRICS_GATE="${LYRICS_GATE:-/home/debian/import_tracks/scripts/lyrics-gate.py}"
 
-usage() { sed -n '3,20p' "$0" | sed 's/^# \?//'; }
+usage() { sed -n '3,27p' "$0" | sed 's/^# \?//'; }
 die() { echo "genius-backfill: $*" >&2; exit 1; }
 need_root() { (( EUID == 0 )) || die "needs root - run it with sudo"; }
 running() { systemctl is-active -q "$UNIT"; }
@@ -86,8 +98,10 @@ cmd_start() {
     running && die "already running - see: $0 status"
     [[ -f "$SNAPSHOT" ]] || die "no snapshot yet - run: $0 snapshot"
     if [[ ! -f "$OVERLAY" ]]; then
-        install -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0644 \
-            "$SCRIPT_DIR/overlay.yaml" "$OVERLAY"
+        # The shipped overlay names the music server's snapshot path; point it
+        # at this host's.
+        sed "s|^library: .*|library: $SNAPSHOT|" "$SCRIPT_DIR/overlay.yaml" |
+            install -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0644 /dev/stdin "$OVERLAY"
         die "installed $OVERLAY - choose the exit (README \"Choosing the exit\"), then start again"
     fi
     as_music_user "$PYTHON" "$BACKFILL" preflight --overlay "$OVERLAY" \
@@ -146,21 +160,40 @@ cmd_status() {
     fi
 }
 
+cmd_export() {
+    need_root
+    [[ -f "$SNAPSHOT" ]] || die "no snapshot here"
+    local out
+    out="$WORK/export-$(date +%Y%m%d-%H%M%S).db"
+    # One read transaction: consistent even while the run commits. A single
+    # file (no -wal/-shm) to copy.
+    as_music_user "$PYTHON" "$BACKFILL" snapshot --library "$SNAPSHOT" \
+        --out "$out" --no-wal
+    echo "Copy $out to the music server and run there:"
+    echo "  sudo genius-backfill.sh merge --snapshot <copied file> [--apply]"
+}
+
 cmd_merge() {
     need_root
-    [[ -f "$SNAPSHOT" ]] || die "no snapshot - nothing to merge"
-    local apply=() report
-    if [[ "${1:-}" == "--apply" ]]; then
-        apply=(--apply --ids-out "$OWED_FILE")
+    local apply=() report from="$SNAPSHOT"
+    while (( $# )); do
+        case "$1" in
+            --apply) apply=(--apply --ids-out "$OWED_FILE") ;;
+            --snapshot) from="${2:?--snapshot needs a file}"; shift ;;
+            *) die "unknown option $1" ;;
+        esac
+        shift
+    done
+    [[ -f "$from" ]] || die "no snapshot at $from - nothing to merge"
+    make_work_dir
+    if (( ${#apply[@]} )); then
         take_autotag_lock
         # Committed batches are readable while the run goes on, so a merge
         # does not need it stopped: what it has not committed yet is merged
         # next time.
-    elif [[ -n "${1:-}" ]]; then
-        die "unknown option $1"
     fi
     report="$WORK/merge-$(date +%Y%m%d-%H%M%S).tsv"
-    as_music_user "$PYTHON" "$BACKFILL" merge --snapshot "$SNAPSHOT" \
+    as_music_user "$PYTHON" "$BACKFILL" merge --snapshot "$from" \
         --library "$PROD_DB" --report "$report" "${apply[@]}"
     echo "Per-item report: $report"
     [[ ${#apply[@]} -gt 0 ]] && echo "Next: $0 write"
@@ -215,6 +248,7 @@ case "${1:-}" in
     start)    cmd_start ;;
     stop)     cmd_stop ;;
     status)   cmd_status ;;
+    export)   cmd_export ;;
     merge)    shift; cmd_merge "$@" ;;
     write)    cmd_write ;;
     *)        usage; exit 2 ;;

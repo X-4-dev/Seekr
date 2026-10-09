@@ -19,11 +19,11 @@ never overlap an import, and no import starts while they hold it.
 
 | File | What it is |
 |---|---|
-| `genius-backfill.sh` | The commands: `snapshot`, `start`, `stop`, `status`, `merge [--apply]`, `write`. Run as root. |
-| `backfill.py` | The database side: the snapshot (`VACUUM INTO`), the start preflight, the merge, and the still-owed check. |
+| `genius-backfill.sh` | The commands: `snapshot`, `start`, `stop`, `status`, `export`, `merge [--snapshot FILE] [--apply]`, `write`. Run as root. |
+| `backfill.py` | The database side: the snapshot and export (`VACUUM INTO`), the start preflight, the merge, and the still-owed check. |
 | `overlay.yaml` | The run's beets config, layered over the normal one with `beet -c`. |
 | `probe-genius-exit.py` | Checks whether Genius serves lyrics through a given exit (proxy) before you use it. |
-| `test-drive/` | `run.sh`: a debian:12 container drive of every command, against real beets and silent MP3s (33 checks). |
+| `test-drive/` | `run.sh`: a debian:12 container drive of every command, against real beets and silent MP3s. The run happens on a second "host" with its own user, venv and paths (36 checks). |
 
 The unit tests are in `tests/test_genius_backfill.py`. They cover the snapshot, the
 merge rules, the preflight and the write step's hand-off to the lyrics fork.
@@ -44,6 +44,71 @@ merge rules, the preflight and the write step's hand-off to the lyrics fork.
 4. `sudo genius-backfill.sh start` the first time installs
    `genius-backfill/overlay.yaml` and stops. Choose the exit (below), then
    `start` again.
+
+## Running on another server
+
+The run needs no audio files and no other plugins, only the snapshot and the
+lyrics fork. So it can run on any Linux host with systemd, for example one
+whose IP Genius serves. `snapshot`, `merge` and `write` stay on the music
+server. `start`, `stop`, `status` and `export` run on the other host.
+
+**On the run host (once):**
+
+1. **User and settings.** Create a user, and put its settings in
+   `/etc/default/genius-backfill`. Anything not set keeps the music server's value.
+
+       GB_USER=lyrics                 # GB_GROUP defaults to the same name
+       GB_HOME=/srv/lyrics            # GB_BEETS_DIR defaults to $GB_HOME/beets
+       # GB_VENV=/srv/lyrics/beets/venv
+2. **Venv.** Create it with the same versions as the music server. Compare with
+   `pip freeze` there; at minimum `beets==2.14.1 lyricsgenius beautifulsoup4
+   requests`, plus `langdetect` if the server has it (it sets `lyrics_language`).
+3. **Fork.** Copy `tools/beets-plugs/lyrics.py` into the venv user's plugins
+   directory, e.g. `$GB_BEETS_DIR/plugins/`.
+4. **Beets config.** Copy the music server's config to
+   `$GB_HOME/.config/beets/config.yaml` and **change its paths**: `pluginpath`
+   (where you put the fork) and `lyrics.genius_api_keys_file` (copy the keys
+   file too). `library`, `directory` and the other plugins don't matter: the
+   overlay replaces them and the run touches no files.
+5. Copy this directory anywhere, e.g. `/srv/lyrics/scripts/genius-backfill/`.
+
+**Start:**
+
+1. On the music server: `sudo genius-backfill.sh snapshot`.
+2. Copy `genius-backfill/library-snapshot.db` (+ `.info`) to the run host's
+   `$GB_BEETS_DIR/genius-backfill/`, owned by the run user. It is one file:
+   the snapshot leaves no `-wal` behind.
+3. On the run host: `sudo genius-backfill.sh start`. It installs the overlay
+   pointed at that host's snapshot path, then stops so you can set the exit.
+   For a single IP that passes the challenge, used directly: `proxy: ''`,
+   `threads: 1`, `genius_min_interval: 1.0`. Then run `start` again.
+
+The preflight refuses to start if:
+
+- `lyricsgenius` is missing. The fork would otherwise log every track `failed`
+  in minutes.
+- `pluginpath` holds no `lyrics.py`, or an older one without the pause wait.
+  beets would otherwise load its bundled lyrics plugin.
+
+It also refuses a config that points at a production library, writes tags, or
+asks a source other than Genius.
+
+**Bringing results back, as often as you like, mid-run too:**
+
+    run host:      sudo genius-backfill.sh export      # prints the file it wrote
+    (copy that file to the music server)
+    music server:  sudo genius-backfill.sh merge --snapshot /path/to/export-....db
+                   sudo genius-backfill.sh merge --snapshot /path/to/export-....db --apply
+                   sudo genius-backfill.sh write
+
+An export is a consistent copy taken in one read transaction, so the run keeps
+going. It is a single self-contained file. Each export holds everything found so
+far, and merging an older one again is harmless (`already`/`owed`).
+
+**Follow-up pass** for tracks imported since: take a new snapshot on the music
+server after merging the last export. Then on the run host, `stop`, replace
+`library-snapshot.db` with the new one, and `start`. Keep the run host's
+`skips-genius.txt`: item ids are the same on both sides.
 
 ## Choosing the exit
 

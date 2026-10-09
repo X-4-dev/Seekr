@@ -118,6 +118,23 @@ class TestSnapshot:
         backfill.snapshot(prod.path, str(out), replace=True)
         assert lyrics_of(out, 1) == ""
 
+    def test_an_export_is_one_self_contained_file(self, backfill, prod,
+                                                  tmp_path):
+        # The run's snapshot, exported mid-run to take to the music server.
+        add(prod, "a")
+        snap = take(backfill, prod, tmp_path)
+        found_by_genius(snap, 1, "found")
+        out = tmp_path / "export.db"
+        backfill.snapshot(str(snap), str(out), wal=False)
+        conn = sqlite3.connect(out)
+        try:
+            assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        finally:
+            conn.close()
+        assert not (tmp_path / "export.db-wal").exists()
+        assert backfill.merge(str(out), prod.path, ["genius"],
+                              apply=True)["merged"] == 1
+
     def test_refuses_the_production_file_as_target(self, backfill, prod):
         with pytest.raises(backfill.Refused, match="production"):
             backfill.snapshot(prod.path, prod.path, replace=True)
@@ -261,8 +278,12 @@ class TestPreflight:
         d.mkdir()
         keys = tmp_path / "keys.txt"
         keys.write_text("k\n")
+        plugdir = tmp_path / "plugins"
+        plugdir.mkdir()
+        shutil.copy(FORK, plugdir / "lyrics.py")
         (d / "config.yaml").write_text(
             f"library: {tmp_path / 'library.db'}\n"
+            f"pluginpath: [{plugdir}]\n"
             "plugins: lyrics zero\n"
             "import:\n    write: yes\n"
             f"lyrics:\n    genius_api_keys_file: {keys}\n"
@@ -304,6 +325,33 @@ class TestPreflight:
         with pytest.raises(backfill.Refused, match=why):
             backfill.preflight(self.overlay(tmp_path, text),
                                str(tmp_path / "library.db"))
+
+    def test_refuses_a_missing_dependency(self, backfill, beetsdir, tmp_path,
+                                          monkeypatch):
+        # Without lyricsgenius the fork logs every track failed, fast.
+        import importlib.util
+        real = importlib.util.find_spec
+        monkeypatch.setattr(
+            importlib.util, "find_spec",
+            lambda name, *a: None if name == "lyricsgenius" else real(name, *a))
+        ov = self.overlay(tmp_path, self.GOOD.format(snap=tmp_path / "snap.db"))
+        with pytest.raises(backfill.Refused, match="lyricsgenius"):
+            backfill.preflight(ov, str(tmp_path / "library.db"))
+
+    @pytest.mark.parametrize("fork, why", [
+        (None, "bundled lyrics plugin"),
+        ("def fetch(): pass\n", "predates the Genius pause wait"),
+    ])
+    def test_refuses_without_the_current_fork(self, backfill, beetsdir,
+                                              tmp_path, fork, why):
+        target = tmp_path / "plugins" / "lyrics.py"
+        if fork is None:
+            target.unlink()
+        else:
+            target.write_text(fork)
+        ov = self.overlay(tmp_path, self.GOOD.format(snap=tmp_path / "snap.db"))
+        with pytest.raises(backfill.Refused, match=why):
+            backfill.preflight(ov, str(tmp_path / "library.db"))
 
     def test_the_shipped_overlay_file_is_well_formed(self, backfill, beetsdir,
                                                      tmp_path):

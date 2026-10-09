@@ -10,6 +10,7 @@
 # off and Genius is the only source.
 
 # The snapshot taken by `genius-backfill.sh snapshot`, never library.db.
+# `start` rewrites this line to the host's own snapshot path on install.
 library: /home/debian/beets/genius-backfill/library-snapshot.db
 
 # The lyrics fork only. The production list adds import-time plugins, and
@@ -38,5 +39,6 @@ lyrics:
     # and a track takes ~2 (search + lyrics page).
     #   rotator (~3 of 13 exits pass the challenge): threads 3, interval 1.0
     #   one dedicated IP: threads 1, interval 1.0; two: threads 2, interval 1.0
+#   (a host whose own IP passes, proxy '': threads 1, interval 1.0)
     threads: 3
     genius_min_interval: 1.0
