@@ -21,9 +21,10 @@ if args[0] == "import":
         for f in sorted(files):
             if f.endswith(".mp3"):
                 artist = os.path.basename(root)
+                # beets 2.x stores paths relative to `directory`.
                 con.execute(
                     "INSERT INTO items (path, added, lyrics) VALUES (?,?,'')",
-                    (f"/mnt/data/music/{artist}/X/{f}", now))
+                    (f"{artist}/X/{f}".encode(), now))
                 os.remove(os.path.join(root, f))
     con.commit()
     os.makedirs("/mnt/data/music/" + artist, exist_ok=True)
