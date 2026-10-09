@@ -1,21 +1,22 @@
-# Genius lyrics backfill: the config the long run uses (README.md).
+# Lyrics backfill: the config the long run uses (README.md).
 #
-# Installed as /home/debian/beets/genius-backfill/overlay.yaml. `beet -c` reads
-# it over the normal beets config, so only what differs is here. The run's
-# skip file, item log and error log are passed on the command line by
-# genius-backfill.sh, so the production ones are never touched.
+# Installed as <work dir>/overlay.yaml. `beet -c` reads it over the normal beets
+# config, so only what differs is here. The run's skip file, item log and
+# error log are passed on the command line by genius-backfill.sh, so the
+# production ones are never touched.
 #
 # `genius-backfill.sh start` runs `backfill.py preflight` first, which refuses
 # to start unless `library` is not the production library, import.write is
-# off and Genius is the only source.
+# off, the sources are lrcmux and/or Genius (in that order), and with both,
+# wait_for_every_source is on.
 
 # The snapshot taken by `genius-backfill.sh snapshot`, never library.db.
 # `start` rewrites this line to the host's own snapshot path on install.
 library: /home/debian/beets/genius-backfill/library-snapshot.db
 
 # The lyrics fork only. The production list adds import-time plugins, and
-# beettiming would log every Genius request of the run into the production
-# profile file.
+# beettiming would log every request of the run into the production profile
+# file.
 plugins: lyrics
 
 import:
@@ -25,11 +26,24 @@ import:
 
 lyrics:
     auto: no
-    sources: [genius]
-    # Which IP Genius sees - see README "Choosing the exit". One of:
+    # The import asks only the local LRCLIB mirror; this run asks the rest:
+    # lrcmux first, then Genius for what lrcmux has not.
+    sources: [lrcmux, genius]
+    # lrcmux's KuGou upstream sometimes returns a song's lyrics for an
+    # instrumental (measured 2026-10-01: 26 of 2,030 tracks). LRCLIB flags
+    # instrumentals, but tracks the mirror does not know reach lrcmux
+    # unflagged. To leave KuGou out:
+    # lrcmux:
+    #     sources: ["!kugou"]
+    # While either source is paused or cooling down (a Genius Cloudflare pause:
+    # 10 minutes; a ban: an hour), wait. Without it the run keeps asking
+    # lrcmux alone and logs every track lrcmux misses `failed`.
+    wait_for_every_source: yes
+    # Which IP the sources see - see README "Choosing the exit". `proxy` is for
+    # every source; Genius uses it too, as genius_proxy is empty. One of:
     #   the rotator (the production setting): http://100.64.10.14:3128
     #   a dedicated exit, e.g. tinyproxy on a VPS: http://<host>:<port>
-    #   '' (empty): direct, from the music server's own IP
+    #   '' (empty): direct, from this host's own IP
     # Check an exit first with `probe-genius-exit.py`.
     proxy: http://100.64.10.14:3128
     # Keep empty: the fork asks Genius through genius_proxy before proxy, so
@@ -37,9 +51,10 @@ lyrics:
     genius_proxy: ''
     # Pace. Cloudflare bans an IP for an hour (1015) at a burst of ~20 req/s;
     # ~1 req/s per exit IP is safe (measured 2026-09-19). Each thread holds
-    # one connection and waits genius_min_interval between its requests, so
-    # the whole run makes at most threads / genius_min_interval requests/s,
-    # and a track takes ~2 (search + lyrics page).
+    # one connection and waits genius_min_interval between its Genius
+    # requests, so the run makes at most threads / genius_min_interval Genius
+    # requests/s, and a track lrcmux misses takes ~2 (search + lyrics page).
+    # lrcmux is not paced: one request per track per thread.
     #   rotator (~3 of 13 exits pass the challenge): threads 3, interval 1.0
     #   one dedicated IP: threads 1, interval 1.0; two: threads 2, interval 1.0
     #   (a host whose own IP passes, proxy '': threads 1, interval 1.0)

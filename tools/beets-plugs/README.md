@@ -41,7 +41,13 @@ Every beets plugin in the repo lives here, for two deploy targets:
   `not_found`), and on the threaded path commits about once a second rather
   than once per track. While every source is cooling down, or has paused itself
   (Genius after a Cloudflare streak or ban), `beet lyrics` waits instead of
-  failing items; imports never wait. It shadows the bundled plugin, so it must be in
+  failing items; imports never wait. `--missing-only` (or `lyrics.missing_only`)
+  keeps a query to the matched items without lyrics (with `-w`, also those owing
+  a tag write), as a run with no query selects; without it, every matched item
+  with lyrics is logged `present`. `wait_for_every_source: yes` makes `beet lyrics`
+  wait while ANY source is cooling down or paused, not only while all are (the
+  backfill's lrcmux + Genius: during a Genius pause lrcmux alone would otherwise
+  fail every track it misses). It shadows the bundled plugin, so it must be in
   `pluginpath`. Tests: `tests/test_beets_lyrics.py` (run with the repo `.venv`).
   The Genius-only backfill that relies on that wait is
   `tools/music-server-scripts/genius-backfill/`.
