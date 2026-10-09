@@ -96,12 +96,9 @@ lyrics:
     sources: [lrclib]
     synced: no
     keep_synced: no
-    genius_api_keys_file: /home/debian/beets/genius_keys.txt
     log_file: /home/debian/beets/lyrics.tsv
     error_log: /home/debian/beets/error-lyrics.log
     skip_file: /home/debian/beets/skips-lyrics.txt
-    proxy: http://100.64.10.14:3128
-#    no_proxy: [lrclib.net]
     threads: 4
     lrclib:
         url: http://127.0.0.1:3300/api   # local mirror, /srv/lrclib (2026-10-06)
@@ -127,14 +124,19 @@ embedart:
 discard_weak:
     enabled: yes
     sources: [/mnt/data/uploaded_music]
-    dest: /mnt/data/discarded
+    # 2026-10-09 user decision: every miss is DELETED (dest empty), except
+    # no-candidate albums, which stay in the inbox. Duplicates are not seen by
+    # discard_weak (beets resolves them after import_task_choice) and stay too.
+    dest: ''
     log: /home/debian/beets/discarded.log
-    track_count: discard    # see above; revisit after the dry run
-    no_candidates: park     # keep: an MB mirror outage would discard a whole run
-    max_distance: 0.71      # never measured; the server's strong_rec_thresh is 0.2
+    track_count: discard
+    no_candidates: park     # keep: an MB mirror outage would delete a whole run
+    max_distance: 0.0       # any skipped album with a candidate is discarded
     dry_run: no
-    path_check: yes         # see "The path check": depends on folder names
-    path_check_dry_run: no  # keep until the would-path_mismatch lines look right
+    # Off: with max_distance 0 it could only add `spare`, which keeps an album
+    # whose folder names one of its candidates - exactly the misses to delete.
+    path_check: no
+    path_check_dry_run: no
     path_min_similarity: 0.8
     relabel_import_log: yes
 

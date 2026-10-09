@@ -86,10 +86,11 @@ music server. `start`, `stop`, `status` and `export` run on the other host.
 3. **Fork.** Copy `tools/beets-plugs/lyrics.py` into the venv user's plugins
    directory, e.g. `$GB_BEETS_DIR/plugins/`.
 4. **Beets config.** Copy the music server's config to
-   `$GB_HOME/.config/beets/config.yaml` and **change its paths**: `pluginpath`
-   (where you put the fork) and `lyrics.genius_api_keys_file` (copy the keys
-   file too). `library`, `directory`, the import's `lyrics.sources` and the other
-   plugins don't matter: the overlay replaces them and the run touches no files.
+   `$GB_HOME/.config/beets/config.yaml`, **change** `pluginpath` (where you put
+   the fork) and **add** `lyrics.genius_api_keys_file` (copy the keys file too;
+   the server's config no longer names one). `library`, `directory`, the
+   import's `lyrics.sources` and the other plugins don't matter: the overlay
+   replaces them and the run touches no files.
 5. Copy this directory anywhere, e.g. `/srv/lyrics/scripts/genius-backfill/`.
 
 **Start:**
