@@ -54,7 +54,43 @@ SEEDS = {
     "multidisc": [
         ("The Beatles", "The Beatles"), ("Pink Floyd", "The Wall"),
     ],
+    # fastart: spelt differently on iTunes ("&", "+", EP, punctuation), where
+    # fetchart's exact test missed and it took iTunes' first result.
+    "artnames": [
+        ("Simon & Garfunkel", "Bridge Over Troubled Water"), ("Bon Iver", "Blood Bank"),
+        ("Florence + the Machine", "Lungs"), ("The xx", "xx"),
+        ("Arctic Monkeys", "Who the Fuck Are Arctic Monkeys?"),
+        ("Earth, Wind & Fire", "I Am"),
+    ],
+    # fastart: albums from the music server's 2026-10-09 import, where art
+    # coverage depends on the country's own iTunes store and the smaller sources.
+    "intl": [
+        ("Leevi and the Leavings", "Suuteleminen kielletty"), ("Estopa", "Allenrok"),
+        ("Shy’m", "Héros"), ("Louise", "Elbow Beach"), ("Francis Lalanne", "Tendresses"),
+        ("Jeroen van der Boom", "Overal waar ik ga"), ("サニーデイ・サービス", "MUGEN"),
+        ("Алёна Апина", "Лимита"), ("Middle of the Road", "A New Chapter"),
+        ("Lucio Battisti", "Le origini, volume 1"), ("Voice of the Beehive", "Sex & Misery"),
+        ("Laban", "Caught by Surprise"), ("Malika Ayane", "E se poi"),
+        ("Alexia", "Ale & c."),
+    ],
+    # fastart: files carrying a front cover, as Soularr's downloads often do. A
+    # flat colour per album (EMBEDDED_COLOURS), so a run shows whose art it kept.
+    "embedded": [
+        ("Underworld", "Second Toughest in the Infants"), ("Orbital", "Orbital 2"),
+        ("Leftfield", "Leftism"), ("The Chemical Brothers", "Dig Your Own Hole"),
+    ],
 }
+EMBEDDED_COLOURS = [(250, 0, 0), (0, 250, 0), (0, 0, 250), (250, 250, 0)]
+
+
+def cover_png(colour):
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (600, 600), colour).save(buf, "PNG")
+    return buf.getvalue()
 
 
 def get(path, **params):
@@ -160,6 +196,10 @@ def main(out):
                     f.year = int(year)
                 if category == "va":
                     f.comp = True
+                if category == "embedded":
+                    colour = EMBEDDED_COLOURS[seeds.index((artist, album)) % 4]
+                    f.images = [mediafile.Image(cover_png(colour),
+                                                type=mediafile.ImageType.front)]
                 if category == "mbid":
                     f.mb_albumid = rel["id"]
                     f.mb_trackid = t["recording"]["id"]

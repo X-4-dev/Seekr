@@ -133,6 +133,12 @@ Every beets plugin in the repo lives here, for two deploy targets:
   Deezer found no strong match (96% of albums did on the 2026-10-01 imports).
   See [Deploying `discogsfallback`](#deploying-discogsfallback) below.
   Tests: `tests/test_beets_discogsfallback.py`.
+- `fastart.py`: album art fetched alongside the import instead of in front of
+  it (fetchart was 98% busy, the bottleneck), art already embedded in the files
+  used first, iTunes and Last.fm answers taken only when they name this album
+  (fetchart took iTunes' first result whatever it was), and iTunes searches over
+  the rotator's exits. Music server. See [Deploying `fastart`](#deploying-fastart)
+  below. Tests: `tests/test_beets_fastart.py`.
 - `importguard.py`: a stop (SIGTERM/SIGINT) drains `beet import` instead of
   leaving half-imported albums, and `beet importcheck [--repair]` repairs what a
   kill left. Music server. See [Deploying `importguard`](#deploying-importguard)
@@ -758,6 +764,92 @@ exactly as before.
    matches too.
 3. `beet version` lists it. `beet -v import` ends with `Discogs searched for N of
    M albums`; in the beettiming report, Discogs' candidates count drops to N.
+
+## Deploying `fastart`
+
+Run `862e3c48` (2026-10-09, 3,535 albums, 1,692 an hour): fetchart's import stage
+was busy 98% of the wall time, one album at a time, almost all of it waiting on
+HTTP; the file work was at 60%, the lookup at 38%. Some covers were for another
+album: fetchart takes an iTunes result only when artist and album are
+byte-for-byte equal, and otherwise takes iTunes' first result, whatever it is.
+`fastart` changes fetchart's behaviour, not its code (details in the plugin's
+docstring):
+
+1. **Overlapped fetch** (`workers: 8`). The stage hands the album to a pool and
+   returns; the album waits for its art only after its files have moved. Order is
+   kept. A fetch that raises costs that album its art, logged; the import goes on.
+2. **Embedded art first** (`embedded: yes`). A cover already in the first track
+   (Soularr's downloads often carry one) is used without asking anyone, so the
+   cover file matches the embedded art.
+3. **Only covers that fit** (`validate: yes`, `max_distance: 0.15`). iTunes and
+   Last.fm answers count only when artist and album match after normalising (case,
+   punctuation, "&", edition and EP/single suffixes) and, for iTunes, the track
+   count is close. No blind fallback. The album records how its art was found in
+   `art_match`: embedded, release, matched-source, release-group,
+   itunes-validated, lastfm-validated, spotify-id.
+4. **iTunes over lanes** (`itunes_proxy`). Apple answers 429 at ~35-40 searches a
+   minute per IP. Searches go over the rotator's exits plus this IP, 20 a minute
+   each (discogspacer's lanes; a 429 benches only that lane).
+
+5. **Every source that still answers** (`fastart.sources`): Cover Art Archive
+   by release, the matched source's own cover, the **barcode** on Deezer and
+   iTunes, the linked **Discogs** release, iTunes (checked, **store by store**:
+   release country, the names' script, then `itunes_countries`), a checked
+   **Deezer** search, Amazon (by ASIN, on the host that still serves), Last.fm
+   (by MBID, then name; checked), Spotify, Cover Art Archive by release group,
+   a **MusicBrainz search** for albums without a release group, fanart.tv and
+   Wikipedia (whole-name match). Not used: filesystem (Platinum Notes cuts folder
+   art before the music server), albumart.org (down), Google (needs a key).
+6. **Bigger covers** (`prefer_width: 1000`): a fitting cover under 1000px is
+   held while the other sources are asked for a bigger one.
+7. **Batches** (`beet fetchart`, `importcheck --repair`) fetch 8 albums at a
+   time too.
+
+fetchart itself: `minwidth: 300` (the old `midwidth: 400` was a typo, so no
+minimum applied, and Amazon's 1x1 placeholder for an unknown ASIN would pass),
+`enforce_ratio: 5%` (booklet scans are 1-3.5% off square, gatefolds 10%+).
+
+Drive 2026-10-10 (58-album corpus incl. international albums): every album got
+checked art; 50 of 54 at 1000px or more (32 before `prefer_width`, 41 with
+today's setup, some of those wrong).
+
+Also, for every fetchart request:
+- connections are kept alive;
+- a connection error or 5xx is retried twice;
+- a host that fails 3 requests in a row is skipped for 5 minutes
+  (`host_failures`, `host_cooldown`; Cover Art Archive has bad spells);
+- Cover Art Archive is asked for `/release/<mbid>/front-1200` directly
+  (`caa_direct`), not for its image listing first. Both live on archive.org, so
+  this halves the slow requests;
+- a cover resized to `maxwidth` no longer leaves its original download in
+  beets' temp dir.
+
+With beettiming, the report gets an "album art (fastart)" block: `art wait` near
+zero means art no longer holds up the import.
+
+1. Copy `fastart.py` into `/home/debian/beets/plugins`, beside `discogspacer.py`
+   (the lanes come from there; it needn't be in `plugins:` for this).
+2. Add `fastart` to `plugins:` (order does not matter), and the `fetchart:` and
+   `fastart:` blocks from `music-server-beets-config.yml`: sources
+   `coverart: release, cover_art_url, itunes, lastfm, spotify,
+   coverart: releasegroup` (exact by ID first: Cover Art Archive for a
+   MusicBrainz match, Deezer's own cover for a Deezer match),
+   `maxwidth: 1200`, `store_source: yes`, `fastart.itunes_proxy`.
+3. `beet version` lists `fastart`. A fetchart that differs from beets 2.14.1's logs
+   `fastart: not installed, this fetchart differs ...` and fetchart runs as before.
+4. After the next import, `beettiming_report.py` shows the art block, and the
+   import log ends with a `fastart:` line (albums, embedded, iTunes searches,
+   rejections, 429s).
+5. Wrong art since: `beet ls -a art_match:release-group` etc.;
+   `beet ls -a art_source:itunes -f '$albumartist - $album'` to eyeball.
+6. Art after every import: `autotag.sh` runs `importcheck --repair --since-item`
+   after each import, so the import's albums without a cover get every source
+   again. `AUTOTAG_ART_BACKFILL=N` in `/etc/default/autotag` also works through N
+   albums of the existing library without art per run (newest first; ones no
+   source had wait `AUTOTAG_ART_RETRY_DAYS`, default 7). By hand:
+   `beet importcheck --repair --art-backfill 2000`.
+
+Rollback: drop `fastart` from `plugins:`; put the old `sources:` back.
 
 ## Deploying `importguard`
 

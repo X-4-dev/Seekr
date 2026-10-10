@@ -209,6 +209,26 @@ def run_report(run_id, meta, spans, top):
         out.append(stats_row(name, [s["ms"] for s in stage_spans], wall_ms,
                              busy=stage_busy[name]))
 
+    # fastart: art fetched on a pool, waited for by the files stage.
+    art = defaultdict(list)
+    for s in spans:
+        if s["kind"] == "art":
+            art[s["name"]].append(s)
+    if art:
+        out.append("")
+        out.append("   album art (fastart): `wait` is what the files stage spent waiting for it")
+        out.append(HEADER)
+        for name in ("fetch", "wait"):
+            if art.get(name):
+                out.append(stats_row(f"art {name}", [s["ms"] for s in art[name]], wall_ms,
+                                     busy=busy_ms(art[name])))
+        found = defaultdict(int)
+        for s in art.get("fetch", []):
+            found[s.get("error") or s.get("match") or "(no art)"] += 1
+        if found:
+            out.append("   how fetched art was found: " + ", ".join(
+                f"{k} {v}" for k, v in sorted(found.items(), key=lambda kv: -kv[1])))
+
     out.append("")
     out.append("   importer steps")
     out.append(HEADER)

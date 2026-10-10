@@ -30,6 +30,14 @@ AUTOTAG_MAX_WAIT_H=24
 #AUTOTAG_LYRICS_PENDING_FILE=/var/lib/autotag/lyrics-pending-ids
 #AUTOTAG_LYRICS_RETRY_MIN=60
 
+# Album art after each import (importguard's importcheck --repair): 1 = the
+# import's albums without a cover get every source again. ART_BACKFILL also
+# tries that many albums anywhere in the library without art, newest first,
+# each run; one no source had art for waits ART_RETRY_DAYS. 0 = off.
+#AUTOTAG_ART_PASS=1
+#AUTOTAG_ART_BACKFILL=0
+#AUTOTAG_ART_RETRY_DAYS=7
+
 # Exists while Navidrome owes a scan that a run did not get to.
 #AUTOTAG_NAVIDROME_PENDING_FILE=/var/lib/autotag/navidrome-pending
 
