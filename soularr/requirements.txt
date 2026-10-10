@@ -22,9 +22,11 @@ waitress==3.0.2
 # second exists because 2.14 removed ImportTask.cur_album/cur_artist, which the
 # plugin read with getattr() defaults: telemetry would have gone silently blind.
 #
-# Only `discogs` is a real extra; musicbrainz and deezer need nothing beyond
-# beets' own dependencies (listing them as extras only made pip warn).
-beets[discogs]==2.14.1
+# Extras: `discogs`, and `fetchart` + `embedart` (beets/config.yaml embeds the
+# peer's cover), which beets documents as the way to install those plugins'
+# dependencies. musicbrainz and deezer need nothing beyond beets' own
+# dependencies (listing them as extras only made pip warn).
+beets[discogs,fetchart,embedart]==2.14.1
 # beets -> confuse imports typing_extensions unconditionally, and `beet` once
 # failed to start here without it. beets 2.12 and 2.14.1 both list it as a
 # dependency, so the pin now only keeps the image reproducible.
@@ -43,5 +45,6 @@ beautifulsoup4==4.15.0
 mutagen==1.48.1
 # fetchart (beets/config.yaml) measures the cover image Soularr downloads beside
 # an album (minwidth, enforce_ratio, maxwidth) through it. Without an image
-# backend fetchart skips those checks and takes any image as it is.
+# backend fetchart skips those checks and takes any image as it is. The
+# fetchart/embedart extras pull it in too; pinned so the image is reproducible.
 pillow==12.3.0
