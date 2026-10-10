@@ -563,7 +563,9 @@ def test_a_real_import_places_the_right_cover_and_trusts_embedded_art(tmp_path):
         f"beettiming:\n  path: {timing.as_posix()}\n"
         "fetchart:\n  sources: [itunes]\n  fetch_for_asis: yes\n  store_source: yes\n"
         "embedart:\n  auto: yes\n  ifempty: yes\n"
-        "fastart:\n  workers: 4\n"
+        # 0: Album 202's 500px embedded cover is used as it is (see
+        # test_a_real_import_swaps_a_small_embedded_cover_for_a_bigger_one).
+        "fastart:\n  workers: 4\n  prefer_width: 0\n"
         "import:\n  move: yes\n  write: yes\n  quiet: yes\n  autotag: no\n"
         "  resume: no\n  incremental: no\n",
         encoding="utf-8")
@@ -606,6 +608,107 @@ def test_a_real_import_places_the_right_cover_and_trusts_embedded_art(tmp_path):
     assert fetches[0]["thread"].startswith("fastart")
     assert fetches[0]["match"] == "itunes-validated"
     assert len(waits) == 1 and waits[0]["album"].endswith("Album 101")
+
+
+def _big_itunes(album, image):
+    """iTunes search answering `album` with `image`, and serving it."""
+    hits = []
+    base_holder = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            if self.path.startswith("/search"):
+                body = json.dumps({"results": [
+                    {"artistName": "Artist", "collectionName": album, "trackCount": 1,
+                     "artworkUrl100": base_holder["base"] + "/img/big/100x100bb.png"},
+                ]}).encode()
+                ctype = "application/json"
+            else:
+                body, ctype = image, "image/png"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    base_holder["base"] = f"http://127.0.0.1:{server.server_address[1]}"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, base_holder["base"], hits
+
+
+def _import_small_embedded(tmp_path, itunes_album):
+    """A real import of one album carrying a 500px green embedded cover, with
+    iTunes answering `itunes_album` with a 1200px blue one. Returns the cover
+    file, the track's embedded image and art_match."""
+    from PIL import Image
+
+    mediafile = pytest.importorskip("mediafile")
+    fakedir = tmp_path / "fakeplugs"
+    fakedir.mkdir()
+    (fakedir / "pointitunes.py").write_text(POINTITUNES, encoding="utf-8")
+    beetsdir = tmp_path / "beetsdir"
+    beetsdir.mkdir()
+    lib = tmp_path / "lib.db"
+    (beetsdir / "config.yaml").write_text(
+        f"directory: {(tmp_path / 'music').as_posix()}\n"
+        f"library: {lib.as_posix()}\n"
+        f"pluginpath: [{PLUGS.as_posix()}, {fakedir.as_posix()}]\n"
+        "plugins: pointitunes fetchart embedart fastart\n"
+        "fetchart:\n  sources: [itunes]\n  fetch_for_asis: yes\n  store_source: yes\n"
+        "  minwidth: 300\n"
+        "embedart:\n  auto: yes\n  ifempty: yes\n"
+        "fastart:\n  workers: 2\n  prefer_width: 1000\n"
+        "import:\n  move: yes\n  write: yes\n  quiet: yes\n  autotag: no\n"
+        "  resume: no\n  incremental: no\n",
+        encoding="utf-8")
+    stage = tmp_path / "stage"
+    _wav(stage / "Album 303" / "01.wav", album="Album 303",
+         art=_png((500, 500), (0, 200, 0)))
+    server, base, hits = _big_itunes(itunes_album, _png((1200, 1200), (0, 0, 200)))
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "beets", "import", str(stage)],
+            env={**os.environ, "BEETSDIR": str(beetsdir), "PYTHONUTF8": "1",
+                 "ITUNES_BASE": base},
+            capture_output=True, text=True, timeout=180)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result.returncode == 0, result.stderr
+    assert any(p.startswith("/search") for p in hits)  # the small one wasn't final
+
+    with sqlite3.connect(lib) as db:
+        (artpath,) = db.execute("SELECT artpath FROM albums").fetchone()
+        (match,) = db.execute("SELECT value FROM album_attributes "
+                              "WHERE key = 'art_match'").fetchone()
+        (track,) = db.execute("SELECT path FROM items").fetchone()
+    music = tmp_path / "music"
+    cover = Image.open(music / os.fsdecode(artpath)).convert("RGB")
+    images = mediafile.MediaFile(str(music / os.fsdecode(track))).images
+    assert len(images) == 1
+    embedded = Image.open(io.BytesIO(images[0].data)).convert("RGB")
+    return cover, embedded, match
+
+
+def test_a_real_import_swaps_a_small_embedded_cover_for_a_bigger_one(tmp_path):
+    cover, embedded, match = _import_small_embedded(tmp_path, "Album 303")
+    assert match == "itunes-validated"
+    assert cover.size == (1200, 1200) and cover.getpixel((0, 0)) == (0, 0, 200)
+    # In the file too, not the small one embedart's ifempty would have kept.
+    assert embedded.size == (1200, 1200) and embedded.getpixel((0, 0)) == (0, 0, 200)
+
+
+def test_a_real_import_keeps_a_small_embedded_cover_when_nothing_bigger(tmp_path):
+    # iTunes has only another album's cover: nothing fits.
+    cover, embedded, match = _import_small_embedded(tmp_path, "Another Album")
+    assert match == "embedded"
+    assert cover.size == (500, 500) and cover.getpixel((0, 0)) == (0, 200, 0)
+    assert embedded.size == (500, 500) and embedded.getpixel((0, 0)) == (0, 200, 0)
 
 
 def test_a_resized_cover_leaves_no_download_behind(fa, tmp_path):
@@ -996,6 +1099,7 @@ class _SizedSource:
     def get(self, album, plugin, paths):
         for size in self.sizes:
             yield SimpleNamespace(size=size, resized=False, bad=size is None,
+                                  source_name="itunes", match=None,
                                   validate=lambda plugin, s=size: (
                                       __import__("beetsplug.fetchart", fromlist=["x"])
                                       .ImageAction.BAD if s is None else
@@ -1030,3 +1134,124 @@ def test_without_prefer_width_the_first_fitting_cover_wins(fa):
     first, second = _SizedSource([(600, 600)]), _SizedSource([(1200, 1200)])
     fetchart = SimpleNamespace(sources=[first, second])
     assert fa.best_art(fetchart, None, None, prefer_width=0).size == (600, 600)
+
+
+# --- a small embedded cover asks the sources for a bigger one ----------------------
+
+
+class _EmbeddedAlbum(FakeAlbum):
+    def items(self):
+        return [SimpleNamespace(path=b"/x/01.flac")]
+
+    def copy(self):
+        twin = _EmbeddedAlbum(self.album)
+        twin.update(self)
+        return twin
+
+
+class _FailingSource:
+    LOC = "remote"
+    ID = "failing"
+
+    def get(self, album, plugin, paths):
+        raise ConnectionError("down")
+        yield  # a generator, like the real sources
+
+    def cleanup(self, candidate):
+        pass
+
+
+def _embedded(tmp_path, size):
+    from beetsplug.fetchart import MetadataMatch
+    path = tmp_path / "embedded.jpg"
+    path.write_bytes(b"jpeg")
+    return SimpleNamespace(source_name="embedded", match=MetadataMatch.EXACT,
+                           size=size, path=str(path).encode(), resize=lambda plugin: None)
+
+
+def _embedded_overlap(fa, monkeypatch, embedded, sources, prefer_width=1000):
+    monkeypatch.setattr(fa, "embedded_candidate", lambda plugin, items: embedded)
+    fetchart = _fetchart(None)
+    fetchart.sources = sources
+    overlap = fa.Overlap(fetchart, workers=0, embedded=True, validated=True,
+                         prefer_width=prefer_width)
+    overlap.install()
+    overlap.start()
+    return overlap
+
+
+def test_a_small_embedded_cover_is_replaced_by_a_bigger_one(fa, monkeypatch, tmp_path):
+    embedded = _embedded(tmp_path, (600, 600))
+    overlap = _embedded_overlap(fa, monkeypatch, embedded, [_SizedSource([(1200, 1200)])])
+    got = overlap.art_for_album(_EmbeddedAlbum("A"), None)
+    assert got.size == (1200, 1200)
+    assert not os.path.exists(os.fsdecode(embedded.path))  # its temp copy is dropped
+    assert fa._stats["embedded"] == 0 and fa._stats["embedded_replaced"] == 1
+
+
+def test_a_small_embedded_cover_is_kept_when_nothing_bigger_fits(fa, monkeypatch, tmp_path):
+    embedded = _embedded(tmp_path, (600, 600))
+    other = _SizedSource([(500, 500)])
+    overlap = _embedded_overlap(fa, monkeypatch, embedded, [other])
+    assert overlap.art_for_album(_EmbeddedAlbum("A"), None) is embedded
+    assert os.path.exists(os.fsdecode(embedded.path))
+    assert other.cleaned == [(500, 500)]
+    assert fa._stats["embedded"] == 1 and fa._stats["embedded_replaced"] == 0
+    assert fa._stats["no_art"] == 0
+
+
+def test_a_small_embedded_cover_survives_a_failing_source(fa, monkeypatch, tmp_path):
+    embedded = _embedded(tmp_path, (600, 600))
+    overlap = _embedded_overlap(fa, monkeypatch, embedded, [_FailingSource()])
+    assert overlap.art_for_album(_EmbeddedAlbum("A"), None) is embedded
+    assert fa._stats["embedded"] == 1 and fa._stats["failed"] == 0
+
+
+def test_a_big_embedded_cover_asks_no_source(fa, monkeypatch, tmp_path):
+    embedded = _embedded(tmp_path, (1200, 1200))
+    overlap = _embedded_overlap(fa, monkeypatch, embedded, [_FailingSource()])
+    assert overlap.art_for_album(_EmbeddedAlbum("A"), None) is embedded
+    assert fa._stats["embedded"] == 1
+
+
+def test_without_prefer_width_a_small_embedded_cover_is_used(fa, monkeypatch, tmp_path):
+    embedded = _embedded(tmp_path, (600, 600))
+    overlap = _embedded_overlap(fa, monkeypatch, embedded, [_FailingSource()],
+                                prefer_width=0)
+    assert overlap.art_for_album(_EmbeddedAlbum("A"), None) is embedded
+
+
+def test_a_small_embedded_cover_is_held_on_the_pool_too(fa, monkeypatch, tmp_path):
+    embedded = _embedded(tmp_path, (600, 600))
+    monkeypatch.setattr(fa, "embedded_candidate", lambda plugin, items: embedded)
+    fetchart = _fetchart(None)
+    fetchart.sources = [_SizedSource([(500, 500)])]
+    overlap = fa.Overlap(fetchart, workers=2, embedded=True, validated=True,
+                         prefer_width=1000)
+    overlap.install()
+    overlap.start()
+    try:
+        task = FakeTask("A")
+        task.album = _EmbeddedAlbum("A")
+        fetchart.art_candidates[task] = overlap.art_for_album(task.album, None)
+        assert task in fetchart.art_candidates
+        assert fetchart.art_candidates.pop(task) is embedded
+    finally:
+        overlap.stop()
+
+
+def test_a_batch_replaces_a_small_embedded_cover_too(fa, monkeypatch, tmp_path):
+    embedded = _embedded(tmp_path, (600, 600))
+    monkeypatch.setattr(fa, "embedded_candidate", lambda plugin, items: embedded)
+    fetchart = _fetchart(None)
+    fetchart.sources = [_SizedSource([(1200, 1200)])]
+    placed = []
+    fetchart._set_art = lambda album, candidate: placed.append(candidate.size) or True
+    overlap = fa.Overlap(fetchart, workers=1, embedded=True, validated=True,
+                         prefer_width=1000)
+    overlap.install()
+    album = _BatchAlbum("A")
+    album.items = lambda: [SimpleNamespace(path=b"/x/01.flac")]
+    overlap.batch_fetch_art(None, [album], force=False, quiet=True)
+    assert placed == [(1200, 1200)]
+    assert not os.path.exists(os.fsdecode(embedded.path))

@@ -780,7 +780,12 @@ docstring):
    kept. A fetch that raises costs that album its art, logged; the import goes on.
 2. **Embedded art first** (`embedded: yes`). A cover already in the first track
    (Soularr's downloads often carry one) is used without asking anyone, so the
-   cover file matches the embedded art.
+   cover file matches the embedded art. One under `prefer_width` is held like
+   any small cover (6.): the sources are asked for a bigger one, and the
+   embedded one is kept only if none has it. A bigger one found this way is
+   embedded over the small one as well, although embedart has `ifempty: yes`
+   (embedart's `remove_art_file` must stay off). The summary line counts these
+   as "swapped a small embedded cover for a bigger one".
 3. **Only covers that fit** (`validate: yes`, `max_distance: 0.15`). iTunes and
    Last.fm answers count only when artist and album match after normalising (case,
    punctuation, "&", edition and EP/single suffixes) and, for iTunes, the track

@@ -26,7 +26,11 @@ switched by its own setting:
    beets' scrub keeps it, so those albums need no network at all, and the cover
    file matches what is embedded (embedart with `ifempty` keeps the embedded copy;
    without this, the remote fetch could put a different cover beside it). Read on
-   the stage thread, before the files move.
+   the stage thread, before the files move. One narrower than `prefer_width` is
+   only held, as in 6.: the sources are asked for a bigger one, and the embedded
+   one is used only if none has it. A bigger one found this way is embedded over
+   the small one too, whatever embedart's `ifempty` says (needs embedart's
+   `remove_art_file` off, the default).
 
 3. Only covers that fit (`validate`).
    - iTunes: fetchart takes a search result only when artist and album are
@@ -86,7 +90,7 @@ its original download behind in beets' temp dir.
 6. Bigger covers (`prefer_width`). A fitting cover narrower than this is held
    while the remaining sources are asked for a bigger one; it is used only if
    none has one. 2026-10-10 drive: 50 of 54 albums at 1000px or more, 32
-   without it.
+   without it. An embedded cover is held the same way (2.).
 
 7. Batches (`beet fetchart`, importguard's `importcheck --repair` art pass and
    backfill) fetch `workers` albums at a time too; art is placed in order. An
@@ -135,7 +139,8 @@ from beets.plugins import BeetsPlugin
 _log = logging.getLogger("beets")
 
 _stats_lock = threading.Lock()
-_stats = {"albums": 0, "embedded": 0, "failed": 0, "no_art": 0,
+_stats = {"albums": 0, "embedded": 0, "embedded_replaced": 0, "failed": 0,
+          "no_art": 0,
           "itunes_searches": 0, "itunes_rejected": 0, "itunes_429": 0,
           "lastfm_rejected": 0, "host_skips": 0, "itunes_more_stores": 0,
           "itunes_found_elsewhere": 0}
@@ -970,9 +975,11 @@ class Candidates(dict):
                 dict.pop(self, task)
                 return None
             dict.__setitem__(self, task, value)
-        if value is not None and self._validated:
-            # Stored by fetchart's _set_art, which stores the album.
-            task.album["art_match"] = art_match(value)
+        if value is not None:
+            mark_reembed(task.album, value)
+            if self._validated:
+                # Stored by fetchart's _set_art, which stores the album.
+                task.album["art_match"] = art_match(value)
         return value
 
     def __contains__(self, task):
@@ -1009,9 +1016,12 @@ class Candidates(dict):
 class Overlap:
     """Runs fetchart's art_for_album on a pool while an import is going."""
 
-    def __init__(self, fetchart, workers, embedded, validated):
+    def __init__(self, fetchart, workers, embedded, validated, prefer_width=0):
         self.fetchart = fetchart
         self.inner = fetchart.art_for_album
+        if prefer_width:
+            self.inner = functools.partial(best_art, fetchart, prefer_width=prefer_width)
+        self.prefer_width = prefer_width
         self.workers = workers
         self.embedded = embedded
         self.importing = False
@@ -1045,6 +1055,7 @@ class Overlap:
                 items = list(album.items())
             except Exception:
                 items = None
+        held = None
         if self.embedded and items:
             # On this thread: the files move as soon as the stage returns.
             try:
@@ -1054,20 +1065,38 @@ class Overlap:
                                            album.albumartist, album.album, exc)
                 candidate = None
             if candidate is not None:
-                if importing:
-                    _count("embedded")
-                return candidate
+                if not self._small(candidate):
+                    if importing:
+                        _count("embedded")
+                    return candidate
+                held = candidate
         n_items = len(items) if items is not None else None
         if self.pool is None:
             # The checked sources read the track count from here (tracks_fit),
             # inline as on the pool.
             album._fastart_n_items = n_items
-            return (self._fetch(album, paths, local_only) if importing
-                    else self.inner(album, paths, local_only))
+            return (self._fetch(album, paths, local_only, held) if importing
+                    else self._inner(album, paths, local_only, held))
         snapshot = album.copy()
         snapshot._fastart_n_items = n_items
         return Pending(self.pool.submit(self._fetch, snapshot,
-                                        list(paths) if paths else paths, local_only))
+                                        list(paths) if paths else paths, local_only,
+                                        held))
+
+    def _small(self, candidate):
+        """True for a cover not known to be `prefer_width` wide: it is only held,
+        and the sources are asked for a bigger one, as best_art does."""
+        if not self.prefer_width:
+            return False
+        width = min(candidate.size) if getattr(candidate, "size", None) else None
+        return not (width and width >= self.prefer_width)
+
+    def _inner(self, album, paths, local_only, held=None):
+        if held is None:
+            return self.inner(album, paths, local_only)
+        # Only set with prefer_width, so self.inner is best_art.
+        return self.inner(album, paths, local_only, held=held,
+                          held_source=_EMBEDDED_SOURCE)
 
     def batch_fetch_art(self, lib, albums, force, quiet):
         """fetchart's batch_fetch_art (`beet fetchart`, importguard's art repair),
@@ -1105,6 +1134,7 @@ class Overlap:
                 candidate = future.result()
                 if candidate:
                     album["art_match"] = art_match(candidate)
+                    mark_reembed(album, candidate)
                     if self.fetchart._set_art(album, candidate):
                         message = colorize("text_success", "found album art")
                     else:
@@ -1122,20 +1152,34 @@ class Overlap:
         except Exception:
             items = []
         album._fastart_n_items = len(items) or None
+        held = None
         if self.embedded and items:
             try:
                 candidate = embedded_candidate(self.fetchart, items)
             except Exception:
                 candidate = None
             if candidate is not None:
-                return candidate
-        return self._fetch(album, paths, False)
+                if not self._small(candidate):
+                    return candidate
+                held = candidate
+        return self._fetch(album, paths, False, held)
 
-    def _fetch(self, album, paths, local_only):
+    def _fetch(self, album, paths, local_only, held=None):
         with _timing_span("fetch") as frame:
             try:
-                candidate = self.inner(album, paths, local_only)
+                candidate = self._inner(album, paths, local_only, held)
             except Exception as exc:
+                if held is not None:
+                    # best_art keeps a held cover through a source's failure;
+                    # this is for anything that fails outside a source.
+                    self.fetchart._log.warning(
+                        "fastart: looking for a bigger cover for {} - {} failed, "
+                        "keeping the embedded one: {}: {}", album.albumartist,
+                        album.album, type(exc).__name__, exc)
+                    candidate = held
+                    _count("embedded")
+                    _note(frame, source=candidate.source_name, match=art_match(candidate))
+                    return candidate
                 _count("failed")
                 self.fetchart._log.warning("fastart: art fetch for {} - {} failed, "
                                            "imported without art: {}: {}",
@@ -1143,6 +1187,10 @@ class Overlap:
                                            type(exc).__name__, exc)
                 _note(frame, source=None, error=type(exc).__name__)
                 return None
+            if held is not None:
+                _count("embedded" if candidate is held else "embedded_replaced")
+                if candidate is not None and candidate is not held:
+                    candidate._fastart_reembed = True
             if candidate is None:
                 _count("no_art")
                 _note(frame, source=None)
@@ -1151,15 +1199,45 @@ class Overlap:
             return candidate
 
 
-def best_art(fetchart, album, paths, local_only=False, prefer_width=0):
+def mark_reembed(album, candidate):
+    """Flag `album` for FastArt._art_set when `candidate` replaced a small
+    embedded cover: embedart with `ifempty` would leave the small one in the
+    files."""
+    if getattr(candidate, "_fastart_reembed", False):
+        album._fastart_reembed = True
+
+
+class _EmbeddedSource:
+    """best_art's `held_source` for a held embedded cover: its cleanup deletes
+    the temp copy embedded_candidate wrote."""
+
+    ID = "embedded"
+
+    @staticmethod
+    def cleanup(candidate):
+        from beets import util
+
+        if candidate.path:
+            try:
+                util.remove(candidate.path)
+            except Exception:
+                pass
+
+
+_EMBEDDED_SOURCE = _EmbeddedSource()
+
+
+def best_art(fetchart, album, paths, local_only=False, prefer_width=0,
+             held=None, held_source=None):
     """fetchart's art_for_album, but a fitting cover narrower than
     `prefer_width` is only held: the remaining sources are asked for a bigger
     one (each source's first fitting cover), and the small one is used only if
     none has it. An exact ID source can have just a 600px scan where a checked
-    search finds the 1200px original (2026-10-10 drive: Louise, Bowie's Low)."""
+    search finds the 1200px original (2026-10-10 drive: Louise, Bowie's Low).
+    `held`/`held_source`: a small cover already found (the embedded one), held
+    from the start; `held_source.cleanup` drops it if a bigger one turns up."""
     from beetsplug.fetchart import ImageAction
 
-    held = held_source = None
     for source in fetchart.sources:
         if local_only and source.LOC != "local":
             continue
@@ -1316,6 +1394,7 @@ class FastArt(BeetsPlugin):
         self.register_listener("import_begin", self._import_begin)
         self.register_listener("import", self._report)
         self.register_listener("cli_exit", self._cli_exit)
+        self.register_listener("art_set", self._art_set)
 
     def _install(self, **_kwargs):
         from beets import plugins
@@ -1391,11 +1470,8 @@ class FastArt(BeetsPlugin):
                         ", ".join(s.description for s in fetchart.sources))
 
         self.overlap = Overlap(fetchart, max(0, self.config["workers"].get(int)),
-                               self.config["embedded"].get(bool), validate)
-        prefer_width = max(0, self.config["prefer_width"].get(int))
-        if prefer_width:
-            self.overlap.inner = functools.partial(best_art, fetchart,
-                                                   prefer_width=prefer_width)
+                               self.config["embedded"].get(bool), validate,
+                               max(0, self.config["prefer_width"].get(int)))
         self.overlap.install()
         fetchart.batch_fetch_art = self.overlap.batch_fetch_art
 
@@ -1409,12 +1485,36 @@ class FastArt(BeetsPlugin):
         if not _stats["albums"]:
             return
         self._log.info(
-            "fastart: {albums} albums; {embedded} used embedded art, {no_art} found "
+            "fastart: {albums} albums; {embedded} used embedded art, {embedded_replaced} "
+            "swapped a small embedded cover for a bigger one, {no_art} found "
             "none, {failed} failed; iTunes: {itunes_searches} searches, "
             "{itunes_rejected} with no fitting result, {itunes_429} answered 429, "
             "{itunes_more_stores} in other stores ({itunes_found_elsewhere} found); "
             "Last.fm: {lastfm_rejected} answers for another album; {host_skips} requests "
             "skipped while their host was failing", **_stats)
+
+    def _art_set(self, album, **_kwargs):
+        """Embed a cover that replaced a small embedded one, whatever embedart's
+        `ifempty` says (it keeps the small one: the files have art). Runs after
+        embedart's own listener, with embedart's other settings, only when
+        embedart would embed at all."""
+        if not getattr(album, "_fastart_reembed", False):
+            return
+        album._fastart_reembed = False
+        from beets import plugins, ui
+
+        embedart = next((p for p in plugins.find_plugins() if p.name == "embedart"), None)
+        if embedart is None or not embedart.config["auto"] or not ui.should_write():
+            return
+        if not album.artpath:
+            self._log.warning("fastart: {} - {}: no cover file to embed over the "
+                              "small embedded one (embedart remove_art_file?)",
+                              album.albumartist, album.album)
+            return
+        from beetsplug._utils import art
+
+        art.embed_album(embedart._log, album, embedart.config["maxwidth"].get(int), True,
+                        embedart.config["compare_threshold"].get(int), False)
 
     def _cli_exit(self, **_kwargs):
         if self.overlap is not None:
