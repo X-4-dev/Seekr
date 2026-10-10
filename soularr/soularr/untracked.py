@@ -202,7 +202,8 @@ def _owned(grab_list=None):
     keys = set()
     with soularr.grab_list_lock:
         for entry in list(grab_list.values()):
-            for f in entry.get("files") or []:
+            # Its cover image (search.enqueue_artwork) belongs to the album too.
+            for f in (entry.get("files") or []) + (entry.get("extras") or []):
                 keys.add((f.get("username"), f.get("filename")))
     for f in parked:
         keys.add((f.get("username"), f.get("filename")))

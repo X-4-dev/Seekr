@@ -746,7 +746,7 @@ def release_unstarted(backlog, grab_list, state_by_id):
             continue
         if state_by_id.get(album_id) != "not_started":
             continue
-        soularr.cancel_and_delete(entry.get("files") or [])
+        soularr.cancel_and_delete((entry.get("files") or []) + (entry.get("extras") or []))
         soularr._release_album_load(entry, album_id)
         del grab_list[album_id]
         dropped += 1
@@ -814,7 +814,8 @@ def stop_all(backlog, grab_list):
     # for 2m23s. All of it finishes before a single claim is released below.
     if stopping:
         soularr.cancel_and_delete(
-            [f for entry in stopping.values() for f in (entry.get("files") or [])],
+            [f for entry in stopping.values()
+             for f in (entry.get("files") or []) + (entry.get("extras") or [])],
             workers=STOP_CANCEL_WORKERS)
     for album_id, entry in stopping.items():
         soularr._release_album_load(entry, album_id)

@@ -780,6 +780,8 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
             if downloads is not None and len(downloads) > 0:
                 logger.info(f"Assigned to user: {username} (load now {soularr.user_load[username]})")
                 _flag_single_from_album(directory, downloads)
+                soularr.enqueue_artwork(album, username, directory, file_dir, downloads,
+                                        match_info)
                 if match_info is not None:
                     if ratio is not None:
                         match_info["ratio"] = ratio
@@ -806,6 +808,51 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
             )
     logger.info(f"All candidates exhausted for {artist_name} - {album_title}")
     return False, None
+
+
+def enqueue_artwork(album, username, directory, file_dir, audio_downloads, match_info):
+    """
+    Queue the peer folder's front-cover image (matching.pick_cover) beside an album
+    whose audio has just been registered: best-effort, and outside the album's
+    completion set.
+
+    The cover is its own enqueue, after the audio's, because slskd_do_enqueue
+    admits a grab only when slskd registers the WHOLE requested set: one image it
+    refused would sink the album. What it registers goes into match_info["extras"],
+    which becomes the grab entry's "extras": tracked (so the untracked-transfer
+    sweep leaves it alone), but never polled for completion, retried, or held
+    against the peer. importer.stage_artwork takes it at import if it has arrived
+    by then; every path that ends the album cancels or clears it with the rest.
+    The audio's names are kept from slskd_do_enqueue's sibling sweep, which would
+    otherwise cancel them as unrequested files of the same folder.
+
+    Nothing here can fail the album: any error is logged and the album goes on
+    without its cover.
+    """
+    if not soularr.download_artwork or match_info is None:
+        return
+    try:
+        listing = directory.get("all_files") or directory.get("files") or []
+        cover = soularr.pick_cover(listing, album.get("title", ""),
+                                   album.get("artistName", ""))
+        if cover is None:
+            return
+        remote = file_dir + "\\" + cover["filename"]
+        audio = {d["filename"] for d in audio_downloads or []}
+        if remote in audio:
+            return  # already one of the album's files (extensions_whitelist)
+        extras = soularr.slskd_do_enqueue(
+            username=username, files=[dict(cover, filename=remote)], file_dir=file_dir,
+            keep_filenames=audio)
+        if extras:
+            for extra in extras:
+                extra["artwork"] = True
+            match_info.setdefault("extras", []).extend(extras)
+            logger.info(f"Cover image {cover['filename']!r} queued too (best-effort) for "
+                        f"{album.get('artistName')} - {album.get('title')}")
+    except Exception:
+        logger.warning(f"Could not queue the cover image for {album.get('artistName')} - "
+                       f"{album.get('title')}; the album downloads without it", exc_info=True)
 
 
 def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, match_info=None):
@@ -974,6 +1021,10 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
             # One reservation per disk (a peer serving two disks appears twice),
             # mirroring the per-disk user_load increments taken above.
             match_info["reserved_users"] = list(reserved_users)
+        # The cover from disc 1's folder, once every disc is registered.
+        username, directory, file_dir = split_release[0]["source"]
+        soularr.enqueue_artwork(album, username, directory, file_dir, all_downloads,
+                                match_info)
         return True, all_downloads
     else:
         if len(all_downloads) > 0:
@@ -1034,6 +1085,8 @@ def find_download(album, grab_list, results=None, record_outcome=True):
                 # one-shot batch run never reads it back, but a long-lived daemon
                 # on the batch path needs the release or user_load only ever grows.
                 "reserved_users": match_info.get("reserved_users", []),
+                # The cover image, best-effort (enqueue_artwork): never a "file".
+                "extras": match_info.get("extras", []),
             }
             _reset_read_stats(album_id)
             return True
@@ -1208,6 +1261,8 @@ def _enqueue_single(album, candidates, allowed_filetype, match_info):
             if downloads is not None and len(downloads) > 0:
                 logger.info(f"Assigned to user: {username} (load now {soularr.user_load[username]})")
                 _flag_single_from_album(directory, downloads)
+                soularr.enqueue_artwork(album, username, directory, file_dir, downloads,
+                                        match_info)
                 if ratio is not None:
                     match_info["ratio"] = ratio
                 return True, downloads, [username]
@@ -1333,6 +1388,10 @@ def _enqueue_multi(album, disks, allowed_filetype, match_info):
         total_weight = sum(w for _, w in disk_ratios)
         if total_weight:
             match_info["ratio"] = sum(r * w for r, w in disk_ratios) / total_weight
+    # The cover from disc 1's folder, once every disc is registered.
+    disk, username, directory, file_dir = sources[0]
+    soularr.enqueue_artwork(album, username, directory, file_dir, all_downloads,
+                            match_info)
     return True, all_downloads, reserved_users
 
 
@@ -1398,6 +1457,8 @@ def _enqueue_plan(plan, grab_list, failed_grab, record_no_match):
                 "reserved_users": reserved,
                 "album": album,
                 "admit_retries": plan.get("admit_retries", 0),
+                # The cover image, best-effort (enqueue_artwork): never a "file".
+                "extras": match_info.get("extras", []),
             }
             # Phase 4.4: this is the admit-worker write. With enqueue_workers > 1 it
             # runs on a background pool thread concurrently with _poll_cycle's

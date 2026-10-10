@@ -665,6 +665,9 @@ def load_settings(cfg):
     soularr.download_filtering = cfg.getboolean("Download Settings", "download_filtering", fallback=False)
     soularr.use_extension_whitelist = cfg.getboolean("Download Settings", "use_extension_whitelist", fallback=False)
     soularr.extensions_whitelist = [e.strip() for e in cfg.get("Download Settings", "extensions_whitelist", fallback="txt,jpg").split(",") if e.strip()]
+    # The peer's front cover, fetched beside the audio but never part of the
+    # album's completion: beets embeds it at import when it arrived in time.
+    soularr.download_artwork = cfg.getboolean("Download Settings", "download_artwork", fallback=True)
     soularr.minimum_match_ratio = cfg.getfloat("Search Settings", "minimum_filename_match_ratio", fallback=0.5)
     # Duration gate (matching._durations_disagree): refuse a track/file pairing whose
     # known durations differ by more than this many seconds. 0 disables it.

@@ -2,6 +2,7 @@
 Matching, filtering and file-type verification: deciding whether a peer's files
 satisfy a wanted album and which files are eligible to download.
 """
+import os
 import re
 import difflib
 import logging
@@ -585,7 +586,8 @@ def download_filter(allowed_filetype, directory):
     This is to prevent downloading m3u,cue,txt,jpg,etc. files that are sometimes stored in
     the same folders as the music files.
     Returns a new directory dict; the input is never mutated, so cached
-    listings from folder_cache can be passed in directly.
+    listings from folder_cache can be passed in directly. Its "all_files" keeps
+    the whole listing (resource forks aside), for search.enqueue_artwork.
     """
     logger.debug("download_filtering")
     # Always strip resource fork files regardless of download_filtering setting
@@ -595,6 +597,7 @@ def download_filter(allowed_filetype, directory):
             logger.debug(f"Stripping resource fork file: {file['filename']}")
         else:
             files.append(file)
+    all_files = list(files)
     if soularr.download_filtering:
         allowed_extensions = {allowed_filetype.split(" ")[0].lower()}
         if soularr.use_extension_whitelist:
@@ -607,7 +610,55 @@ def download_filter(allowed_filetype, directory):
             else:
                 logger.debug(f"Unwanted file: {file['filename']}")
         files = kept
-    return {**directory, "files": files}
+    return {**directory, "files": files, "all_files": all_files}
+
+
+_ARTWORK_EXTS = (".jpg", ".jpeg", ".png")
+# Words naming the front cover: "cover.jpg", "00-front.png", "Folder.jpg",
+# "Artist - Album - Cover.jpg".
+_COVER_WORDS = frozenset(("cover", "front", "folder"))
+# Words naming a scan that is not the front cover.
+_NOT_COVER_WORDS = frozenset((
+    "back", "rear", "inlay", "inside", "inner", "tray", "booklet", "label",
+    "matrix", "spine", "obi", "disc", "disk", "cd"))
+_NOT_COVER_NUMBERED = re.compile(r"^(?:cd|disc|disk|page|scan)\d+$")
+
+
+def _words(text):
+    return [w for w in re.split(r"[^a-z0-9]+", (text or "").lower()) if w]
+
+
+def pick_cover(files, title="", artist="", max_bytes=20 * 1024 * 1024):
+    """
+    The front-cover image in a peer's folder listing, or None.
+
+    Taken only when it can be told apart: the image named as the front cover
+    (cover/front/folder, the biggest of them), else the folder's ONLY image. A
+    folder of several unnamed scans gets none: picking one would be a guess, and
+    a back cover or a CD label embedded as the album's art is worse than none.
+    Names are read word by word, and the album's own title and artist words are
+    no evidence either way ("Back to Black.jpg", "Discovery - Cover.jpg").
+    Never a resource fork, never an empty or oversized file.
+    """
+    own = set(_words(title)) | set(_words(artist))
+    picked_named, sole = [], []
+    for f in files:
+        name = f.get("filename", "")
+        size = f.get("size") or 0
+        if (os.path.splitext(name)[1].lower() not in _ARTWORK_EXTS
+                or soularr.is_resource_fork(name) or not 0 < size <= max_bytes):
+            continue
+        stem = os.path.splitext(name.replace("\\", "/").rsplit("/", 1)[-1])[0]
+        words = [w for w in _words(stem) if w not in own]
+        not_cover = any(w in _NOT_COVER_WORDS or _NOT_COVER_NUMBERED.match(w) for w in words)
+        sole.append((f, not_cover))
+        if not not_cover and any(w in _COVER_WORDS for w in words):
+            picked_named.append(f)
+    if picked_named:
+        return max(picked_named, key=lambda f: f.get("size") or 0)
+    if len(sole) == 1 and not sole[0][1]:
+        return sole[0][0]
+    return None
 
 
 def is_blacklisted(title: str) -> bool:

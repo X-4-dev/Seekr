@@ -429,7 +429,70 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab,
         _rollback(block_peers=False)
         soularr._discard_downloaded_sources(album_data)
         return rm_dirs, False
+    # Only now, with the audio staged and checked: the cover never decides
+    # whether an album stages, and a rollback above never has to undo it.
+    soularr.stage_artwork(album_data, import_folder_fullpath)
     return rm_dirs, True
+
+
+def stage_artwork(album_data, import_folder_fullpath):
+    """
+    Put the album's cover image (its "extras", search.enqueue_artwork) into the
+    staging folder as cover.<ext>, when it has fully arrived: present in the
+    download folder at the size the peer listed. Beets then finds it (fetchart's
+    filesystem source) and embeds it (embedart). Best-effort: a cover still
+    downloading, missing or unmovable is logged and left for
+    clear_artwork_transfers; the album imports without it.
+    """
+    for extra in album_data.get("extras") or []:
+        if extra.get("staged"):
+            continue
+        src_folder = os.path.join(soularr.slskd_download_dir,
+                                  extra["file_dir"].split("\\")[-1])
+        src = os.path.join(src_folder, extra["filename"].split("\\")[-1])
+        size = extra.get("size")
+        label = f"{album_data.get('artist')} - {album_data.get('title')}"
+        try:
+            arrived = os.path.isfile(src) and (size is None or os.path.getsize(src) == size)
+        except OSError:
+            arrived = False
+        if not arrived:
+            logger.info(f"Cover image for {label} has not arrived; importing without it")
+            continue
+        dst = os.path.join(import_folder_fullpath,
+                           "cover" + os.path.splitext(src)[1].lower())
+        if os.path.exists(dst):
+            logger.info(f"{os.path.basename(dst)} already in the staging folder of {label}; "
+                        f"keeping that one")
+            continue
+        try:
+            shutil.move(src, dst)
+        except OSError:
+            logger.warning(f"Could not stage the cover image for {label}; importing "
+                           f"without it", exc_info=True)
+            continue
+        extra["staged"] = dst
+        logger.info(f"Cover image staged for {label}")
+        return
+
+
+def clear_artwork_transfers(album_data):
+    """
+    End the album's cover-image transfers once the album has been imported: a
+    staged one's finished record is removed from slskd; one that had not arrived
+    is cancelled and its partial deleted. Best-effort, never raises; what this
+    misses, the untracked-transfer sweep cancels once the album has left grab_list.
+    """
+    extras = album_data.get("extras") or []
+    if not extras:
+        return
+    try:
+        soularr._remove_album_downloads([e for e in extras if e.get("staged")])
+        unfinished = [e for e in extras if not e.get("staged")]
+        if unfinished:
+            soularr.cancel_and_delete(unfinished)
+    except Exception:
+        logger.debug("Could not clear the cover-image transfers", exc_info=True)
 
 
 def _discard_downloaded_sources(album_data):
