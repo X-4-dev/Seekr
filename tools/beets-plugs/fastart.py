@@ -321,10 +321,12 @@ def _thread_session():
         # Cover Art Archive answers 500 or drops the connection now and then
         # (2026-10-10 drive: 2 of ~80 calls); one blip cost an album its exact
         # cover. Connection errors and 5xx are retried; a read timeout (10s
-        # already) is not.
+        # already) is not. A Retry-After is not slept on: urllib3 would sleep
+        # whatever a 503/429 asks, uncapped, with the album's files waiting.
         retry = Retry(total=2, connect=2, read=0, status=2, backoff_factor=0.5,
                       status_forcelist=(500, 502, 503, 504),
-                      allowed_methods=frozenset({"GET"}), raise_on_status=False)
+                      allowed_methods=frozenset({"GET"}), raise_on_status=False,
+                      respect_retry_after_header=False)
         adapter = HTTPAdapter(max_retries=retry)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
@@ -1055,11 +1057,15 @@ class Overlap:
                 if importing:
                     _count("embedded")
                 return candidate
+        n_items = len(items) if items is not None else None
         if self.pool is None:
+            # The checked sources read the track count from here (tracks_fit),
+            # inline as on the pool.
+            album._fastart_n_items = n_items
             return (self._fetch(album, paths, local_only) if importing
                     else self.inner(album, paths, local_only))
         snapshot = album.copy()
-        snapshot._fastart_n_items = len(items) if items is not None else None
+        snapshot._fastart_n_items = n_items
         return Pending(self.pool.submit(self._fetch, snapshot,
                                         list(paths) if paths else paths, local_only))
 
@@ -1157,22 +1163,33 @@ def best_art(fetchart, album, paths, local_only=False, prefer_width=0):
     for source in fetchart.sources:
         if local_only and source.LOC != "local":
             continue
-        for candidate in source.get(album, fetchart, paths):
-            source.fetch_image(candidate, fetchart)
-            if candidate.validate(fetchart) == ImageAction.BAD:
-                source.cleanup(candidate)
-                continue
-            width = min(candidate.size) if candidate.size else None
-            if not prefer_width or (width and width >= prefer_width):
-                if held is not None:
-                    held_source.cleanup(held)
-                candidate.resize(fetchart)
-                return candidate
+        try:
+            for candidate in source.get(album, fetchart, paths):
+                source.fetch_image(candidate, fetchart)
+                if candidate.validate(fetchart) == ImageAction.BAD:
+                    source.cleanup(candidate)
+                    continue
+                width = min(candidate.size) if candidate.size else None
+                if not prefer_width or (width and width >= prefer_width):
+                    if held is not None:
+                        held_source.cleanup(held)
+                        held = held_source = None
+                    candidate.resize(fetchart)
+                    return candidate
+                if held is None:
+                    held, held_source = candidate, source
+                else:
+                    source.cleanup(candidate)
+                break  # this source's best fit is small: try the next source
+        except Exception as exc:
             if held is None:
-                held, held_source = candidate, source
-            else:
-                source.cleanup(candidate)
-            break  # this source's best fit is small: try the next source
+                raise
+            # A later source failing must not cost the album the cover already held.
+            fetchart._log.warning("fastart: art source {} failed for {} - {} ({}: {}); "
+                                  "keeping the cover already found",
+                                  getattr(source, "ID", source),
+                                  getattr(album, "albumartist", None),
+                                  getattr(album, "album", None), type(exc).__name__, exc)
     if held is not None:
         held.resize(fetchart)
     return held

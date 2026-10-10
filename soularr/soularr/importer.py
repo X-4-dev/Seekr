@@ -437,7 +437,7 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab,
 
 def stage_artwork(album_data, import_folder_fullpath):
     """
-    Put the album's cover image (its "extras", search.enqueue_artwork) into the
+    Put the album's cover image (its "extras", search.artwork_files) into the
     staging folder as cover.<ext>, when it has fully arrived: present in the
     download folder at the size the peer listed. Beets then finds it (fetchart's
     filesystem source) and embeds it (embedart). Best-effort: a cover still
@@ -447,15 +447,23 @@ def stage_artwork(album_data, import_folder_fullpath):
     for extra in album_data.get("extras") or []:
         if extra.get("staged"):
             continue
-        src_folder = os.path.join(soularr.slskd_download_dir,
-                                  extra["file_dir"].split("\\")[-1])
-        src = os.path.join(src_folder, extra["filename"].split("\\")[-1])
-        size = extra.get("size")
         label = f"{album_data.get('artist')} - {album_data.get('title')}"
+        # Where slskd writes it: the one local-path rule (either separator).
+        src = soularr.local_file_for(extra["filename"])
+        if not src:
+            continue
+        size = extra.get("size")
         try:
             arrived = os.path.isfile(src) and (size is None or os.path.getsize(src) == size)
         except OSError:
             arrived = False
+        if not arrived and size:
+            # slskd never overwrites: with the name taken by a leftover (images
+            # are not cleared before a grab), the download is "<stem>_<ticks><ext>".
+            renamed = soularr.find_renamed_source(
+                os.path.dirname(src), os.path.basename(src), size)
+            if renamed is not None:
+                src, arrived = renamed, True
         if not arrived:
             logger.info(f"Cover image for {label} has not arrived; importing without it")
             continue
