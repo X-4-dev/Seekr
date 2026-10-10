@@ -778,6 +778,19 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None, album_id=No
     required = {f["filename"] for f in files or []}
     optional_files = [f for f in optional_files or []
                       if f["filename"] not in required] if files else []
+    if optional_files:
+        # Never ask for an optional file another album already tracks (a parked
+        # album's cover from this same peer folder, say): slskd skips it as
+        # "already in progress", the old record is what registration then finds
+        # by name, and two albums would own one transfer -- whichever ended first
+        # cancelling it under the other. Unknown ownership (None) goes ahead.
+        owned = soularr.tracked_keys()
+        if owned:
+            taken = [f for f in optional_files if (username, f["filename"]) in owned]
+            if taken:
+                logger.info(f"Not asking for {len(taken)} optional file(s) another "
+                            f"album already tracks (dir: {file_dir})")
+                optional_files = [f for f in optional_files if f not in taken]
     # The folder is prepared for the required files only: a leftover image there
     # must never turn the album away (importer.stage_artwork finds the cover under
     # slskd's "<stem>_<ticks>" rename instead).
@@ -919,13 +932,17 @@ def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id,
         # The most dangerous cancel in the codebase: these files were enqueued
         # seconds ago, so they are the MOST likely to still be mid-enqueue. This is
         # the path that produced the batch ghosts — 12 files of one album at once.
+        #
+        # Another album's transfers in the same folder (a parked album's, say) are
+        # spared: walking away from this grab is no reason to end theirs.
+        spared = keep_filenames | _tracked_elsewhere(
+            username, requested_filenames | optional_filenames)
         doomed = [dict(slskd_file, username=username)
                   for slskd_file in (target_dir or {}).get("files", [])
-                  if slskd_file["filename"] not in keep_filenames]
+                  if slskd_file["filename"] not in spared]
         wait_out_mid_enqueue(doomed)
-        for slskd_file in (target_dir or {}).get("files", []):
-            if slskd_file["filename"] not in keep_filenames:
-                _cancel_slskd_file(username, slskd_file, "abandoned transfer")
+        for slskd_file in doomed:
+            _cancel_slskd_file(username, slskd_file, "abandoned transfer")
 
     while True:
         time.sleep(2)
@@ -980,6 +997,7 @@ def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id,
                 )
             _abandon()
             return None
+    spared = None  # read only if slskd listed something unrequested
     for slskd_file in target_dir["files"]:
         if slskd_file["filename"] in requested_filenames:
             # This is a file we wanted — track it
@@ -1005,6 +1023,11 @@ def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id,
             # album) — leave it alone.
             continue
         else:
+            if spared is None:
+                spared = _tracked_elsewhere(username, requested_filenames | optional_filenames)
+            if slskd_file["filename"] in spared:
+                # Another album tracks it (same peer folder): not ours to cancel.
+                continue
             # SLSKD queued this file but we didn't request it — cancel it.
             _cancel_slskd_file(username, slskd_file, "unrequested file")
     if extras is not None:
@@ -1019,6 +1042,14 @@ def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id,
                        "username": username, "size": f.get("size")}
                       for f in optional_files if f["filename"] not in listed)
     return downloads
+
+
+def _tracked_elsewhere(username, mine):
+    """Filenames of `username`'s transfers some OTHER tracked or in-flight grab owns
+    (everything tracked but `mine`, this grab's own requested names, which count as
+    in flight while it registers). Empty when ownership cannot be told."""
+    owned = soularr.tracked_keys() or ()
+    return {name for user, name in owned if user == username and name not in mine}
 
 
 def resolve_transfer_ids(files):

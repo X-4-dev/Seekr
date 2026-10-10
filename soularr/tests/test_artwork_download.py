@@ -124,6 +124,40 @@ def test_a_cover_slskd_never_registers_never_holds_up_the_album(s, mock_slskd):
                        "username": "u", "size": 7}]
 
 
+def test_a_cover_another_album_tracks_is_never_asked_for(s, mock_slskd, monkeypatch):
+    # slskd would skip it as "already in progress" and registration would adopt
+    # the other album's record by name: two owners of one transfer.
+    monkeypatch.setattr(s, "tracked_keys", lambda: {("u", "dir\\cover.jpg")})
+    mock_slskd.transfers.enqueue.return_value = True
+    mock_slskd.transfers.get_downloads.return_value = _registered("01.flac", "cover.jpg")
+    extras = []
+    out = s.slskd_do_enqueue("u", [{"filename": "dir\\01.flac", "size": 7}], "dir",
+                             optional_files=[{"filename": "dir\\cover.jpg", "size": 7}],
+                             extras_out=extras)
+    (call,) = mock_slskd.transfers.enqueue.call_args_list
+    assert [f["filename"] for f in call.kwargs["files"]] == ["dir\\01.flac"]
+    assert [d["filename"] for d in out] == ["dir\\01.flac"] and extras == []
+    # Not ours, not requested -- but tracked elsewhere: the sibling sweep must not
+    # cancel it either.
+    mock_slskd.transfers.cancel_download.assert_not_called()
+
+
+def test_an_abandoned_grab_spares_another_albums_transfers(s, mock_slskd, monkeypatch):
+    # The audio never registers, so the grab is abandoned; the parked album's
+    # cover in the same folder is not this grab's to cancel. Its own requested
+    # file (in flight, so "tracked" too) still goes.
+    monkeypatch.setattr(s, "tracked_keys",
+                        lambda: {("u", "dir\\cover.jpg"), ("u", "dir\\02.flac")})
+    monkeypatch.setattr(s, "wait_out_mid_enqueue", lambda files: None)
+    mock_slskd.transfers.enqueue.return_value = True
+    mock_slskd.transfers.get_downloads.return_value = _registered("02.flac", "cover.jpg")
+    out = s.slskd_do_enqueue("u", [{"filename": "dir\\01.flac", "size": 7},
+                                   {"filename": "dir\\02.flac", "size": 7}], "dir")
+    assert out is None
+    mock_slskd.transfers.cancel_download.assert_called_once_with(
+        username="u", id="02.flac", remove=True)
+
+
 def test_a_late_cover_is_owned_by_name(monkeypatch):
     grab_list = {7: {"files": AUDIO, "extras": [
         {"username": "u", "filename": "peer\\Dir\\cover.jpg", "id": None}]}}
