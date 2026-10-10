@@ -34,6 +34,58 @@ if [[ -r "$DEFAULTS_FILE" ]]; then
     . "$DEFAULTS_FILE"
 fi
 
+# --- Memory cap -----------------------------------------------------------
+# A run reads and rewrites every file it imports once. Left alone, those
+# pages fill the page cache and push out what Navidrome and the other
+# services keep reusing, which then comes back from the HDDs for hours after
+# the run. On cgroup v2 page cache is charged to the cgroup that read it, so
+# the run re-execs itself in its own scope with MemoryHigh: past it, the
+# kernel reclaims the run's own pages first. Everything this script starts
+# (setpriv, runuser, timeout, beets) stays in the scope; containers it starts
+# or execs into (lrclib, the scans) run in their own cgroups and are not
+# capped. Whatever cache the run leaves behind is at most this much.
+#
+# AUTOTAG_MEMORY_HIGH: a systemd size (8G, 6500M); "" or "infinity" = no cap.
+# The scope needs only the box to be booted with systemd, no autotag unit;
+# without it the run goes on uncapped (warned). AUTOTAG_IN_SCOPE marks the
+# re-exec'd copy, so it does not re-exec again.
+MEMORY_HIGH="${AUTOTAG_MEMORY_HIGH-8G}"
+SCOPE_NOTE=""
+if [[ -z "${AUTOTAG_IN_SCOPE:-}" && -n "$MEMORY_HIGH" && "$MEMORY_HIGH" != infinity ]]; then
+    if (( EUID != 0 )); then
+        :   # the preflight below refuses the run anyway
+    elif [[ ! -d /run/systemd/system ]] || ! command -v systemd-run >/dev/null; then
+        SCOPE_NOTE="not booted with systemd - running without the MemoryHigh=$MEMORY_HIGH cap"
+    # A probe first: once exec'd, a scope systemd refuses (a bad size, no
+    # memory controller) would fail the run instead of falling back.
+    elif ! probe_err="$(systemd-run --scope --quiet --collect \
+                -p MemoryHigh="$MEMORY_HIGH" -- true 2>&1)"; then
+        SCOPE_NOTE="systemd-run refused the MemoryHigh=$MEMORY_HIGH scope (${probe_err//$'\n'/ }) - running without the cap"
+    else
+        # exec keeps the PID, so `kill <pid>` and Ctrl-C still reach the run.
+        # The unit name holds that PID: two starts cannot collide.
+        AUTOTAG_IN_SCOPE=1 exec systemd-run --scope --quiet --collect \
+            --unit="autotag-run-$$" --description="autotag.sh (manual run)" \
+            -p MemoryHigh="$MEMORY_HIGH" \
+            -- "$(readlink -f -- "${BASH_SOURCE[0]}")" "$@"
+    fi
+fi
+
+# memory_report - one summary line on the run's cgroup: its peak, and how long
+# its processes stalled waiting for memory (PSI). A cap set too low for beets'
+# own memory shows up as a large stall, not as a peak above the cap.
+memory_report() {
+    local cg dir peak high stall
+    cg="$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null)" || return 0
+    dir="/sys/fs/cgroup$cg"
+    [[ -n "$cg" && -r "$dir/memory.peak" && -r "$dir/memory.high" ]] || return 0
+    peak="$(< "$dir/memory.peak")"
+    high="$(< "$dir/memory.high")"
+    [[ "$high" == max ]] || high="$(hbytes "$high")"
+    stall="$(sed -n 's/^some .*total=\([0-9]*\).*/\1/p' "$dir/memory.pressure" 2>/dev/null)"
+    say "Memory: peak $(hbytes "$peak"), cap $high, stalled on memory $(( ${stall:-0} / 1000000 ))s (${cg##*/})"
+}
+
 LOCK_FILE="${AUTOTAG_LOCK_FILE:-/run/lock/autotag.lock}"
 
 # Rewritten each time a real run gets the lock. autotag-gate.sh reads its
@@ -269,6 +321,7 @@ summarise() {
     # Only a run that started lrclib stops it here: a run refused by the
     # lock must not stop the mirror under the run that holds it.
     if (( LRCLIB_TOUCHED )); then lrclib_down; fi
+    memory_report
     say "Started $START_TIME, finished $(ts), total $(hms "$SECONDS")"
     if [[ -e "$HOLD_FILE" ]]; then
         say "Timer STOPPED since $(head -n 1 -- "$HOLD_FILE" 2>/dev/null) - no new run starts until autotag-ctl.sh start"
@@ -395,6 +448,7 @@ RUN_LOG="$LOG_DIR/run-$RUN_STAMP.log"
 # import's outcome and the summary. tee ends when this script closes the pipe.
 exec > >(trap '' TERM INT; exec tee -a "$RUN_LOG" 9>&-) 2>&1
 TEE_PID=$!
+[[ -z "$SCOPE_NOTE" ]] || warn "$SCOPE_NOTE"
 
 # One skip log per run, created just before the import (below) so a run that
 # stops earlier leaves the last import's skips readable.

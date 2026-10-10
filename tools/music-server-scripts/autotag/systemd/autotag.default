@@ -44,6 +44,11 @@ AUTOTAG_MAX_WAIT_H=24
 # 0 keeps only the .filepart check.
 #AUTOTAG_SETTLE_MIN=10
 
+# Cap on the memory an autotag.sh run may hold, page cache included
+# (systemd's MemoryHigh=, e.g. 8G or 6500M). Past it the kernel reclaims the
+# run's own cached files first, so Navidrome's stay cached. "" = no cap.
+#AUTOTAG_MEMORY_HIGH=8G
+
 # How many files scrub-pn-tag.py works on at once. autotag.sh -w overrides
 # it for one run. Whole number, at least 1.
 #AUTOTAG_SCRUB_WORKERS=4

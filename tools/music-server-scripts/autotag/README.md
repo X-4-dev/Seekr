@@ -401,6 +401,7 @@ applies from the next tick without a daemon-reload. Keep it plain `KEY=value`.
 | `AUTOTAG_UPLOAD_DIR` | `/mnt/upload/pnpipeline/uploads` | gate, autotag.sh | where PN uploads land |
 | `AUTOTAG_SETTLE_MIN` | 10 | autotag.sh | leave a folder with a file newer than this (ctime) for the next run |
 | `AUTOTAG_SCRUB_WORKERS` | 4 | autotag.sh | scrubber workers (`-w` overrides) |
+| `AUTOTAG_MEMORY_HIGH` | 8G | autotag.sh | memory cap for the run, page cache included; `""` = none ([The memory cap](#the-memory-cap)) |
 | `AUTOTAG_LOCK_FILE` | `/run/lock/autotag.lock` | all | the one-run-at-a-time lock |
 | `AUTOTAG_STAMP_FILE` | `/var/lib/autotag/last-run` | all | mtime = last run's start; content = bytes it left |
 | `AUTOTAG_HOLD_FILE` | `/var/lib/autotag/hold` | all | exists while stopped |
@@ -411,6 +412,35 @@ applies from the next tick without a daemon-reload. Keep it plain `KEY=value`.
 | `AUTOTAG_NAVIDROME_SCAN` | 0 | autotag.sh | 1 = scan Navidrome at the end of every run, like `-s`; 0 = skip it |
 | `AUTOTAG_LRCLIB_STARTED_FILE` | `/var/lib/autotag/lrclib-started` | autotag.sh | exists while an lrclib that autotag started may be running |
 | `AUTOTAG_LRCLIB_READY_SEC` | 300 | autotag.sh | how long the lyrics step waits for lrclib's search to answer 200 |
+
+### The memory cap
+
+A run reads and rewrites every file it imports once. Left alone, those pages fill
+the page cache (14 GB of the box's 16 GB after a run) and push out the files
+Navidrome keeps reusing, so Navidrome reads everything back from the HDDs for a
+long while after the run ends. `free` still shows the memory as "available", and
+dropping caches afterwards would only throw away whatever Navidrome had already
+reloaded.
+
+So `autotag.sh` re-execs itself, first thing, in a transient systemd scope
+(`autotag-run-<pid>.scope`) with `MemoryHigh=$AUTOTAG_MEMORY_HIGH`. On cgroup v2
+the page cache counts against the cgroup that read it, so past the cap the kernel
+reclaims the run's own pages and leaves everyone else's alone. Everything the
+script starts (setpriv, runuser, beets, whatlastgenre, the scrubber) stays in the
+scope. Containers it starts or execs into (lrclib, the Seekr and Navidrome scans)
+run in their own cgroups and are not capped. No autotag unit is involved; the scope
+only needs the box to be booted with systemd. Without systemd, or with a size
+systemd refuses, the run warns and goes on without the cap. `exec` keeps the PID,
+so Ctrl-C and `kill <pid>` reach the run as before.
+
+The run summary ends with one line on the scope:
+
+    Memory: peak 8.00GiB, cap 8.00GiB, stalled on memory 3s (autotag-run-12345.scope)
+
+A peak at the cap is normal: that is cache being recycled. Dropping clean cache
+costs almost nothing. **The stall figure is the one to watch** (PSI, time the
+run's processes waited for memory). If it climbs to minutes, beets' own memory
+is pressing against the cap. Raise `AUTOTAG_MEMORY_HIGH` then.
 
 ### In `autotag.sh`
 
