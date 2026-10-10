@@ -610,14 +610,16 @@ def test_a_real_import_places_the_right_cover_and_trusts_embedded_art(tmp_path):
     assert len(waits) == 1 and waits[0]["album"].endswith("Album 101")
 
 
-def _big_itunes(album, image):
-    """iTunes search answering `album` with `image`, and serving it."""
+def _big_itunes(album, image, delay=0.0):
+    """iTunes search answering `album` with `image`, and serving it, each
+    answer `delay` seconds late."""
     hits = []
     base_holder = {}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             hits.append(self.path)
+            time.sleep(delay)
             if self.path.startswith("/search"):
                 body = json.dumps({"results": [
                     {"artistName": "Artist", "collectionName": album, "trackCount": 1,
@@ -1255,3 +1257,234 @@ def test_a_batch_replaces_a_small_embedded_cover_too(fa, monkeypatch, tmp_path):
     overlap.batch_fetch_art(None, [album], force=False, quiet=True)
     assert placed == [(1200, 1200)]
     assert not os.path.exists(os.fsdecode(embedded.path))
+
+
+# --- the cover in the tag write (8.) -----------------------------------------------
+
+# A metadata source that matches whatever it is given, so the import APPLIES a
+# match and the files stage writes tags (an as-is import writes none).
+MATCHALL = """
+import os, time
+from beets.autotag.hooks import AlbumInfo, TrackInfo
+from beets.metadata_plugins import MetadataSourcePlugin
+from beets.plugins import BeetsPlugin
+
+
+class MatchAll(MetadataSourcePlugin):
+    def candidates(self, items, artist, album, va_likely):
+        tracks = [TrackInfo(title=i.title, track_id=f"t{n}", index=n, length=i.length)
+                  for n, i in enumerate(items, 1)]
+        yield AlbumInfo(tracks=tracks, album=album, album_id="fake-1", artist=artist,
+                        artist_id="fake-artist", data_source=self.data_source)
+
+    def item_candidates(self, item, artist, title):
+        return []
+
+    def album_for_id(self, album_id):
+        return None
+
+    def track_for_id(self, track_id):
+        return None
+"""
+
+# An import stage after fetchart's: holds each album there for WAIT_STAGE
+# seconds, so the cover's fetch has finished before the files stage writes.
+WAITSTAGE = """
+import os, time
+from beets.plugins import BeetsPlugin
+
+
+class WaitStage(BeetsPlugin):
+    def __init__(self):
+        super().__init__()
+        self.import_stages = [self.hold]
+
+    def hold(self, session, task):
+        time.sleep(float(os.environ.get("WAIT_STAGE", "0")))
+"""
+
+
+def _applied_import(tmp_path, embedded_art=None, itunes_delay=0.0, wait=1.5,
+                    tracks=2, embedart="  auto: yes\n  ifempty: yes\n",
+                    fake_plugins=None):
+    """A real import, APPLYing a match, of one album of `tracks` tracks
+    (carrying `embedded_art` if given), with iTunes answering a 1200px blue
+    cover. Returns (embedded images per track, cover file, beettiming spans,
+    iTunes hits, beets' stderr)."""
+    from PIL import Image
+
+    mediafile = pytest.importorskip("mediafile")
+    fakedir = tmp_path / "fakeplugs"
+    fakedir.mkdir()
+    (fakedir / "pointitunes.py").write_text(POINTITUNES, encoding="utf-8")
+    (fakedir / "matchall.py").write_text(MATCHALL, encoding="utf-8")
+    (fakedir / "waitstage.py").write_text(WAITSTAGE, encoding="utf-8")
+    for name, source in (fake_plugins or {}).items():
+        (fakedir / f"{name}.py").write_text(source, encoding="utf-8")
+    beetsdir = tmp_path / "beetsdir"
+    beetsdir.mkdir()
+    lib = tmp_path / "lib.db"
+    timing = tmp_path / "timing.jsonl"
+    (beetsdir / "config.yaml").write_text(
+        f"directory: {(tmp_path / 'music').as_posix()}\n"
+        f"library: {lib.as_posix()}\n"
+        f"pluginpath: [{PLUGS.as_posix()}, {fakedir.as_posix()}]\n"
+        "plugins: matchall pointitunes fetchart embedart beettiming fastart waitstage"
+        + "".join(f" {name}" for name in (fake_plugins or {})) + "\n"
+        f"beettiming:\n  path: {timing.as_posix()}\n"
+        "fetchart:\n  sources: [itunes]\n  store_source: yes\n  minwidth: 300\n"
+        "embedart:\n" + embedart +
+        "fastart:\n  workers: 2\n  prefer_width: 1000\n"
+        "import:\n  move: yes\n  write: yes\n  quiet: yes\n  autotag: yes\n"
+        "  resume: no\n  incremental: no\n",
+        encoding="utf-8")
+    stage = tmp_path / "stage"
+    for n in range(1, tracks + 1):
+        _wav(stage / "Album 404" / f"0{n}.wav", album="Album 404", title=f"Song {n}",
+             track=n, art=embedded_art)
+    server, base, hits = _big_itunes("Album 404", _png((1200, 1200), (0, 0, 200)),
+                                     delay=itunes_delay)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "beets", "import", str(stage)],
+            env={**os.environ, "BEETSDIR": str(beetsdir), "PYTHONUTF8": "1",
+                 "ITUNES_BASE": base, "WAIT_STAGE": str(wait)},
+            capture_output=True, text=True, timeout=180)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result.returncode == 0, result.stderr
+
+    with sqlite3.connect(lib) as db:
+        (artpath,) = db.execute("SELECT artpath FROM albums").fetchone()
+        paths = [r[0] for r in db.execute("SELECT path FROM items ORDER BY track")]
+    assert len(paths) == tracks
+    music = tmp_path / "music"
+    cover = Image.open(music / os.fsdecode(artpath)).convert("RGB")
+    embedded = []
+    for path in paths:
+        images = mediafile.MediaFile(str(music / os.fsdecode(path))).images or []
+        embedded.append([Image.open(io.BytesIO(i.data)).convert("RGB") for i in images])
+    spans = [json.loads(line) for line in timing.read_text(encoding="utf-8").splitlines()]
+    return embedded, cover, spans, hits, result.stderr
+
+
+def _writes(spans):
+    """beettiming's file writes, by who asked for them."""
+    out = {}
+    for s in spans:
+        if s.get("kind") == "item" and s["name"] == "write":
+            out[s.get("parent")] = out.get(s.get("parent"), 0) + 1
+    return out
+
+
+def test_the_cover_goes_in_with_the_tags_one_write_per_track(tmp_path):
+    embedded, cover, spans, _hits, _err = _applied_import(tmp_path)
+    assert cover.size == (1200, 1200) and cover.getpixel((0, 0)) == (0, 0, 200)
+    for images in embedded:
+        assert len(images) == 1
+        assert images[0].size == (1200, 1200) and images[0].getpixel((0, 0)) == (0, 0, 200)
+    # The files stage's own write carried it; embedart had nothing left to do.
+    assert _writes(spans) == {"files": 2}
+
+
+def test_a_small_embedded_cover_is_replaced_in_the_same_write(tmp_path):
+    embedded, cover, spans, hits, _err = _applied_import(
+        tmp_path, embedded_art=_png((500, 500), (0, 200, 0)))
+    assert any(p.startswith("/search") for p in hits)
+    assert cover.size == (1200, 1200)
+    for images in embedded:
+        assert len(images) == 1 and images[0].size == (1200, 1200)
+        assert images[0].getpixel((0, 0)) == (0, 0, 200)
+    # Not the re-embed after the tags: fastart's art_set wrote nothing.
+    assert _writes(spans) == {"files": 2}
+
+
+def test_a_big_enough_embedded_cover_is_kept_and_not_written_again(tmp_path):
+    embedded, cover, spans, hits, _err = _applied_import(
+        tmp_path, embedded_art=_png((1000, 1000), (0, 200, 0)))
+    assert not any(p.startswith("/search") for p in hits)
+    assert cover.size == (1000, 1000) and cover.getpixel((0, 0)) == (0, 200, 0)
+    for images in embedded:
+        assert len(images) == 1 and images[0].getpixel((0, 0)) == (0, 200, 0)
+    assert _writes(spans) == {"files": 2}
+
+
+def test_a_fetch_still_going_at_write_time_is_embedded_by_embedart(tmp_path):
+    # iTunes answers late and nothing holds the album back: the files are
+    # written before the cover is known, so embedart embeds it, as before.
+    embedded, cover, spans, _hits, _err = _applied_import(
+        tmp_path, itunes_delay=1.5, wait=0)
+    assert cover.size == (1200, 1200)
+    for images in embedded:
+        assert len(images) == 1 and images[0].getpixel((0, 0)) == (0, 0, 200)
+    assert _writes(spans) == {"files": 2, "embedart:art_set": 2}
+
+
+def test_embedart_maxwidth_is_applied_to_the_cover_written_with_the_tags(tmp_path):
+    embedded, cover, spans, _hits, _err = _applied_import(
+        tmp_path, tracks=1, embedart="  auto: yes\n  ifempty: yes\n  maxwidth: 600\n")
+    assert cover.size == (1200, 1200)  # the file keeps fetchart's size
+    assert embedded[0][0].size == (600, 600)
+    assert _writes(spans) == {"files": 1}
+
+
+@pytest.mark.parametrize("settings,applies", [
+    ({}, True),
+    ({"auto": False}, False),
+    # Not mirrored: embedart's similarity check, and its clearing on import.
+    # (Without ImageMagick embedart sets compare_threshold back to 0 itself.)
+    ({"compare_threshold": 10}, False),
+    ({"clearart_on_import": True}, False),
+    ({"maxwidth": 600, "ifempty": True, "remove_art_file": True}, True),
+])
+def test_embedding_at_write_only_where_embedart_is_mirrored(fa, settings, applies):
+    from beets import config
+
+    view = config["fastart_test_embedart"]
+    view.set({"auto": True, "compare_threshold": 0, "clearart_on_import": False,
+              "maxwidth": 0, "ifempty": False, "remove_art_file": False, **settings})
+    assert fa.EmbedAtWrite.applies(SimpleNamespace(config=view)) is applies
+
+
+# Files that refuse any embedded image: saving one raises, as mutagen does on
+# a picture frame the format can't hold.
+REFUSEIMAGES = """
+import mediafile
+from beets.plugins import BeetsPlugin
+
+_update, _save = mediafile.MediaFile.update, mediafile.MediaFile.save
+
+
+def update(self, dict):
+    self._has_images = bool(dict.get("images"))
+    return _update(self, dict)
+
+
+def save(self, **kwargs):
+    if getattr(self, "_has_images", False):
+        raise mediafile.UnreadableFileError(self.path, "no pictures in this file")
+    return _save(self, **kwargs)
+
+
+mediafile.MediaFile.update = update
+mediafile.MediaFile.save = save
+
+
+class RefuseImages(BeetsPlugin):
+    pass
+"""
+
+
+def test_a_file_refusing_the_cover_still_gets_its_tags(tmp_path):
+    mediafile = pytest.importorskip("mediafile")
+    embedded, _cover, spans, _hits, err = _applied_import(
+        tmp_path, tracks=1, fake_plugins={"refuseimages": REFUSEIMAGES})
+    assert "refused the cover with its tags" in err, err
+    assert embedded == [[]]  # no cover: embedart's own try is refused too
+    with sqlite3.connect(tmp_path / "lib.db") as db:
+        (path,) = db.execute("SELECT path FROM items").fetchone()
+    # The match's tags were written all the same.
+    assert mediafile.MediaFile(str(tmp_path / "music" / os.fsdecode(path))).mb_albumid == "fake-1"
+    assert _writes(spans)["files"] >= 2  # the refused write, then the tags alone
+

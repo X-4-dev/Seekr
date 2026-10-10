@@ -282,6 +282,22 @@ def test_file_writes_are_attributed_to_their_caller(imported):
     _one(records, kind="item", name="move", parent="files")
 
 
+def test_database_transactions_are_recorded_under_their_caller(imported):
+    _result, records, _timing, _tmp = imported
+    txs = _one(records, kind="db", name="transaction")
+    parents = {t.get("parent") for t in txs}
+    # The album added to the library, and each file move storing its new path.
+    assert {"library_add", "move"} <= parents, parents
+    add = _one(records, kind="db", parent="library_add")[0]
+    assert add["mutated"] and add["n_stmt"] > 0 and add["album"].endswith("album")
+    for t in txs:
+        assert t["wait_ms"] >= 0 and t["commit_ms"] >= 0
+        assert t["stmt_ms"] + t["wait_ms"] + t["commit_ms"] <= t["ms"] + 0.05
+    # Its time counts as the caller's child, not the caller's own.
+    library_add = _one(records, kind="task", name="library_add")[0]
+    assert library_add["self_ms"] <= library_add["ms"] - add["ms"] + 0.05
+
+
 def test_report_runs_on_the_output(imported):
     _result, _records, timing, _tmp = imported
     out = subprocess.run(
@@ -298,6 +314,7 @@ def test_report_runs_on_the_output(imported):
     assert ("x-discogs-ratelimit-remaining min 7, at 0 on 0; Retry-After on 1"
             in out.stdout), out.stdout
     assert "image get_size [" in out.stdout
+    assert "database transactions by caller" in out.stdout
     # beets' end-of-directory sentinel task is not counted as a second album.
     assert ", 1 albums," in out.stdout, out.stdout
     assert "Slowest 1 albums" in out.stdout, out.stdout

@@ -45,6 +45,13 @@ What is timed, and why it has to be read with the pipeline in mind:
                    them. `requested_ms` is what the caller asked for.
   kind "image"     one ArtResizer call (get_size, resize, reformat, compare...), with
                    the backend (PIL or ImageMagick, which runs a subprocess per call).
+  kind "db"        one beets database transaction (the outermost one; nested ones
+                   are part of it): `wait_ms` waiting for beets' single DB lock,
+                   which another thread's transaction holds; `stmt_ms` running
+                   its `n_stmt` SQL statements; `commit_ms` committing. `ms` is
+                   all three plus Python time in between. Recorded when it ran
+                   inside another span (`parent`: `move`, `library_add`...) and
+                   wrote something or took 5 ms or more.
   kind "session"   the whole `beet import` run.
 
 With `threaded: yes` (the default) the importer is a pipeline: each stage has its
@@ -373,6 +380,99 @@ def _item_wrapper(orig, span_name):
         with _span("item", span_name):
             return orig(self, *args, **kwargs)
     return _mark(wrapper)
+
+
+# A read-only transaction shorter than this is not recorded: beets runs one per
+# query, thousands per album.
+_DB_MIN_MS = 5.0
+_DB_STATEMENTS = ("query", "mutate", "mutate_many", "script")
+
+
+def _install_db():
+    """Time beets' database transactions: the wait for its one DB lock, the SQL,
+    the commit. The importer's stages share that lock, so a file move that waits
+    on another album's library_add shows up here as `wait_ms`."""
+    from beets.dbcore.db import Transaction
+
+    orig_enter = Transaction.__dict__.get("__enter__")
+    orig_exit = Transaction.__dict__.get("__exit__")
+    if orig_enter is None or orig_exit is None or _wrapped(orig_enter):
+        return
+
+    @functools.wraps(orig_enter)
+    def enter(self):
+        tx = getattr(_local, "tx", None)
+        if tx is not None:
+            result = orig_enter(self)
+            tx["depth"] += 1  # only once entered: a failed enter has no exit
+            return result
+        t0 = time.time()
+        p0 = time.perf_counter()
+        result = orig_enter(self)  # a root transaction: takes the DB lock
+        _local.tx = {"depth": 1, "t0": t0, "p0": p0,
+                     "wait": time.perf_counter() - p0, "n": 0, "stmt": 0.0,
+                     "mutated": False}
+        return result
+
+    @functools.wraps(orig_exit)
+    def exit_(self, exc_type, exc_value, traceback):
+        tx = getattr(_local, "tx", None)
+        if tx is None:
+            return orig_exit(self, exc_type, exc_value, traceback)
+        tx["depth"] -= 1
+        if tx["depth"] > 0:
+            return orig_exit(self, exc_type, exc_value, traceback)
+        _local.tx = None
+        c0 = time.perf_counter()
+        try:
+            return orig_exit(self, exc_type, exc_value, traceback)
+        finally:
+            try:
+                _db_record(tx, time.perf_counter() - c0)
+            except Exception:
+                pass
+
+    Transaction.__enter__ = _mark(enter)
+    Transaction.__exit__ = _mark(exit_)
+    for name in _DB_STATEMENTS:
+        orig = Transaction.__dict__.get(name)
+        if orig is not None and not _wrapped(orig):
+            setattr(Transaction, name, _db_statement_wrapper(orig, name != "query"))
+
+
+def _db_statement_wrapper(orig, mutates):
+    @functools.wraps(orig)
+    def wrapper(self, *args, **kwargs):
+        tx = getattr(_local, "tx", None)
+        if tx is None:
+            return orig(self, *args, **kwargs)
+        p0 = time.perf_counter()
+        try:
+            return orig(self, *args, **kwargs)
+        finally:
+            tx["n"] += 1
+            tx["stmt"] += time.perf_counter() - p0
+            tx["mutated"] = tx["mutated"] or mutates
+    return _mark(wrapper)
+
+
+def _db_record(tx, commit_s):
+    ms = (time.perf_counter() - tx["p0"]) * 1000.0
+    if not tx["mutated"] and ms < _DB_MIN_MS:
+        return
+    stack = _stack()
+    if not stack:
+        # Outside any timed work: `beet ls` and friends, which must not create
+        # the file. Every importer step is inside a span.
+        return
+    parent = stack[-1]
+    parent["child_ms"] += ms
+    _emit(_record("db", "transaction", tx["t0"], ms, ms, None, parent["name"],
+                  parent["task"], None,
+                  {"wait_ms": round(tx["wait"] * 1000.0, 2),
+                   "stmt_ms": round(tx["stmt"] * 1000.0, 2),
+                   "commit_ms": round(commit_s * 1000.0, 2),
+                   "n_stmt": tx["n"], "mutated": tx["mutated"]}))
 
 
 def _install_session():
@@ -788,6 +888,7 @@ class BeetTimingPlugin(BeetsPlugin):
             _install_task_methods,
             _install_duplicate_check,
             _install_items,
+            _install_db,
             _install_session,
             lambda: _install_listeners(self),
             lambda: _install_plugin_stages(self),
