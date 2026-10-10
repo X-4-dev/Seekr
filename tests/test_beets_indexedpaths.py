@@ -31,6 +31,7 @@ mediafile = pytest.importorskip("mediafile")
 
 from beets import library, util  # noqa: E402
 from beets.dbcore import query as dbquery  # noqa: E402
+from beets.dbcore.db import Database  # noqa: E402
 from beets.importer import Action, ImportTask  # noqa: E402
 from beets.plugins import BeetsPlugin  # noqa: E402
 
@@ -55,6 +56,7 @@ class BeetsPathQuery(dbquery.PathQuery):
 def plugin(monkeypatch):
     """Load the plugin as beets would, and undo its patch afterwards."""
     monkeypatch.setattr(dbquery.PathQuery, "col_clause", dbquery.PathQuery.col_clause)
+    monkeypatch.setattr(Database, "_create_connection", Database._create_connection)
     # register_listener appends to BeetsPlugin's class-level registries; give each test
     # its own list so plugin instances don't pile up across tests.
     for registry in (BeetsPlugin.listeners, BeetsPlugin._raw_listeners):
@@ -204,6 +206,40 @@ def test_a_nocase_path_index_is_not_mistaken_for_a_usable_one(plugin, lib):
     names = [r[0] for r in lib._connection().execute(
         "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'items'")]
     assert "idx_items_path" in names, names
+
+
+def test_every_connection_gets_the_bigger_page_cache(plugin, tmp_path):
+    import threading
+
+    lib = library.Library(str(tmp_path / "library.db"), str(tmp_path))
+    sizes = [lib._connection().execute("PRAGMA cache_size").fetchone()[0]]
+    # beets opens one connection per thread: the importer's stages each get one.
+    worker = threading.Thread(target=lambda: sizes.append(
+        lib._connection().execute("PRAGMA cache_size").fetchone()[0]))
+    worker.start()
+    worker.join()
+
+    assert sizes == [-64 * 1024, -64 * 1024]
+
+
+def test_cache_mb_0_leaves_sqlites_own_cache(monkeypatch, tmp_path):
+    monkeypatch.setattr(Database, "_create_connection", Database._create_connection)
+    spec = importlib.util.spec_from_file_location("indexedpaths", PLUGIN)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.install_cache(0)
+
+    lib = library.Library(str(tmp_path / "library.db"), str(tmp_path))
+    with sqlite3.connect(":memory:") as fresh:
+        default = fresh.execute("PRAGMA cache_size").fetchone()[0]
+    assert lib._connection().execute("PRAGMA cache_size").fetchone()[0] == default
+
+
+def test_installing_twice_wraps_once(plugin, tmp_path):
+    type(plugin).__init__.__globals__["install_cache"](32)
+
+    lib = library.Library(str(tmp_path / "library.db"), str(tmp_path))
+    assert lib._connection().execute("PRAGMA cache_size").fetchone()[0] == -32 * 1024
 
 
 def test_a_real_beet_command_creates_the_index(tmp_path):

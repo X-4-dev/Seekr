@@ -96,6 +96,21 @@ its original download behind in beets' temp dir.
    backfill) fetch `workers` albums at a time too; art is placed in order. An
    album no source had art for is stamped `art_tried` (unix time).
 
+8. The cover goes in with the tags (`embed_at_write`). embedart embeds on
+   `art_set`, after the files stage has already written each file's tags: a
+   second write per file, and a whole-file rewrite, as the cover outgrows the
+   tag padding. Measured on the music server (run 939a8918, 2026-10-10): 16.9 of
+   the files stage's 55.6 minutes went to those second writes, with the files
+   stage the import's bottleneck. Since the fetch runs ahead (1.), the cover is
+   usually known by the time the files stage writes an album's tags, so it is
+   added to that write: beets' `write` event lets a listener extend the tags.
+   Exactly what embedart would have embedded (its maxwidth, its `ifempty`: a
+   track that already has art keeps it, unless the cover replaces a small
+   embedded one, 2.), and embedart's own pass then skips an album whose every
+   track has it. A fetch not finished at that point, a track whose write
+   failed, or an embedart setting this doesn't mirror (`compare_threshold`,
+   `clearart_on_import`) leaves it to embedart, as before.
+
 With beettiming loaded, each album gets an `art` span `fetch` (on the pool
 thread: which source won, how) and `wait` (how long the file stage waited for the
 art). If `wait` stays near zero, art no longer holds up the import.
@@ -118,6 +133,7 @@ Config (all optional):
         prefer_width: 1000      # 0: the first fitting cover wins
         host_failures: 3        # failed requests in a row before a host is skipped
         host_cooldown: 300      # seconds it is skipped for
+        embed_at_write: yes     # see 8.
 
 Needs discogspacer.py in the same pluginpath when `itunes_proxy` is set (it
 need not be in `plugins:`).
@@ -143,7 +159,8 @@ _stats = {"albums": 0, "embedded": 0, "embedded_replaced": 0, "failed": 0,
           "no_art": 0,
           "itunes_searches": 0, "itunes_rejected": 0, "itunes_429": 0,
           "lastfm_rejected": 0, "host_skips": 0, "itunes_more_stores": 0,
-          "itunes_found_elsewhere": 0}
+          "itunes_found_elsewhere": 0, "albums_embedded_at_write": 0,
+          "tracks_embedded_at_write": 0}
 
 
 def _count(key, n=1):
@@ -965,6 +982,44 @@ class Candidates(dict):
     def __init__(self, validated):
         super().__init__()
         self._validated = validated
+        self._lock = threading.Lock()
+        #: album id -> its import task, for EmbedAtWrite.
+        self._by_album = {}
+
+    def __setitem__(self, task, value):
+        dict.__setitem__(self, task, value)
+        album_id = getattr(getattr(task, "album", None), "id", None)
+        if album_id is not None:
+            with self._lock:
+                self._by_album[album_id] = task
+
+    def ready(self, album_id):
+        """The cover fetched for that album, once its fetch has finished: None
+        while it's still going, and when there is none. Never waits."""
+        with self._lock:
+            task = self._by_album.get(album_id)
+        if task is None:
+            return None
+        value = dict.get(self, task)
+        if isinstance(value, Pending):
+            future = value.future
+            if not future.done() or future.cancelled():
+                return None
+            try:
+                value = future.result()
+            except Exception:
+                return None
+        return value
+
+    def finished(self, album_id):
+        """Whether that album has no fetch still going (none was started, or
+        it has finished)."""
+        with self._lock:
+            task = self._by_album.get(album_id)
+        if task is None:
+            return True
+        value = dict.get(self, task)
+        return not (isinstance(value, Pending) and not value.future.done())
 
     def _resolve(self, task):
         value = dict.get(self, task)
@@ -973,6 +1028,7 @@ class Candidates(dict):
                 value = value.future.result()
             if value is None:
                 dict.pop(self, task)
+                self._forget(task)
                 return None
             dict.__setitem__(self, task, value)
         if value is not None:
@@ -987,10 +1043,18 @@ class Candidates(dict):
 
     def pop(self, task, *default):
         if task in self:
+            self._forget(task)
             return dict.pop(self, task)
+        self._forget(task)
         if default:
             return default[0]
         raise KeyError(task)
+
+    def _forget(self, task):
+        album_id = getattr(getattr(task, "album", None), "id", None)
+        with self._lock:
+            if self._by_album.get(album_id) is task:
+                del self._by_album[album_id]
 
     def drain(self):
         """Forget every entry, deleting the downloads nobody will place."""
@@ -1011,6 +1075,8 @@ class Candidates(dict):
                 except Exception:
                     pass
         self.clear()
+        with self._lock:
+            self._by_album.clear()
 
 
 class Overlap:
@@ -1199,6 +1265,154 @@ class Overlap:
             return candidate
 
 
+# --------------------------------------------------- the cover in the tag write
+
+
+class _AlbumEmbed:
+    """One album's cover, while its tracks are written."""
+
+    def __init__(self, image, keep_existing):
+        self.image = image                  # dropped once the files are done
+        self.keep_existing = keep_existing  # embedart's ifempty applies
+        self.sent = set()                   # item ids being written with it
+        self.done = set()                   # ...written, or keeping their own
+
+
+class EmbedAtWrite:
+    """Puts the album's cover into the files stage's tag write (see 8.)."""
+
+    def __init__(self, candidates, embedart):
+        self.candidates = candidates
+        self.embedart = embedart
+        self._lock = threading.Lock()
+        self._albums = {}  # album id -> _AlbumEmbed, or None: embedart's job
+
+    @staticmethod
+    def applies(embedart):
+        """Whether embedart's settings are ones this mirrors exactly."""
+        cfg = embedart.config
+        return (bool(cfg["auto"].get(bool))
+                and not cfg["compare_threshold"].get(int)
+                and not cfg["clearart_on_import"].get(bool))
+
+    def _decide(self, album_id):
+        """The album's _AlbumEmbed; None: embedart's job; False: not known yet."""
+        from beets import util
+        from beetsplug._utils import art
+
+        if not self.candidates.finished(album_id):
+            return False
+        candidate = self.candidates.ready(album_id)
+        if candidate is None or not getattr(candidate, "path", None):
+            return None
+        maxwidth = self.embedart.config["maxwidth"].get(int)
+        path = candidate.path
+        try:
+            # As embedart's process_album does: its maxwidth, quality 0.
+            if maxwidth:
+                path = art.resize_image(self.embedart._log, path, maxwidth, 0)
+            image = art.mediafile_image(path, maxwidth)
+        except Exception as exc:
+            _log.debug("fastart: cover not embedded at write: {}", exc)
+            return None
+        finally:
+            if path != candidate.path:
+                try:
+                    util.remove(path)
+                except Exception:
+                    pass
+        if image.mime_type not in ("image/jpeg", "image/png"):
+            return None  # embedart refuses these too
+        keep = (self.embedart.config["ifempty"].get(bool)
+                and not getattr(candidate, "_fastart_reembed", False))
+        _count("albums_embedded_at_write")
+        return _AlbumEmbed(image, keep)
+
+    def _album(self, album_id):
+        with self._lock:
+            state = self._albums.get(album_id, False)
+        if state is False:
+            state = self._decide(album_id)
+            if state is False:
+                return None  # still fetching: embedart's job for this track
+            with self._lock:
+                state = self._albums.setdefault(album_id, state)
+        return state
+
+    def on_write(self, item, tags):
+        if "images" in tags:
+            return  # an embed of its own: embedart's, importguard's
+        album_id = getattr(item, "album_id", None)
+        if not album_id:
+            return
+        state = self._album(album_id)
+        if state is None or state.image is None:
+            return
+        if state.keep_existing:
+            from beetsplug._utils import art
+
+            if art.get_art(self.embedart._log, item):
+                state.done.add(item.id)  # embedart's ifempty keeps it too
+                return
+        tags["images"] = [state.image]
+        state.sent.add(item.id)
+
+    def on_after_write(self, item):
+        with self._lock:
+            state = self._albums.get(getattr(item, "album_id", None))
+        if state and item.id in state.sent:
+            state.sent.discard(item.id)
+            state.done.add(item.id)
+            _count("tracks_embedded_at_write")
+
+    def files_done(self, album_id):
+        """The album's files are written: its cover's bytes are not needed."""
+        with self._lock:
+            state = self._albums.get(album_id)
+        if state:
+            state.image = None
+
+    def covers(self, album):
+        """True when every track of `album` got the cover at write, or kept
+        its own under ifempty: embedding it again would change nothing."""
+        with self._lock:
+            state = self._albums.get(album.id)
+        if not state or not state.done:
+            return False
+        try:
+            ids = {item.id for item in album.items()}
+        except Exception:
+            return False
+        return bool(ids) and ids <= state.done
+
+    def clear(self):
+        with self._lock:
+            self._albums.clear()
+
+
+#: The EmbedAtWrite of the running import, for the embed_album guard.
+_embedder = None
+
+
+def guard_embed_album(art_module):
+    """Make art.embed_album (embedart's art_set handler, fastart's re-embed)
+    skip an album whose tracks all got the cover at write."""
+    orig = art_module.embed_album
+    if getattr(orig, "_fastart", False):
+        return
+
+    @functools.wraps(orig)
+    def embed_album(log, album, *args, **kwargs):
+        embedder = _embedder
+        if embedder is not None and embedder.covers(album):
+            log.debug("fastart: {} already has its cover in every track", album)
+            return None
+        return orig(log, album, *args, **kwargs)
+
+    embed_album._fastart = True
+    art_module.embed_album = embed_album
+
+
 def mark_reembed(album, candidate):
     """Flag `album` for FastArt._art_set when `candidate` replaced a small
     embedded cover: embedart with `ifempty` would leave the small one in the
@@ -1363,6 +1577,23 @@ def _musicbrainz_root():
     return f"{'https' if https else 'http'}://{host}/ws/2"
 
 
+def _tag_write_hooks(owner):
+    """`write`/`after_write` listeners for `owner`, on a plugin object of their
+    own. Embedding a cover writes the files, so these events fire INSIDE
+    fastart's own art_set listener (the re-embed), and beets asserts that a
+    plugin's listener is never entered while another of its listeners runs.
+    Defined in here, not at module level, so beets' loader doesn't take it for
+    the plugin."""
+
+    class FastArtTags(BeetsPlugin):
+        pass
+
+    hooks = FastArtTags("fastart_tags")
+    hooks.register_listener("write", owner._write)
+    hooks.register_listener("after_write", owner._after_write)
+    return hooks
+
+
 class FastArt(BeetsPlugin):
     def __init__(self):
         super().__init__()
@@ -1388,13 +1619,17 @@ class FastArt(BeetsPlugin):
             "prefer_width": 1000,
             "host_failures": 3,
             "host_cooldown": 300,
+            "embed_at_write": True,
         })
         self.overlap = None
+        self.embedder = None
         self.register_listener("pluginload", self._install)
         self.register_listener("import_begin", self._import_begin)
         self.register_listener("import", self._report)
         self.register_listener("cli_exit", self._cli_exit)
         self.register_listener("art_set", self._art_set)
+        self.register_listener("import_task_files", self._task_files)
+        self._tag_hooks = _tag_write_hooks(self)
 
     def _install(self, **_kwargs):
         from beets import plugins
@@ -1475,13 +1710,51 @@ class FastArt(BeetsPlugin):
         self.overlap.install()
         fetchart.batch_fetch_art = self.overlap.batch_fetch_art
 
+        embedart = next((p for p in plugins.find_plugins() if p.name == "embedart"), None)
+        if (self.config["embed_at_write"].get(bool) and self.overlap.workers > 0
+                and embedart is not None):
+            if EmbedAtWrite.applies(embedart):
+                from beetsplug._utils import art
+
+                guard_embed_album(art)
+                self.embedder = EmbedAtWrite(self.overlap.candidates, embedart)
+            else:
+                self._log.info("fastart: embedart's compare_threshold or "
+                               "clearart_on_import is set; covers are embedded "
+                               "after the tags, by embedart")
+
     def _import_begin(self, **_kwargs):
+        global _embedder
         if self.overlap is not None:
             self.overlap.start()
+        if self.embedder is not None:
+            self.embedder.clear()
+            _embedder = self.embedder
+
+    def _write(self, item, tags, **_kwargs):
+        if _embedder is not None and self.overlap is not None and self.overlap.importing:
+            try:
+                _embedder.on_write(item, tags)
+            except Exception as exc:  # embedart still embeds it after
+                self._log.warning("fastart: cover not added to the tag write: {}", exc)
+
+    def _after_write(self, item, **_kwargs):
+        if _embedder is not None:
+            _embedder.on_after_write(item)
+
+    def _task_files(self, task, **_kwargs):
+        if _embedder is not None:
+            album_id = getattr(getattr(task, "album", None), "id", None)
+            if album_id is not None:
+                _embedder.files_done(album_id)
 
     def _report(self, **_kwargs):
+        global _embedder
         if self.overlap is not None:
             self.overlap.stop()
+        if _embedder is not None:
+            _embedder.clear()
+            _embedder = None
         if not _stats["albums"]:
             return
         self._log.info(
@@ -1491,7 +1764,9 @@ class FastArt(BeetsPlugin):
             "{itunes_rejected} with no fitting result, {itunes_429} answered 429, "
             "{itunes_more_stores} in other stores ({itunes_found_elsewhere} found); "
             "Last.fm: {lastfm_rejected} answers for another album; {host_skips} requests "
-            "skipped while their host was failing", **_stats)
+            "skipped while their host was failing; covers written with the tags: "
+            "{albums_embedded_at_write} albums, {tracks_embedded_at_write} tracks",
+            **_stats)
 
     def _art_set(self, album, **_kwargs):
         """Embed a cover that replaced a small embedded one, whatever embedart's

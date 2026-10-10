@@ -545,7 +545,11 @@ Read the sections in order, because each one tells you where to look next:
    because they are read *after* the call returns.
 4. **Listeners, per-file work and image work** — if `files` is the bottleneck, this
    is where move vs. tag write vs. embedart/scrub separate out. ImageMagick runs a
-   subprocess per call, so `image` rows on that backend are worth a look.
+   subprocess per call, so `image` rows on that backend are worth a look. Below
+   it, **database transactions by caller**: beets has ONE database lock, so a
+   `move` row with a large `wait` is a file move waiting for another thread's
+   transaction (a `library_add`); `sql` and `commit` say what the holder spent
+   its time on.
 5. **The slowest albums end to end**, then any spans that raised.
 
 Two traps worth knowing before you draw a conclusion:
@@ -603,6 +607,19 @@ per-track scan. Their image ships the plugin and loads it; see Soularr's README.
    ~18s to well under 1s per album. The expected bottleneck after that is the
    metadata lookup (~5.7s per album), then fetchart. That is when Deezer's and
    Discogs' `search_limit` start to matter.
+
+**Page cache** (`indexedpaths.cache_mb`, default 64; 0 = SQLite's own 2 MB). Run
+`939a8918` (2026-10-10, ~1.9M items) still spent 45-50 ms per track in
+`library_add`, holding that one lock, and the first file move of the next album
+waited for it: ~10 minutes of a 56-minute import, with the files stage the
+bottleneck. A 2 MB cache holds a sliver of the items table's indexes, so
+inserts read index pages back from disk, and a transaction that outgrows the
+cache spills to the file early (an extra journal sync each time). Every
+connection beets opens (one per thread that touches the library) gets the
+bigger cache. It fills only with pages actually read, so the cost is memory as
+used, at most `cache_mb` per thread. Nothing is stored in the library file.
+Rollback: `indexedpaths: {cache_mb: 0}`. The beettiming report's database block
+shows whether it worked: `library_add`'s `sql` time, and `move`'s `wait`.
 
 ## Deploying `filenametracks`
 
@@ -810,6 +827,18 @@ docstring):
    errors does not cost the album the cover already held.
 7. **Batches** (`beet fetchart`, `importcheck --repair`) fetch 8 albums at a
    time too.
+8. **The cover goes in with the tags** (`embed_at_write: yes`). embedart embeds
+   on `art_set`, after the files stage has written the tags: a second write of
+   every file, a whole-file rewrite once the cover outgrows the tag padding. Run
+   `939a8918` (2026-10-10): 16.9 of the files stage's 55.6 minutes, with the
+   files stage the bottleneck. The fetch (1.) has usually finished by the time
+   the files stage writes an album, so the cover is added to that write
+   instead: exactly what embedart would embed (its `maxwidth`; its `ifempty`,
+   except for a small embedded cover being replaced, 2.). embedart's own pass
+   then skips the album. A fetch still going at that point, a track whose
+   write failed, and embedart's `compare_threshold` or `clearart_on_import`
+   leave it to embedart, as before. The `fastart:` summary line counts
+   "covers written with the tags".
 
 fetchart itself: `minwidth: 300` (the old `midwidth: 400` was a typo, so no
 minimum applied, and Amazon's 1x1 placeholder for an unknown ASIN would pass),
@@ -847,7 +876,9 @@ zero means art no longer holds up the import.
    `fastart: not installed, this fetchart differs ...` and fetchart runs as before.
 4. After the next import, `beettiming_report.py` shows the art block, and the
    import log ends with a `fastart:` line (albums, embedded, iTunes searches,
-   rejections, 429s).
+   rejections, 429s, covers written with the tags). With 8., the report's
+   `write (from embedart:art_set)` and `write (from fastart:art_set)` rows
+   should be near zero.
 5. Wrong art since: `beet ls -a art_match:release-group` etc.;
    `beet ls -a art_source:itunes -f '$albumartist - $album'` to eyeball.
 6. Art after every import: `autotag.sh` runs `importcheck --repair --since-item`
@@ -858,7 +889,8 @@ zero means art no longer holds up the import.
    source had wait `AUTOTAG_ART_RETRY_DAYS`, default 7). By hand:
    `beet importcheck --repair --art-backfill 2000`.
 
-Rollback: drop `fastart` from `plugins:`; put the old `sources:` back.
+Rollback: drop `fastart` from `plugins:`; put the old `sources:` back. For 8.
+alone: `fastart: {embed_at_write: no}`.
 
 ## Deploying `importguard`
 

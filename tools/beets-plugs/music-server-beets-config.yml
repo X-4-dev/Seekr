@@ -9,6 +9,11 @@ plugins: duplicates fetchart embedart musicbrainz deezer discogs missing mbsync 
 beettiming:
   path: /home/debian/beets/beettiming.jsonl
 
+indexedpaths:
+  # 2026-10-10: SQLite page cache per connection (default 2 MB). library_add
+  # took 45-50 ms per track holding beets' one DB lock; file moves waited.
+  cache_mb: 64
+
 import:
     move: yes
     copy: no
@@ -51,6 +56,9 @@ deezer:
 
 fastart:
     workers: 8
+    # 2026-10-10: the cover goes into the files stage's tag write instead of a
+    # second write of every file after it (16.9 of 55.6 files-stage minutes).
+    embed_at_write: yes
     itunes_proxy: http://100.64.10.14:3128   # iTunes searches over the rotator's 13 exits + this IP
     itunes_lanes: 13
     itunes_per_minute: 20

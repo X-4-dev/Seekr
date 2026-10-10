@@ -307,10 +307,18 @@ def run_report(run_id, meta, spans, top):
         if bodies:
             out.append("   streamed bodies, read after the call returned "
                        "(fetchart's image downloads):")
-            for host, reads in sorted(bodies.items(), key=lambda kv: -sum(r["ms"] for r in kv[1])):
+            ranked_hosts = sorted(bodies.items(),
+                                  key=lambda kv: -sum(r.get("bytes", 0) for r in kv[1]))
+            for host, reads in ranked_hosts[:top]:
                 total_bytes = sum(r.get("bytes", 0) for r in reads)
                 out.append(f"     {host:<32} {len(reads):>6} bodies "
                            f"{total_bytes / 1_048_576:>8.1f} MB {fmt_s(sum(r['ms'] for r in reads)):>8}")
+            rest = [r for _, reads in ranked_hosts[top:] for r in reads]
+            if rest:
+                # Cover Art Archive alone redirects to 200+ archive.org mirrors.
+                out.append(f"     {f'{len(ranked_hosts) - top} more hosts':<32} {len(rest):>6} bodies "
+                           f"{sum(r.get('bytes', 0) for r in rest) / 1_048_576:>8.1f} MB "
+                           f"{fmt_s(sum(r['ms'] for r in rest)):>8}")
 
         limits = ratelimit_summary(spans)
         if limits:
@@ -356,6 +364,28 @@ def run_report(run_id, meta, spans, top):
         for key, values in sorted(images.items(), key=lambda kv: -sum(kv[1])):
             out.append(stats_row(key, values, wall_ms))
 
+    # 4b. Database transactions: who waited for beets' one DB lock, and what the
+    # holders spent their time on.
+    db = defaultdict(list)
+    for s in spans:
+        if s["kind"] == "db":
+            db[s.get("parent") or "(top level)"].append(s)
+    if db:
+        out.append("")
+        out.append("   database transactions by caller (wait = for beets' one DB lock, "
+                   "held by another thread)")
+        out.append(f"  {'caller':<34} {'count':>7} {'total':>8} {'wait':>8} {'sql':>8} "
+                   f"{'commit':>8} {'stmts':>7} {'p50':>7} {'p90':>7}")
+        for name, txs in sorted(db.items(), key=lambda kv: -sum(t["ms"] for t in kv[1])):
+            ms = [t["ms"] for t in txs]
+            out.append(
+                f"  {name:<34} {len(txs):>7} {fmt_s(sum(ms)):>8} "
+                f"{fmt_s(sum(t.get('wait_ms', 0.0) for t in txs)):>8} "
+                f"{fmt_s(sum(t.get('stmt_ms', 0.0) for t in txs)):>8} "
+                f"{fmt_s(sum(t.get('commit_ms', 0.0) for t in txs)):>8} "
+                f"{sum(t.get('n_stmt', 0) for t in txs):>7} "
+                f"{pct(ms, .5) / 1000:>6.2f}s {pct(ms, .9) / 1000:>6.2f}s")
+
     # 5. The slowest albums, end to end.
     per_album = defaultdict(lambda: {"album": "", "steps": defaultdict(float)})
     for s in spans:
@@ -392,6 +422,11 @@ def main(argv=None):
     parser.add_argument("--run", help="only this run id (default: every run, one report each)")
     parser.add_argument("--top", type=int, default=10)
     args = parser.parse_args(argv)
+    # Album paths are not ASCII; a Windows console's cp1252 would raise on them.
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
 
     meta, spans = load(args.files, args.run)
     by_run = defaultdict(list)

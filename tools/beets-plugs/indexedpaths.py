@@ -24,12 +24,27 @@ Every path query benefits: the importer's, `beet ls/rm/move path:...`, and other
 plugins'. Case-insensitive filesystems keep beets' own query: it compares
 BYTELOWER(path), which no index can serve.
 
+Second, a bigger SQLite page cache on every connection beets opens (`cache_mb`,
+default 64 MB, 0 = SQLite's own 2 MB). Measured by beettiming on the music server
+(run 939a8918, 2026-10-10, ~1.9M items): adding an album to the library took about
+45-50 ms per track, inside the transaction that holds beets' only DB lock, so the
+next file move waited for it (~10 minutes of a 56-minute import). A 2 MB cache
+holds a sliver of the items table's indexes: each insert reads index pages back
+from disk, and a transaction whose changes outgrow the cache spills them to the
+file early, which costs an extra journal sync each time. The cache lives as long
+as the connection and holds only pages read, so it costs memory only as it is used,
+per thread that touches the library.
+
+    indexedpaths:
+        cache_mb: 64
+
 The music server's copy is tools/beets-plugs/indexedpaths.py, kept byte-identical.
 """
+import functools
 import sqlite3
 
 from beets.dbcore import query as dbquery
-from beets.dbcore.db import DBAccessError
+from beets.dbcore.db import Database, DBAccessError
 from beets.plugins import BeetsPlugin
 
 # The music server's library already had this exact index, made by hand at some point.
@@ -52,10 +67,38 @@ def _indexed_col_clause(self):
     )
 
 
+def install_cache(cache_mb):
+    """Give every connection beets opens from now on a `cache_mb` page cache.
+    beets opens one per thread, on first use; plugins load before the library
+    opens, so this covers all of them."""
+    if cache_mb <= 0:
+        return
+    orig = Database._create_connection
+    orig = getattr(orig, "_indexedpaths_orig", orig)
+
+    @functools.wraps(orig)
+    def create_connection(self):
+        conn = orig(self)
+        try:
+            # Negative: KiB rather than pages.
+            conn.execute(f"PRAGMA cache_size = -{int(cache_mb) * 1024}")
+        except sqlite3.Error:
+            pass  # a smaller cache is only slower
+        return conn
+
+    create_connection._indexedpaths_orig = orig
+    Database._create_connection = create_connection
+
+
 class IndexedPaths(BeetsPlugin):
     def __init__(self):
         super().__init__()
+        self.config.add({"cache_mb": 64})
         dbquery.PathQuery.col_clause = _indexed_col_clause
+        try:
+            install_cache(self.config["cache_mb"].get(int))
+        except Exception as exc:  # a typo must not stop every beet command
+            self._log.warning("page cache not set: {}", exc)
         self.register_listener("library_opened", self.create_index)
 
     def create_index(self, lib):
