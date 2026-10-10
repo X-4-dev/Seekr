@@ -801,7 +801,8 @@ docstring):
    Wikipedia (whole-name match). Not used: filesystem (Platinum Notes cuts folder
    art before the music server), albumart.org (down), Google (needs a key).
 6. **Bigger covers** (`prefer_width: 1000`): a fitting cover under 1000px is
-   held while the other sources are asked for a bigger one.
+   held while the other sources are asked for a bigger one. A later source that
+   errors does not cost the album the cover already held.
 7. **Batches** (`beet fetchart`, `importcheck --repair`) fetch 8 albums at a
    time too.
 
@@ -815,7 +816,9 @@ today's setup, some of those wrong).
 
 Also, for every fetchart request:
 - connections are kept alive;
-- a connection error or 5xx is retried twice;
+- a connection error or 5xx is retried twice, with at most a 1 s backoff: a
+  `Retry-After` is not obeyed, so a server asking for minutes cannot stall a
+  worker (and the album waiting on it);
 - a host that fails 3 requests in a row is skipped for 5 minutes
   (`host_failures`, `host_cooldown`; Cover Art Archive has bad spells);
 - Cover Art Archive is asked for `/release/<mbid>/front-1200` directly
@@ -830,11 +833,11 @@ zero means art no longer holds up the import.
 1. Copy `fastart.py` into `/home/debian/beets/plugins`, beside `discogspacer.py`
    (the lanes come from there; it needn't be in `plugins:` for this).
 2. Add `fastart` to `plugins:` (order does not matter), and the `fetchart:` and
-   `fastart:` blocks from `music-server-beets-config.yml`: sources
-   `coverart: release, cover_art_url, itunes, lastfm, spotify,
-   coverart: releasegroup` (exact by ID first: Cover Art Archive for a
-   MusicBrainz match, Deezer's own cover for a Deezer match),
-   `maxwidth: 1200`, `store_source: yes`, `fastart.itunes_proxy`.
+   `fastart:` blocks from `music-server-beets-config.yml`: `minwidth: 300`,
+   `enforce_ratio: 5%`, `maxwidth: 1200`, `store_source: yes`, and
+   `fastart.sources` in the order of item 5 (exact by ID first: Cover Art
+   Archive for a MusicBrainz match, the matched source's own cover; release-group
+   covers last), `prefer_width: 1000`, `fastart.itunes_proxy`.
 3. `beet version` lists `fastart`. A fetchart that differs from beets 2.14.1's logs
    `fastart: not installed, this fetchart differs ...` and fetchart runs as before.
 4. After the next import, `beettiming_report.py` shows the art block, and the
