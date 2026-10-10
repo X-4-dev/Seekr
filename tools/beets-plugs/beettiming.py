@@ -403,8 +403,9 @@ def _install_db():
     def enter(self):
         tx = getattr(_local, "tx", None)
         if tx is not None:
-            tx["depth"] += 1
-            return orig_enter(self)
+            result = orig_enter(self)
+            tx["depth"] += 1  # only once entered: a failed enter has no exit
+            return result
         t0 = time.time()
         p0 = time.perf_counter()
         result = orig_enter(self)  # a root transaction: takes the DB lock

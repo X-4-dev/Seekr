@@ -1305,7 +1305,8 @@ class WaitStage(BeetsPlugin):
 
 
 def _applied_import(tmp_path, embedded_art=None, itunes_delay=0.0, wait=1.5,
-                    tracks=2, embedart="  auto: yes\n  ifempty: yes\n"):
+                    tracks=2, embedart="  auto: yes\n  ifempty: yes\n",
+                    fake_plugins=None):
     """A real import, APPLYing a match, of one album of `tracks` tracks
     (carrying `embedded_art` if given), with iTunes answering a 1200px blue
     cover. Returns (embedded images per track, cover file, beettiming spans,
@@ -1318,6 +1319,8 @@ def _applied_import(tmp_path, embedded_art=None, itunes_delay=0.0, wait=1.5,
     (fakedir / "pointitunes.py").write_text(POINTITUNES, encoding="utf-8")
     (fakedir / "matchall.py").write_text(MATCHALL, encoding="utf-8")
     (fakedir / "waitstage.py").write_text(WAITSTAGE, encoding="utf-8")
+    for name, source in (fake_plugins or {}).items():
+        (fakedir / f"{name}.py").write_text(source, encoding="utf-8")
     beetsdir = tmp_path / "beetsdir"
     beetsdir.mkdir()
     lib = tmp_path / "lib.db"
@@ -1326,7 +1329,8 @@ def _applied_import(tmp_path, embedded_art=None, itunes_delay=0.0, wait=1.5,
         f"directory: {(tmp_path / 'music').as_posix()}\n"
         f"library: {lib.as_posix()}\n"
         f"pluginpath: [{PLUGS.as_posix()}, {fakedir.as_posix()}]\n"
-        "plugins: matchall pointitunes fetchart embedart beettiming fastart waitstage\n"
+        "plugins: matchall pointitunes fetchart embedart beettiming fastart waitstage"
+        + "".join(f" {name}" for name in (fake_plugins or {})) + "\n"
         f"beettiming:\n  path: {timing.as_posix()}\n"
         "fetchart:\n  sources: [itunes]\n  store_source: yes\n  minwidth: 300\n"
         "embedart:\n" + embedart +
@@ -1359,7 +1363,7 @@ def _applied_import(tmp_path, embedded_art=None, itunes_delay=0.0, wait=1.5,
     cover = Image.open(music / os.fsdecode(artpath)).convert("RGB")
     embedded = []
     for path in paths:
-        images = mediafile.MediaFile(str(music / os.fsdecode(path))).images
+        images = mediafile.MediaFile(str(music / os.fsdecode(path))).images or []
         embedded.append([Image.open(io.BytesIO(i.data)).convert("RGB") for i in images])
     spans = [json.loads(line) for line in timing.read_text(encoding="utf-8").splitlines()]
     return embedded, cover, spans, hits, result.stderr
@@ -1441,3 +1445,46 @@ def test_embedding_at_write_only_where_embedart_is_mirrored(fa, settings, applie
     view.set({"auto": True, "compare_threshold": 0, "clearart_on_import": False,
               "maxwidth": 0, "ifempty": False, "remove_art_file": False, **settings})
     assert fa.EmbedAtWrite.applies(SimpleNamespace(config=view)) is applies
+
+
+# Files that refuse any embedded image: saving one raises, as mutagen does on
+# a picture frame the format can't hold.
+REFUSEIMAGES = """
+import mediafile
+from beets.plugins import BeetsPlugin
+
+_update, _save = mediafile.MediaFile.update, mediafile.MediaFile.save
+
+
+def update(self, dict):
+    self._has_images = bool(dict.get("images"))
+    return _update(self, dict)
+
+
+def save(self, **kwargs):
+    if getattr(self, "_has_images", False):
+        raise mediafile.UnreadableFileError(self.path, "no pictures in this file")
+    return _save(self, **kwargs)
+
+
+mediafile.MediaFile.update = update
+mediafile.MediaFile.save = save
+
+
+class RefuseImages(BeetsPlugin):
+    pass
+"""
+
+
+def test_a_file_refusing_the_cover_still_gets_its_tags(tmp_path):
+    mediafile = pytest.importorskip("mediafile")
+    embedded, _cover, spans, _hits, err = _applied_import(
+        tmp_path, tracks=1, fake_plugins={"refuseimages": REFUSEIMAGES})
+    assert "refused the cover with its tags" in err, err
+    assert embedded == [[]]  # no cover: embedart's own try is refused too
+    with sqlite3.connect(tmp_path / "lib.db") as db:
+        (path,) = db.execute("SELECT path FROM items").fetchone()
+    # The match's tags were written all the same.
+    assert mediafile.MediaFile(str(tmp_path / "music" / os.fsdecode(path))).mb_albumid == "fake-1"
+    assert _writes(spans)["files"] >= 2  # the refused write, then the tags alone
+

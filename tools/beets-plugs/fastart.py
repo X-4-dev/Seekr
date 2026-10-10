@@ -985,6 +985,8 @@ class Candidates(dict):
         self._lock = threading.Lock()
         #: album id -> its import task, for EmbedAtWrite.
         self._by_album = {}
+        #: Called with the album id when a fetch is registered (EmbedAtWrite).
+        self.on_register = None
 
     def __setitem__(self, task, value):
         dict.__setitem__(self, task, value)
@@ -992,6 +994,8 @@ class Candidates(dict):
         if album_id is not None:
             with self._lock:
                 self._by_album[album_id] = task
+            if self.on_register is not None:
+                self.on_register(album_id)
 
     def ready(self, album_id):
         """The cover fetched for that album, once its fetch has finished: None
@@ -1275,7 +1279,9 @@ class _AlbumEmbed:
         self.image = image                  # dropped once the files are done
         self.keep_existing = keep_existing  # embedart's ifempty applies
         self.sent = set()                   # item ids being written with it
+        self.refused = set()                # ...whose write failed with it
         self.done = set()                   # ...written, or keeping their own
+        self.counted = False                # in albums_embedded_at_write
 
 
 class EmbedAtWrite:
@@ -1286,6 +1292,9 @@ class EmbedAtWrite:
         self.embedart = embedart
         self._lock = threading.Lock()
         self._albums = {}  # album id -> _AlbumEmbed, or None: embedart's job
+        # A new fetch for an album id starts that album afresh: a deleted
+        # album's id can be reused within one import.
+        candidates.on_register = self.forget
 
     @staticmethod
     def applies(embedart):
@@ -1325,7 +1334,6 @@ class EmbedAtWrite:
             return None  # embedart refuses these too
         keep = (self.embedart.config["ifempty"].get(bool)
                 and not getattr(candidate, "_fastart_reembed", False))
-        _count("albums_embedded_at_write")
         return _AlbumEmbed(image, keep)
 
     def _album(self, album_id):
@@ -1339,14 +1347,16 @@ class EmbedAtWrite:
                 state = self._albums.setdefault(album_id, state)
         return state
 
-    def on_write(self, item, tags):
+    def on_write(self, item, tags, path=None):
         if "images" in tags:
             return  # an embed of its own: embedart's, importguard's
+        if path is not None and path != item.path:
+            return  # a copy elsewhere (convert's): not the library file
         album_id = getattr(item, "album_id", None)
         if not album_id:
             return
         state = self._album(album_id)
-        if state is None or state.image is None:
+        if state is None or state.image is None or item.id in state.refused:
             return
         if state.keep_existing:
             from beetsplug._utils import art
@@ -1364,6 +1374,27 @@ class EmbedAtWrite:
             state.sent.discard(item.id)
             state.done.add(item.id)
             _count("tracks_embedded_at_write")
+            if not state.counted:
+                # Counted on its first track actually written with it, not when
+                # decided: under ifempty every track may keep its own.
+                state.counted = True
+                _count("albums_embedded_at_write")
+
+    def drop_cover(self, item):
+        """The write that carried the cover failed: True if it did carry it,
+        and then the retry goes without it (embedart is left to try, as
+        before this plugin). False: not ours, let the error through."""
+        with self._lock:
+            state = self._albums.get(getattr(item, "album_id", None))
+        if not state or item.id not in state.sent:
+            return False
+        state.sent.discard(item.id)
+        state.refused.add(item.id)
+        return True
+
+    def forget(self, album_id):
+        with self._lock:
+            self._albums.pop(album_id, None)
 
     def files_done(self, album_id):
         """The album's files are written: its cover's bytes are not needed."""
@@ -1392,6 +1423,32 @@ class EmbedAtWrite:
 
 #: The EmbedAtWrite of the running import, for the embed_album guard.
 _embedder = None
+
+
+def guard_item_write(item_cls):
+    """A tag write that fails while carrying the cover is tried once more
+    without it, so the tags still land. Before this plugin the tags and the
+    cover were two writes, and a file that refused the image still got its
+    tags. Covers whatever raises (mediafile.update runs outside beets' own
+    WriteError handling)."""
+    orig = item_cls.write
+    if getattr(orig, "_fastart", False):
+        return
+
+    @functools.wraps(orig)
+    def write(self, *args, **kwargs):
+        try:
+            return orig(self, *args, **kwargs)
+        except Exception as exc:
+            embedder = _embedder
+            if embedder is None or not embedder.drop_cover(self):
+                raise
+            _log.warning("fastart: {} refused the cover with its tags ({}); "
+                         "writing the tags alone", self, exc)
+            return orig(self, *args, **kwargs)
+
+    write._fastart = True
+    item_cls.write = write
 
 
 def guard_embed_album(art_module):
@@ -1716,7 +1773,10 @@ class FastArt(BeetsPlugin):
             if EmbedAtWrite.applies(embedart):
                 from beetsplug._utils import art
 
+                from beets.library import Item
+
                 guard_embed_album(art)
+                guard_item_write(Item)
                 self.embedder = EmbedAtWrite(self.overlap.candidates, embedart)
             else:
                 self._log.info("fastart: embedart's compare_threshold or "
@@ -1731,10 +1791,10 @@ class FastArt(BeetsPlugin):
             self.embedder.clear()
             _embedder = self.embedder
 
-    def _write(self, item, tags, **_kwargs):
+    def _write(self, item, tags, path=None, **_kwargs):
         if _embedder is not None and self.overlap is not None and self.overlap.importing:
             try:
-                _embedder.on_write(item, tags)
+                _embedder.on_write(item, tags, path)
             except Exception as exc:  # embedart still embeds it after
                 self._log.warning("fastart: cover not added to the tag write: {}", exc)
 

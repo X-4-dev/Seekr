@@ -71,10 +71,11 @@ def install_cache(cache_mb):
     """Give every connection beets opens from now on a `cache_mb` page cache.
     beets opens one per thread, on first use; plugins load before the library
     opens, so this covers all of them."""
-    if cache_mb <= 0:
-        return
     orig = Database._create_connection
     orig = getattr(orig, "_indexedpaths_orig", orig)
+    if cache_mb <= 0:
+        Database._create_connection = orig  # undo an earlier install
+        return
 
     @functools.wraps(orig)
     def create_connection(self):
