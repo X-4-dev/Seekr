@@ -1163,6 +1163,7 @@ def best_art(fetchart, album, paths, local_only=False, prefer_width=0):
     for source in fetchart.sources:
         if local_only and source.LOC != "local":
             continue
+        candidate = None
         try:
             for candidate in source.get(album, fetchart, paths):
                 source.fetch_image(candidate, fetchart)
@@ -1172,8 +1173,10 @@ def best_art(fetchart, album, paths, local_only=False, prefer_width=0):
                 width = min(candidate.size) if candidate.size else None
                 if not prefer_width or (width and width >= prefer_width):
                     if held is not None:
-                        held_source.cleanup(held)
-                        held = held_source = None
+                        # Dropped before its cleanup: a cleanup that raises must
+                        # not leave a removed file held for the end.
+                        old, old_source, held, held_source = held, held_source, None, None
+                        old_source.cleanup(old)
                     candidate.resize(fetchart)
                     return candidate
                 if held is None:
@@ -1182,6 +1185,11 @@ def best_art(fetchart, album, paths, local_only=False, prefer_width=0):
                     source.cleanup(candidate)
                 break  # this source's best fit is small: try the next source
         except Exception as exc:
+            if candidate is not None and candidate is not held:
+                try:
+                    source.cleanup(candidate)  # its fetched temp file
+                except Exception:
+                    pass
             if held is None:
                 raise
             # A later source failing must not cost the album the cover already held.

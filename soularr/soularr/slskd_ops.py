@@ -762,10 +762,9 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None, album_id=No
     with), and the requested files count as tracked until this returns, so the
     untracked-transfer sweep never cancels an admission in progress.
     """
+    required = {f["filename"] for f in files or []}
     optional_files = [f for f in optional_files or []
-                      if f["filename"] not in {g["filename"] for g in files or []}]
-    if not files:
-        optional_files = []
+                      if f["filename"] not in required] if files else []
     # The folder is prepared for the required files only: a leftover image there
     # must never turn the album away (importer.stage_artwork finds the cover under
     # slskd's "<stem>_<ticks>" rename instead).

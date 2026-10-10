@@ -773,7 +773,7 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
         # Build the full remote paths on copies — the file dicts are shared
         # with folder_cache and must not be mutated.
         files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in filtered["files"]]
-        cover = artwork_files(album, directory, file_dir, files) if match_info is not None else []
+        cover = soularr.artwork_files(album, directory, file_dir, files) if match_info is not None else []
         extras = []
         try:
             downloads = soularr.slskd_do_enqueue(
@@ -992,7 +992,7 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
         # Build the full remote paths on copies — the file dicts are shared
         # with folder_cache and must not be mutated.
         files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in filtered["files"]]
-        cover = (artwork_files(album, directory, file_dir, files)
+        cover = (soularr.artwork_files(album, directory, file_dir, files)
                  if enqueued == 0 and match_info is not None else [])
         try:
             downloads = soularr.slskd_do_enqueue(
@@ -1262,7 +1262,7 @@ def _enqueue_single(album, candidates, allowed_filetype, match_info):
         # Build full remote paths on copies — the file dicts are shared with
         # folder_cache and must not be mutated.
         files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in filtered["files"]]
-        cover = artwork_files(album, directory, file_dir, files)
+        cover = soularr.artwork_files(album, directory, file_dir, files)
         extras = []
         try:
             downloads = soularr.slskd_do_enqueue(
@@ -1372,7 +1372,7 @@ def _enqueue_multi(album, disks, allowed_filetype, match_info):
     for disk, username, directory, file_dir in sources:
         filtered = soularr.download_filter(allowed_filetype, directory)
         files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in filtered["files"]]
-        cover = (artwork_files(album, directory, file_dir, files)
+        cover = (soularr.artwork_files(album, directory, file_dir, files)
                  if disk is sources[0][0] else [])
         try:
             downloads = soularr.slskd_do_enqueue(

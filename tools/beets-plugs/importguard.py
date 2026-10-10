@@ -341,8 +341,11 @@ def _write_cursor(path, value):
     try:
         with open(path, "w", encoding="utf-8") as f:
             f.write("" if value is None else str(value))
-    except OSError:
-        pass  # the next run starts from the top again: slower, never wrong
+    except OSError as exc:
+        # Not silent: unsaved, every run checks the same newest window and the
+        # rest of the library is never reached.
+        ui.print_(f"importcheck: could not save the art-scan place to {path} ({exc}); "
+                  f"the next run checks the newest albums again")
 
 
 def _gone_art_ids(lib, want, cutoff, skip, window, cursor_path):
