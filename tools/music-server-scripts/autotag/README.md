@@ -27,7 +27,7 @@ Everything here runs on the music server, as root, out of
 | `systemd/autotag.service` | Oneshot unit: runs the gate, then `autotag.sh`. |
 | `systemd/autotag.timer` | Starts the service every 15 minutes. |
 | `systemd/autotag.default` | Settings, installed as `/etc/default/autotag`. All three scripts read it. |
-| `test-drive/` | A container harness that drives the real scripts with stub `beet`/`docker`/`rclone`/`curl` ([Testing](#testing)). |
+| `test-drive/` | A container harness that drives the real scripts with stub `beet`/`docker`/`rclone`/`curl`; `scope-run.sh` drives the memory cap under real systemd ([Testing](#testing)). |
 
 The unit tests for `lyrics-gate.py` are in `tests/test_autotag_lyrics_gate.py`. The
 beets plugins the import uses (`discard_weak`, `beettiming`, `indexedpaths`, the
@@ -43,7 +43,9 @@ imports. Its `merge` and `write` take this pipeline's lock.
 In order. Every step's duration and the track/album/byte counts are printed in a
 summary at the end, on every exit path (including errors).
 
-1. **Preflight.** Must run as root (for `runuser` and `docker`). Checks the
+1. **Preflight.** First the script re-execs itself in a systemd scope that caps
+   the run's memory, page cache included, at 8G
+   ([The memory cap](#the-memory-cap)). Must run as root (for `runuser` and `docker`). Checks the
    executables, the inbox and the tools it needs (`docker`, `flock`, `numfmt`,
    `timeout`, `setpriv`, `rclone`). Takes the lock (`/run/lock/autotag.lock`): one run at a
    time, so a second start dies with "another run is already in progress". Stamps
@@ -611,6 +613,19 @@ The stub `beet` cannot show what real beets does when stopped. That is
 `tools/beets-plugs/importguard-drive/run.sh`: real beets 2.14.1 in a `debian:12`
 container, stopped through the real `runuser`/`setpriv`/`timeout` chains
 (`tools/beets-plugs/README.md`, "Deploying importguard").
+
+That container has no systemd, so every run there takes the memory cap's
+fallback (uncapped, warned). The cap itself has its own drive, in a booted
+Debian 12 container with systemd as PID 1 (`--privileged`):
+
+    bash tools/music-server-scripts/autotag/test-drive/scope-run.sh
+
+Scenarios: the run re-execs into `autotag-run-<pid>.scope`, and beets (through
+`setpriv`), whatlastgenre (through `runuser`) and the scrubber all run in that one
+scope, which is gone afterwards; the summary's `Memory:` line; `AUTOTAG_MEMORY_HIGH`
+from `/etc/default/autotag`; a size systemd refuses (warned, run uncapped, exit 0);
+`""` (no scope, no warning); the PID kept through the exec; a 512 MiB read under a
+64M cap (about 64 MiB left cached) against the same read uncapped (all of it cached).
 
 What it cannot cover: real beets and real lyrics sources, systemd itself (the
 timer, `ExecCondition=`), and rclone. Those were last verified in a Debian bookworm
