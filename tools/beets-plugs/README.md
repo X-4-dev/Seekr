@@ -832,7 +832,7 @@ zero means art no longer holds up the import.
 
 1. Copy `fastart.py` into `/home/debian/beets/plugins`, beside `discogspacer.py`
    (the lanes come from there; it needn't be in `plugins:` for this).
-2. Add `fastart` to `plugins:` (order does not matter), and the `fetchart:` and
+2. Add `fastart` to `plugins:` (anywhere before `importguard`, which stays last), and the `fetchart:` and
    `fastart:` blocks from `music-server-beets-config.yml`: `minwidth: 300`,
    `enforce_ratio: 5%`, `maxwidth: 1200`, `store_source: yes`, and
    `fastart.sources` in the order of item 5 (exact by ID first: Cover Art
@@ -882,8 +882,17 @@ ended split between the library and `discarded/`. beets' own Ctrl-C does the sam
   re-run after a kill. Items kept outside the library on purpose (in-place
   imports, legacy paths) are not the inbox and are left alone. Items whose file
   is gone (for those albums, and every item above `--since-item`): never repaired.
-  Albums above `--since-item` with no art: fetched and embedded, reported only.
-  Exit 0 = nothing needs a human, 2 = something does. The scan reads raw ids and
+  Albums above `--since-item` with no art (none recorded, or the file is gone):
+  fetched and embedded, reported only.
+  Exit 0 = nothing needs a human, 2 = something does.
+- **`--art-backfill N [--art-retry-days D]`** (with `--repair`): up to N more
+  albums anywhere in the library without art, fetched and embedded. First those
+  with no cover recorded, newest first; then those whose recorded cover file is
+  gone, looked for in a window of 5000 albums per run that moves down the library
+  (its place is kept in `<beets config dir>/importguard-artscan`; a warning says
+  if it cannot be saved). An album no source had art for is stamped `art_tried`
+  and skipped for D days (default 7), so each run reaches new ones. Albums
+  without art never fail the check. The scan reads raw ids and
   paths, so it is cheap on a million items.
 
 How `autotag.sh` uses it, and why the import must not run under `runuser`, is in
