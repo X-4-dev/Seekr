@@ -244,6 +244,11 @@ def _cancel_one(file):
     nothing tracking it, which is copy A of the double-download shape. Observed
     live 2026-09-20 as a 500 from slskd's cancel endpoint.
     """
+    if file.get("id") is None:
+        # Tracked by name and still not in slskd (resolve_transfer_ids; one it
+        # could not look up is held back by cancel_and_delete): nothing is
+        # transferring it, so nothing can be writing the file.
+        return True
     try:
         soularr.slskd.transfers.cancel_download(username=file["username"], id=file["id"], remove=True)
         return True
@@ -270,6 +275,10 @@ def cancel_and_delete(files, workers=1):
     file, so one unconfirmed cancel does not spare the rest of the album.
     """
     files = list(files)
+    # A file tracked by name only gets its id now; one slskd never registered has
+    # no transfer to cancel, only (at most) bytes to delete.
+    unknown = (resolve_transfer_ids(files)
+               if any(f.get("id") is None for f in files) else set())
     # Never cancel a transfer slskd is still enqueueing -- that is what strands it.
     wait_out_mid_enqueue(files)
     if workers > 1 and len(files) > 1:
@@ -278,6 +287,9 @@ def cancel_and_delete(files, workers=1):
             confirmed = list(pool.map(_cancel_one, files))
     else:
         confirmed = [_cancel_one(file) for file in files]
+    # Could not tell whether slskd holds it: as unconfirmed as a failed cancel.
+    confirmed = [ok and (f.get("username"), f.get("filename")) not in unknown
+                 for f, ok in zip(files, confirmed)]
     affected_dirs = set()
     kept = []
     for file, is_confirmed in zip(files, confirmed):
@@ -748,10 +760,11 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None, album_id=No
     which says nothing about the peer.
 
     optional_files: files sent in the SAME enqueue POST but never required: the
-    grab is admitted on `files` alone, an optional file slskd has not registered by
-    then is simply not tracked, and none is ever charged to the peer. Each one it
-    did register is appended to extras_out (a list the caller owns) -- tracked like
-    the rest, but outside the returned set, so never polled for completion. One
+    grab is admitted on `files` alone, and none is ever charged to the peer. Each
+    one is appended to extras_out (a list the caller owns) -- tracked like the
+    rest, but outside the returned set, so never polled for completion; one slskd
+    has not listed by then is tracked by name with id None (resolve_transfer_ids
+    finds the id when it is needed). One
     POST instead of a second enqueue: no second folder preparation or registration
     poll, and no sibling sweep cancelling the file a moment before it is asked for
     again (the album's cover image, search.try_enqueue).
@@ -994,7 +1007,48 @@ def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id,
         else:
             # SLSKD queued this file but we didn't request it — cancel it.
             _cancel_slskd_file(username, slskd_file, "unrequested file")
+    if extras is not None:
+        # Not listed yet: tracked by NAME (id None) all the same. slskd was asked for
+        # it and may list it any moment; untracked, it would download into the
+        # album's folder with no owner, and the untracked sweep -- which goes by
+        # name -- would cancel it out from under the album. The id is looked up
+        # when it is needed (resolve_transfer_ids); one slskd never registered has
+        # nothing to cancel.
+        listed = {e["filename"] for e in extras}
+        extras.extend({"filename": f["filename"], "id": None, "file_dir": file_dir,
+                       "username": username, "size": f.get("size")}
+                      for f in optional_files if f["filename"] not in listed)
     return downloads
+
+
+def resolve_transfer_ids(files):
+    """
+    Fill in the slskd id of each file tracked by name only (id None: an optional
+    file slskd had not listed at admission, slskd_do_enqueue), from one downloads
+    read per peer, in place, so the entry keeps it. A file slskd still does not
+    list keeps None: there is no transfer to cancel. Never raises. Returns the
+    (username, filename) of each file it could not look up (slskd unreadable):
+    for those, None says nothing about whether a transfer exists.
+    """
+    pending = [f for f in files if f.get("id") is None and f.get("username")]
+    unknown = set()
+    for username in {f["username"] for f in pending}:
+        try:
+            download_list = soularr.slskd.transfers.get_downloads(username=username)
+        except Exception:
+            logger.debug(f"Could not read {username}'s downloads to resolve transfer "
+                         f"ids", exc_info=True)
+            unknown.update((username, f["filename"]) for f in pending
+                           if f["username"] == username)
+            continue
+        ids = {}
+        for directory in (download_list or {}).get("directories", []):
+            for slskd_file in directory.get("files", []):
+                ids.setdefault(slskd_file.get("filename"), slskd_file.get("id"))
+        for f in pending:
+            if f["username"] == username and ids.get(f["filename"]) is not None:
+                f["id"] = ids[f["filename"]]
+    return unknown
 
 
 def _download_is_missing(file, exc):

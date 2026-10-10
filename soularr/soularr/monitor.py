@@ -1391,7 +1391,12 @@ def _remove_album_downloads(files):
     import), so a failed removal just leaves a stale completed entry in slskd — never
     a lost file. Errors are swallowed per file so one failure can't strand the rest.
     """
+    files = list(files)
+    if any(f.get("id") is None for f in files):
+        soularr.resolve_transfer_ids(files)  # a cover tracked by name (slskd_do_enqueue)
     for file in files:
+        if file.get("id") is None:
+            continue  # never registered in slskd: no record to remove
         try:
             soularr.slskd.transfers.cancel_download(
                 username=file["username"], id=file["id"], remove=True

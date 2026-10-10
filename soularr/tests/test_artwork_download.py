@@ -115,9 +115,72 @@ def test_a_cover_slskd_never_registers_never_holds_up_the_album(s, mock_slskd):
                              album_id=7,
                              optional_files=[{"filename": "dir\\cover.jpg", "size": 7}],
                              extras_out=extras)
-    assert [d["filename"] for d in out] == ["dir\\01.flac"] and extras == []
+    assert [d["filename"] for d in out] == ["dir\\01.flac"]
     # One grace poll for the late cover, then admitted.
     assert mock_slskd.transfers.get_downloads.call_count == 1 + s.OPTIONAL_GRACE_POLLS
+    # Tracked by NAME all the same, so a cover slskd lists a moment later is
+    # never an untracked transfer for the sweep to cancel.
+    assert extras == [{"filename": "dir\\cover.jpg", "id": None, "file_dir": "dir",
+                       "username": "u", "size": 7}]
+
+
+def test_a_late_cover_is_owned_by_name(monkeypatch):
+    grab_list = {7: {"files": AUDIO, "extras": [
+        {"username": "u", "filename": "peer\\Dir\\cover.jpg", "id": None}]}}
+    monkeypatch.setattr(soularr.untracked, "_parked_files", lambda: [])
+    keys, _paths = soularr.untracked._owned(grab_list)
+    assert ("u", "peer\\Dir\\cover.jpg") in keys
+
+
+def test_resolve_transfer_ids_fills_in_the_id_in_place(s, mock_slskd):
+    mock_slskd.transfers.get_downloads.return_value = _registered("cover.jpg")
+    late = {"username": "u", "filename": "dir\\cover.jpg", "id": None}
+    gone = {"username": "u", "filename": "dir\\other.jpg", "id": None}
+    assert s.resolve_transfer_ids([late, gone]) == set()
+    assert late["id"] == "cover.jpg" and gone["id"] is None
+
+
+def test_cancelling_a_late_cover_uses_its_resolved_id(s, mock_slskd, monkeypatch):
+    mock_slskd.transfers.get_downloads.return_value = _registered("cover.jpg")
+    removed = []
+    monkeypatch.setattr(s, "remove_local_file_and_orphans",
+                        lambda path, name: removed.append(name))
+    s.cancel_and_delete([{"username": "u", "filename": "dir\\cover.jpg", "id": None,
+                          "file_dir": "dir"}])
+    mock_slskd.transfers.cancel_download.assert_called_once_with(
+        username="u", id="cover.jpg", remove=True)
+    assert removed == ["cover.jpg"]
+
+
+def test_a_cover_slskd_never_listed_has_nothing_to_cancel(s, mock_slskd, monkeypatch):
+    mock_slskd.transfers.get_downloads.return_value = {"directories": []}
+    removed = []
+    monkeypatch.setattr(s, "remove_local_file_and_orphans",
+                        lambda path, name: removed.append(name))
+    s.cancel_and_delete([{"username": "u", "filename": "dir\\cover.jpg", "id": None,
+                          "file_dir": "dir"}])
+    mock_slskd.transfers.cancel_download.assert_not_called()
+    assert removed == ["cover.jpg"]
+
+
+def test_an_unreadable_slskd_keeps_a_late_covers_bytes(s, mock_slskd, monkeypatch):
+    # Could not tell whether slskd is writing it: as unconfirmed as a failed cancel.
+    mock_slskd.transfers.get_downloads.side_effect = RuntimeError("slskd down")
+    removed = []
+    monkeypatch.setattr(s, "remove_local_file_and_orphans",
+                        lambda path, name: removed.append(name))
+    s.cancel_and_delete([{"username": "u", "filename": "dir\\cover.jpg", "id": None,
+                          "file_dir": "dir"}])
+    mock_slskd.transfers.cancel_download.assert_not_called()
+    assert removed == []
+
+
+def test_removing_a_staged_late_cover_resolves_or_skips_it(s, mock_slskd):
+    mock_slskd.transfers.get_downloads.return_value = _registered("cover.jpg")
+    s._remove_album_downloads([{"username": "u", "filename": "dir\\cover.jpg", "id": None},
+                               {"username": "u", "filename": "dir\\x.jpg", "id": None}])
+    mock_slskd.transfers.cancel_download.assert_called_once_with(
+        username="u", id="cover.jpg", remove=True)
 
 
 def test_a_failed_grab_cancels_its_cover_too(s, mock_slskd, monkeypatch):
