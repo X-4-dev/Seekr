@@ -1,12 +1,12 @@
 """The peer's own cover image, downloaded beside an album (download_artwork).
 
 download_filter keeps only the audio format, so a peer's cover.jpg never reached
-beets. It is fetched now, best-effort and outside the album's completion set: a
-separate enqueue after the audio's (slskd_do_enqueue admits a grab only when
-slskd registers the WHOLE requested set, so one refused image must not sink the
-album), tracked as the grab entry's "extras" so the untracked-transfer sweep
-leaves it alone, staged as cover.<ext> at import only once the audio has staged
-and passed every check, and cleared or cancelled with the album.
+beets. It is fetched now, best-effort and outside the album's completion set: an
+optional file in the audio's own enqueue POST (never required for the grab to be
+admitted, never charged to the peer), tracked as the grab entry's "extras" so the
+untracked-transfer sweep leaves it alone (parked albums' too), staged as
+cover.<ext> at import only once the audio has staged and passed every check, and
+cleared or cancelled with the album.
 """
 import os
 
@@ -50,98 +50,157 @@ def test_nothing_is_picked_when_the_cover_cannot_be_told(files):
     assert soularr.pick_cover(files) is None
 
 
-def test_download_filter_keeps_the_whole_listing_aside(monkeypatch):
-    monkeypatch.setattr(soularr, "download_filtering", True)
-    monkeypatch.setattr(soularr, "use_extension_whitelist", False)
-    listing = {"files": [_f("01.flac"), _f("cover.jpg"), _f("._x.flac")]}
-    out = soularr.download_filter("flac", listing)
-    assert [f["filename"] for f in out["files"]] == ["01.flac"]
-    assert [f["filename"] for f in out["all_files"]] == ["01.flac", "cover.jpg"]
-
-
-# --- the enqueue ------------------------------------------------------------------
+# --- the enqueue: the cover rides the audio's own POST ------------------------------
 
 ALBUM = {"id": 7, "title": "Album", "artistName": "Artist"}
+AUDIO_REQ = [{"filename": "peer\\Dir\\01.flac", "size": 10}]
 AUDIO = [{"filename": "peer\\Dir\\01.flac", "id": "a1", "username": "u",
           "file_dir": "peer\\Dir", "size": 10}]
 
 
-@pytest.fixture
-def artwork_on(monkeypatch):
+def test_artwork_files_picks_from_the_raw_listing(monkeypatch):
     monkeypatch.setattr(soularr, "download_artwork", True)
+    listing = {"files": [_f("01.flac"), _f("cover.jpg", 77), _f("back.jpg")]}
+    assert soularr.artwork_files(ALBUM, listing, "peer\\Dir", AUDIO_REQ) == [
+        {"filename": "peer\\Dir\\cover.jpg", "size": 77}]
+    assert listing["files"][1] == _f("cover.jpg", 77)  # the cached listing is not touched
+
+
+def test_artwork_files_off_by_setting(monkeypatch):
+    monkeypatch.setattr(soularr, "download_artwork", False)
+    assert soularr.artwork_files(ALBUM, {"files": [_f("cover.jpg")]}, "p\\D", []) == []
+
+
+def test_a_cover_already_among_the_files_is_not_asked_twice(monkeypatch):
+    monkeypatch.setattr(soularr, "download_artwork", True)
+    files = [{"filename": "p\\D\\cover.jpg", "size": 50_000}]
+    assert soularr.artwork_files(ALBUM, {"files": [_f("cover.jpg")]}, "p\\D", files) == []
+
+
+def test_a_listing_that_cannot_be_read_means_no_cover(monkeypatch):
+    monkeypatch.setattr(soularr, "download_artwork", True)
+    assert soularr.artwork_files(ALBUM, {"files": [None]}, "p\\D", []) == []
+
+
+def _registered(*names):
+    return {"directories": [{"directory": "dir", "files": [
+        {"filename": f"dir\\{n}", "id": n, "size": 7} for n in names]}]}
+
+
+def test_one_post_and_a_registered_cover_is_an_extra(s, mock_slskd, monkeypatch):
+    prepared = []
+    monkeypatch.setattr(s, "prepare_download_folder",
+                        lambda d, names: prepared.append(list(names)) or True)
+    mock_slskd.transfers.enqueue.return_value = True
+    mock_slskd.transfers.get_downloads.return_value = _registered("01.flac", "cover.jpg")
+    extras = []
+    out = s.slskd_do_enqueue("u", [{"filename": "dir\\01.flac", "size": 7}], "dir",
+                             optional_files=[{"filename": "dir\\cover.jpg", "size": 7}],
+                             extras_out=extras)
+    (call,) = mock_slskd.transfers.enqueue.call_args_list
+    assert [f["filename"] for f in call.kwargs["files"]] == ["dir\\01.flac", "dir\\cover.jpg"]
+    # The folder is prepared once, for the audio only: a leftover image never
+    # turns the album away.
+    assert prepared == [["dir\\01.flac"]]
+    assert [d["filename"] for d in out] == ["dir\\01.flac"]
+    assert [e["filename"] for e in extras] == ["dir\\cover.jpg"]
+    mock_slskd.transfers.cancel_download.assert_not_called()
+
+
+def test_a_cover_slskd_never_registers_never_holds_up_the_album(s, mock_slskd):
+    mock_slskd.transfers.enqueue.return_value = True
+    mock_slskd.transfers.get_downloads.return_value = _registered("01.flac")
+    extras = []
+    out = s.slskd_do_enqueue("u", [{"filename": "dir\\01.flac", "size": 7}], "dir",
+                             album_id=7,
+                             optional_files=[{"filename": "dir\\cover.jpg", "size": 7}],
+                             extras_out=extras)
+    assert [d["filename"] for d in out] == ["dir\\01.flac"] and extras == []
+    # One grace poll for the late cover, then admitted.
+    assert mock_slskd.transfers.get_downloads.call_count == 1 + s.OPTIONAL_GRACE_POLLS
+
+
+def test_a_failed_grab_cancels_its_cover_too(s, mock_slskd, monkeypatch):
+    mock_slskd.transfers.enqueue.return_value = True
+    # Only the cover registers; the audio never does: the grab is abandoned.
+    mock_slskd.transfers.get_downloads.return_value = _registered("cover.jpg")
+    monkeypatch.setattr(s, "wait_out_mid_enqueue", lambda files: None)
+    extras = []
+    out = s.slskd_do_enqueue("u", [{"filename": "dir\\01.flac", "size": 7}], "dir",
+                             optional_files=[{"filename": "dir\\cover.jpg", "size": 7}],
+                             extras_out=extras)
+    assert out is None and extras == []
+    mock_slskd.transfers.cancel_download.assert_called_once_with(
+        username="u", id="cover.jpg", remove=True)
+
+
+def test_try_enqueue_puts_the_cover_on_the_grab_entry(monkeypatch):
+    monkeypatch.setattr(soularr, "download_artwork", True)
+    monkeypatch.setattr(soularr, "download_filtering", True)
+    monkeypatch.setattr(soularr, "use_extension_whitelist", False)
     calls = []
 
-    def fake_enqueue(username, files, file_dir, keep_filenames=None, album_id=None):
-        calls.append({"username": username, "files": files, "file_dir": file_dir,
-                      "keep": keep_filenames, "album_id": album_id})
-        return [{"filename": f["filename"], "id": "c1", "username": username,
+    def fake_enqueue(username, files, file_dir, keep_filenames=None, album_id=None,
+                     optional_files=None, extras_out=None):
+        calls.append({"files": files, "optional": optional_files})
+        extras_out.extend({"filename": f["filename"], "id": "c1", "username": username,
+                           "file_dir": file_dir, "size": f["size"]}
+                          for f in optional_files or [])
+        return [{"filename": f["filename"], "id": "a1", "username": username,
                  "file_dir": file_dir, "size": f["size"]} for f in files]
 
     monkeypatch.setattr(soularr, "slskd_do_enqueue", fake_enqueue)
-    return calls
-
-
-def test_the_cover_is_its_own_enqueue_after_the_audio(artwork_on):
-    match_info = {}
-    listing = {"files": [_f("01.flac")], "all_files": [_f("01.flac"), _f("cover.jpg", 77)]}
-    soularr.enqueue_artwork(ALBUM, "u", listing, "peer\\Dir", AUDIO, match_info)
-    (call,) = artwork_on
-    assert call["files"][0]["filename"] == "peer\\Dir\\cover.jpg"
-    # The audio is kept out of the sibling sweep; no album id, so a refused
-    # image never charges the peer.
-    assert call["keep"] == {"peer\\Dir\\01.flac"} and call["album_id"] is None
-    assert match_info["extras"] == [{"filename": "peer\\Dir\\cover.jpg", "id": "c1",
-                                     "username": "u", "file_dir": "peer\\Dir",
-                                     "size": 77, "artwork": True}]
-
-
-def test_off_by_setting(artwork_on, monkeypatch):
-    monkeypatch.setattr(soularr, "download_artwork", False)
-    match_info = {}
-    soularr.enqueue_artwork(ALBUM, "u", {"files": [_f("cover.jpg")]}, "peer\\Dir", AUDIO,
-                            match_info)
-    assert artwork_on == [] and match_info == {}
-
-
-def test_a_cover_already_among_the_files_is_not_queued_twice(artwork_on):
-    audio = AUDIO + [{"filename": "peer\\Dir\\cover.jpg", "id": "x"}]
-    soularr.enqueue_artwork(ALBUM, "u", {"files": [_f("cover.jpg")]}, "peer\\Dir", audio, {})
-    assert artwork_on == []
-
-
-def test_a_refused_or_failing_cover_enqueue_changes_nothing(monkeypatch):
-    monkeypatch.setattr(soularr, "download_artwork", True)
-    monkeypatch.setattr(soularr, "slskd_do_enqueue", lambda *a, **k: None)
-    match_info = {"ratio": 1.0}
-    soularr.enqueue_artwork(ALBUM, "u", {"files": [_f("cover.jpg")]}, "p\\D", AUDIO, match_info)
-    assert match_info == {"ratio": 1.0}
-
-    def boom(*a, **k):
-        raise RuntimeError("slskd down")
-
-    monkeypatch.setattr(soularr, "slskd_do_enqueue", boom)
-    soularr.enqueue_artwork(ALBUM, "u", {"files": [_f("cover.jpg")]}, "p\\D", AUDIO, match_info)
-    assert match_info == {"ratio": 1.0}
-
-
-def test_try_enqueue_puts_the_cover_on_the_grab_entry(artwork_on, monkeypatch):
     listing = {"files": [_f("01.flac"), _f("cover.jpg", 77)]}
-    monkeypatch.setattr(soularr, "download_filtering", True)
-    monkeypatch.setattr(soularr, "use_extension_whitelist", False)
     soularr.user_load = {}
     results = {"u": {"flac": ["peer\\Dir"], "hasFreeUploadSlot": True, "uploadSpeed": 1}}
     monkeypatch.setattr(soularr, "_collect_candidates",
                         lambda *a, **k: [("u", listing, "peer\\Dir", 1.0)])
     match_info = {}
-    ok, downloads = soularr.try_enqueue(
-        {"id": 7, "title": "Album", "artistName": "Artist"}, [{"title": "t"}],
-        results, "flac", match_info=match_info)
+    ok, downloads = soularr.try_enqueue(ALBUM, [{"title": "t"}], results, "flac",
+                                        match_info=match_info)
     assert ok
-    # The audio enqueue first, the cover second; only the audio is a "file".
-    assert [c["files"][0]["filename"] for c in artwork_on] == [
-        "peer\\Dir\\01.flac", "peer\\Dir\\cover.jpg"]
+    # ONE enqueue: the audio required, the cover optional beside it.
+    (call,) = calls
+    assert [f["filename"] for f in call["files"]] == ["peer\\Dir\\01.flac"]
+    assert [f["filename"] for f in call["optional"]] == ["peer\\Dir\\cover.jpg"]
     assert [d["filename"] for d in downloads] == ["peer\\Dir\\01.flac"]
-    assert [e["filename"] for e in match_info["extras"]] == ["peer\\Dir\\cover.jpg"]
+    assert match_info["extras"] == [{"filename": "peer\\Dir\\cover.jpg", "id": "c1",
+                                     "username": "u", "file_dir": "peer\\Dir",
+                                     "size": 77, "artwork": True}]
+
+
+def test_multi_disc_cover_rides_disc_one_and_dies_with_a_later_disc(monkeypatch):
+    monkeypatch.setattr(soularr, "download_artwork", True)
+    monkeypatch.setattr(soularr, "download_filtering", True)
+    monkeypatch.setattr(soularr, "use_extension_whitelist", False)
+    calls, cancelled = [], []
+
+    def fake_enqueue(username, files, file_dir, keep_filenames=None, album_id=None,
+                     optional_files=None, extras_out=None):
+        calls.append(optional_files)
+        if file_dir == "p\\CD2":
+            return None
+        extras_out.extend(dict(f, id="c", username=username, file_dir=file_dir)
+                          for f in optional_files or [])
+        return [dict(f, id="a", username=username, file_dir=file_dir) for f in files]
+
+    monkeypatch.setattr(soularr, "slskd_do_enqueue", fake_enqueue)
+    monkeypatch.setattr(soularr, "cancel_and_delete", lambda fs, **k: cancelled.extend(fs))
+    monkeypatch.setattr(soularr, "_release_reservations", lambda users: None)
+    soularr.user_load = {}
+    disks = [
+        {"disk_no": 1, "disk_count": 2, "tracks": [1],
+         "candidates": [("u", {"files": [_f("01.flac"), _f("cover.jpg")]}, "p\\CD1",
+                         1.0, 1, True)]},
+        {"disk_no": 2, "disk_count": 2, "tracks": [1],
+         "candidates": [("v", {"files": [_f("01.flac"), _f("cover.jpg")]}, "p\\CD2",
+                         1.0, 1, True)]},
+    ]
+    match_info = {}
+    ok, _downloads, _users = soularr._enqueue_multi(ALBUM, disks, "flac", match_info)
+    assert not ok and "extras" not in match_info
+    assert [f["filename"] for f in calls[0]] == ["p\\CD1\\cover.jpg"] and calls[1] is None
+    assert {f["filename"] for f in cancelled} == {"p\\CD1\\01.flac", "p\\CD1\\cover.jpg"}
 
 
 # --- tracked, so the untracked sweep leaves it alone --------------------------------
@@ -152,6 +211,18 @@ def test_the_cover_counts_as_tracked(monkeypatch):
     monkeypatch.setattr(soularr.untracked, "_parked_files", lambda: [])
     keys, _paths = soularr.untracked._owned(grab_list)
     assert ("u", "peer\\Dir\\cover.jpg") in keys and ("u", "peer\\Dir\\01.flac") in keys
+
+
+def test_a_parked_albums_cover_counts_as_tracked(monkeypatch, tmp_path):
+    import json
+
+    store = tmp_path / "parked.json"
+    store.write_text(json.dumps({"7": {
+        "files": [{"username": "u", "filename": "peer\\Dir\\01.flac"}],
+        "extras": [{"username": "u", "filename": "peer\\Dir\\cover.jpg"}]}}))
+    monkeypatch.setattr(soularr, "parked_imports_file_path", str(store))
+    keys, _paths = soularr.untracked._owned({})
+    assert ("u", "peer\\Dir\\cover.jpg") in keys
 
 
 # --- staging ----------------------------------------------------------------------

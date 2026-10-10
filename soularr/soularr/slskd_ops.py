@@ -721,7 +721,8 @@ def _unaccepted_summary(never_accepted, limit=5):
     return shown
 
 
-def slskd_do_enqueue(username, files, file_dir, keep_filenames=None, album_id=None):
+def slskd_do_enqueue(username, files, file_dir, keep_filenames=None, album_id=None,
+                      optional_files=None, extras_out=None):
     """
     Takes a list of files to download and returns a list of files that were successfully added to the download queue.
     It also adds to each file the details needed to track that specific file.
@@ -746,20 +747,41 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None, album_id=No
     a single file, so a shortfall leaves `registered` empty and takes the other exit,
     which says nothing about the peer.
 
+    optional_files: files sent in the SAME enqueue POST but never required: the
+    grab is admitted on `files` alone, an optional file slskd has not registered by
+    then is simply not tracked, and none is ever charged to the peer. Each one it
+    did register is appended to extras_out (a list the caller owns) -- tracked like
+    the rest, but outside the returned set, so never polled for completion. One
+    POST instead of a second enqueue: no second folder preparation or registration
+    poll, and no sibling sweep cancelling the file a moment before it is asked for
+    again (the album's cover image, search.try_enqueue).
+
     Two guards against untracked transfers (untracked.py) wrap the whole call: the
     target folder is cleared of leftovers no tracked album owns before anything is
     enqueued (a leftover under a tracked name is what the new download collides
     with), and the requested files count as tracked until this returns, so the
     untracked-transfer sweep never cancels an admission in progress.
     """
+    optional_files = [f for f in optional_files or []
+                      if f["filename"] not in {g["filename"] for g in files or []}]
+    if not files:
+        optional_files = []
+    # The folder is prepared for the required files only: a leftover image there
+    # must never turn the album away (importer.stage_artwork finds the cover under
+    # slskd's "<stem>_<ticks>" rename instead).
     if files and not soularr.prepare_download_folder(file_dir, [f["filename"] for f in files]):
         return None
-    with soularr.enqueue_in_flight(username, [f["filename"] for f in files or []]):
-        downloads = _enqueue_and_register(username, files, file_dir, keep_filenames, album_id)
+    names = [f["filename"] for f in (files or []) + optional_files]
+    with soularr.enqueue_in_flight(username, names):
+        extras = []
+        downloads = _enqueue_and_register(username, files, file_dir, keep_filenames, album_id,
+                                          optional_files, extras)
         if downloads:
             # Taken before enqueue_in_flight lets go, so there is no gap: under an
             # admission_hold these stay tracked until the album is in grab_list.
-            soularr.hold_until_admitted(username, [d["filename"] for d in downloads])
+            soularr.hold_until_admitted(username, [d["filename"] for d in downloads + extras])
+            if extras_out is not None:
+                extras_out.extend(extras)
         return downloads
 
 
@@ -804,9 +826,17 @@ def _abandon_after_failed_enqueue(username, file_dir, requested_filenames, keep_
         return
 
 
-def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id):
-    """slskd_do_enqueue's body; see its docstring."""
+# Polls an optional file may add after the required set has registered: slskd
+# registers a batch gradually, and the optional one is last in the POST.
+OPTIONAL_GRACE_POLLS = 1
+
+
+def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id,
+                          optional_files=(), extras=None):
+    """slskd_do_enqueue's body; see its docstring. Registered optional files are
+    appended to `extras`."""
     keep_filenames = keep_filenames or frozenset()
+    optional_files = list(optional_files or [])
     downloads = []
     if not files:
         # Nothing to grab. Reachable when download_filter keeps none of a candidate
@@ -817,18 +847,22 @@ def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id):
         logger.debug(f"No files to enqueue for {username} (dir: {file_dir})")
         return None
     try:
-        enqueue = soularr.slskd.transfers.enqueue(username=username, files=files)
+        enqueue = soularr.slskd.transfers.enqueue(username=username,
+                                                  files=files + optional_files)
     except Exception:
         logger.debug("Enqueue failed", exc_info=True)
         # Not "nothing was queued": observed 2026-09-27, a POST that took minutes under
         # slskd database locks and then errored had registered the files, which slskd
         # later downloaded with nothing tracking them.
         _abandon_after_failed_enqueue(
-            username, file_dir, {f["filename"] for f in files}, keep_filenames)
+            username, file_dir, {f["filename"] for f in files + optional_files},
+            keep_filenames)
         return None
     if not enqueue:
         return None
     requested_filenames = {f["filename"] for f in files}
+    optional_filenames = {f["filename"] for f in optional_files}
+    optional_grace = OPTIONAL_GRACE_POLLS
     # Poll for slskd to register the enqueued transfers rather than relying on a
     # single fixed sleep. Under parallel load slskd is slower to surface newly
     # enqueued downloads, and a one-shot sleep would frequently find nothing —
@@ -903,6 +937,10 @@ def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id):
         if target_dir is not None:
             registered = {f["filename"] for f in target_dir["files"]} & requested_filenames
         if target_dir is not None and len(registered) == len(requested_filenames):
+            seen = {f["filename"] for f in target_dir["files"]}
+            if optional_filenames - seen and optional_grace > 0:
+                optional_grace -= 1
+                continue
             break
         if len(registered) > high_water:
             high_water = len(registered)
@@ -940,6 +978,16 @@ def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id):
                 "username": username,
                 "size": slskd_file["size"],
             })
+        elif slskd_file["filename"] in optional_filenames:
+            # Registered in time: tracked, outside the required set.
+            if extras is not None:
+                extras.append({
+                    "filename": slskd_file["filename"],
+                    "id": slskd_file["id"],
+                    "file_dir": file_dir,
+                    "username": username,
+                    "size": slskd_file["size"],
+                })
         elif slskd_file["filename"] in keep_filenames:
             # A transfer the caller already tracks (another file of the same
             # album) — leave it alone.

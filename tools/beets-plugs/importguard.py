@@ -37,7 +37,10 @@ and drops albums queued between stages, added ones included.
    - with --since-item, albums with an item above that id and no cover art (or
      a cover file that is gone): with --repair, art is fetched and embedded.
    - with --repair --art-backfill N, up to N more albums anywhere in the
-     library without cover art, newest first: art is fetched and embedded.
+     library without cover art: newest first those with none recorded, then
+     those whose recorded cover file is gone (looked for in a window of 5000
+     albums per run that moves down the library, its place kept in
+     <beets config dir>/importguard-artscan). Art is fetched and embedded.
      An album no source had art for is stamped `art_tried` and left out of the
      backfill for --art-retry-days (default 7), so each run reaches new ones.
    Exit 0: nothing that needs a human (albums without art are reported but
@@ -295,9 +298,19 @@ def _has_art(album):
     return bool(path) and os.path.isfile(syspath(path))
 
 
-def art_backfill_ids(lib, limit, retry_days, exclude=(), now=None):
-    """Ids of up to `limit` albums without a recorded cover, newest first,
-    leaving out any an attempt found nothing for within `retry_days`."""
+# Albums with a recorded cover whose file is checked per backfill run. A
+# rotating window (cursor_path keeps the place) rather than the whole library:
+# a full stat sweep of every album on every import would cost more than the art.
+ART_SCAN_WINDOW = 5000
+
+
+def art_backfill_ids(lib, limit, retry_days, exclude=(), now=None,
+                     scan=ART_SCAN_WINDOW, cursor_path=None):
+    """Ids of up to `limit` albums without art, leaving out any an attempt found
+    nothing for within `retry_days`: first those with no recorded cover, newest
+    first; then those whose recorded cover file is gone (as _has_art counts it),
+    looked for in a window of `scan` albums that moves down the library run by run."""
+    limit = int(limit)
     cutoff = int((now if now is not None else time.time()) - retry_days * 86400)
     with lib.transaction() as tx:
         rows = tx.query(
@@ -305,9 +318,63 @@ def art_backfill_ids(lib, limit, retry_days, exclude=(), now=None):
             "ON f.entity_id = a.id AND f.key = 'art_tried' "
             "WHERE (a.artpath IS NULL OR length(a.artpath) = 0) "
             "AND (f.value IS NULL OR CAST(f.value AS INTEGER) < ?) "
-            "ORDER BY a.id DESC LIMIT ?", (cutoff, int(limit) + len(exclude)))
+            "ORDER BY a.id DESC LIMIT ?", (cutoff, limit + len(exclude)))
     skip = set(exclude)
-    return [album_id for (album_id,) in rows if album_id not in skip][:int(limit)]
+    picked = [album_id for (album_id,) in rows if album_id not in skip][:limit]
+    if len(picked) < limit and scan > 0:
+        picked += _gone_art_ids(lib, limit - len(picked), cutoff, skip | set(picked),
+                                int(scan), cursor_path)
+    return picked
+
+
+def _read_cursor(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return int(f.read().strip())
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _write_cursor(path, value):
+    if not path:
+        return
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("" if value is None else str(value))
+    except OSError:
+        pass  # the next run starts from the top again: slower, never wrong
+
+
+def _gone_art_ids(lib, want, cutoff, skip, window, cursor_path):
+    """Up to `want` albums due a retry whose recorded cover file is missing,
+    from the next `window` albums below the saved cursor (newest first,
+    wrapping to the top once the bottom is reached)."""
+    below = _read_cursor(cursor_path) if cursor_path else None
+    with lib.transaction() as tx:
+        rows = tx.query(
+            "SELECT a.id, a.artpath FROM albums a LEFT JOIN album_attributes f "
+            "ON f.entity_id = a.id AND f.key = 'art_tried' "
+            "WHERE length(a.artpath) > 0 AND a.id < ? "
+            "AND (f.value IS NULL OR CAST(f.value AS INTEGER) < ?) "
+            "ORDER BY a.id DESC LIMIT ?", (below if below is not None else 1 << 62,
+                                          cutoff, window))
+    found, cursor = [], None
+    for album_id, path in rows:
+        cursor = album_id
+        # Stored relative to the library directory (what album.artpath resolves).
+        path = os.fsencode(path)
+        if not os.path.isabs(path):
+            path = os.path.join(os.fsencode(lib.directory), path)
+        path = os.path.normpath(path)  # syspath's \\?\ form keeps "/" literal on Windows
+        if album_id not in skip and not os.path.isfile(syspath(path)):
+            found.append(album_id)
+            if len(found) >= want:
+                break
+    else:
+        if len(rows) < window:
+            cursor = None  # reached the bottom: the next run starts at the top
+    _write_cursor(cursor_path, cursor)
+    return found
 
 
 def _stamp_tried(albums):
@@ -408,7 +475,9 @@ def importcheck(lib, opts, log, inboxes):
 
     if opts.repair and opts.art_backfill > 0:
         ids = art_backfill_ids(lib, opts.art_backfill, opts.art_retry_days,
-                               exclude=[a.id for a in no_art])
+                               exclude=[a.id for a in no_art],
+                               cursor_path=os.path.join(config.config_dir(),
+                                                        "importguard-artscan"))
         albums = [a for a in (lib.get_album(i) for i in ids) if a is not None]
         ui.print_(f"art backfill: {len(albums)} album(s) in the library without cover "
                   f"art (up to {opts.art_backfill}; not tried in "

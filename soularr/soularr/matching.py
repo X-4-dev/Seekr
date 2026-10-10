@@ -586,8 +586,7 @@ def download_filter(allowed_filetype, directory):
     This is to prevent downloading m3u,cue,txt,jpg,etc. files that are sometimes stored in
     the same folders as the music files.
     Returns a new directory dict; the input is never mutated, so cached
-    listings from folder_cache can be passed in directly. Its "all_files" keeps
-    the whole listing (resource forks aside), for search.enqueue_artwork.
+    listings from folder_cache can be passed in directly.
     """
     logger.debug("download_filtering")
     # Always strip resource fork files regardless of download_filtering setting
@@ -597,7 +596,6 @@ def download_filter(allowed_filetype, directory):
             logger.debug(f"Stripping resource fork file: {file['filename']}")
         else:
             files.append(file)
-    all_files = list(files)
     if soularr.download_filtering:
         allowed_extensions = {allowed_filetype.split(" ")[0].lower()}
         if soularr.use_extension_whitelist:
@@ -610,7 +608,7 @@ def download_filter(allowed_filetype, directory):
             else:
                 logger.debug(f"Unwanted file: {file['filename']}")
         files = kept
-    return {**directory, "files": files, "all_files": all_files}
+    return {**directory, "files": files}
 
 
 _ARTWORK_EXTS = (".jpg", ".jpeg", ".png")

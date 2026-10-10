@@ -428,7 +428,7 @@ The `Configuration` block at the top of the script. These change rarely:
 | `IMPORT_STOP_GRACE` | 15m | after a stop, how long a draining import gets before SIGKILL; `autotag.service`'s `TimeoutStopSec` (20min) must be longer |
 | `IMPORTCHECK`, `IMPORTCHECK_TIMEOUT` | 1, 2h | `beet importcheck --repair` before every run and after every import (unless a stop is pending); 0 = off |
 | `AUTOTAG_ART_PASS` | 1 | after a finished import too, importcheck's art pass: the import's albums without a cover get every source again; 0 = only after an import that did not finish |
-| `AUTOTAG_ART_BACKFILL`, `AUTOTAG_ART_RETRY_DAYS` | 0, 7 | in that pass, also fetch art for up to N albums anywhere in the library without any, newest first; one no source had art for waits `RETRY_DAYS`. 0 = off |
+| `AUTOTAG_ART_BACKFILL`, `AUTOTAG_ART_RETRY_DAYS` | 0, 7 | in that pass, also fetch art for up to N albums anywhere in the library without any (none recorded, newest first; then a recorded cover file that is gone, 5000 albums checked per run); one no source had art for waits `RETRY_DAYS`. 0 = off |
 | `LYRICS_STEP` | 1 | 0 = no lyrics step ([Turning it off](#turning-it-off)) |
 | `LYRICS_THREADS`, `LYRICS_TIMEOUT` | 16, 6h | `beet lyrics -t`, and its ceiling |
 | `LYRICS_SKIP_FILE` | `$BEETS_DIR/skips-lyrics-import.txt` | the import pass's own skip file |

@@ -845,7 +845,8 @@ zero means art no longer holds up the import.
 6. Art after every import: `autotag.sh` runs `importcheck --repair --since-item`
    after each import, so the import's albums without a cover get every source
    again. `AUTOTAG_ART_BACKFILL=N` in `/etc/default/autotag` also works through N
-   albums of the existing library without art per run (newest first; ones no
+   albums of the existing library without art per run (newest first; then
+   albums whose recorded cover file is gone, checked 5000 per run; ones no
    source had wait `AUTOTAG_ART_RETRY_DAYS`, default 7). By hand:
    `beet importcheck --repair --art-backfill 2000`.
 

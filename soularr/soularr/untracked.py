@@ -177,8 +177,9 @@ def _parked_files():
         return None
     if state != OK or not isinstance(parked, dict):
         return []
+    # Its cover image ("extras") too: parked with the album, un-parked with it.
     return [f for entry in parked.values() if isinstance(entry, dict)
-            for f in entry.get("files") or []]
+            for f in (entry.get("files") or []) + (entry.get("extras") or [])]
 
 
 def _owned(grab_list=None):
@@ -202,7 +203,7 @@ def _owned(grab_list=None):
     keys = set()
     with soularr.grab_list_lock:
         for entry in list(grab_list.values()):
-            # Its cover image (search.enqueue_artwork) belongs to the album too.
+            # Its cover image (search.artwork_files) belongs to the album too.
             for f in (entry.get("files") or []) + (entry.get("extras") or []):
                 keys.add((f.get("username"), f.get("filename")))
     for f in parked:

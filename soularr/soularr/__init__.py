@@ -219,7 +219,7 @@ slskd_health_interval = 15
 ignored_users = []
 download_filtering = None
 use_extension_whitelist = None
-# Also fetch the peer folder's front-cover image, best-effort (see search.enqueue_artwork).
+# Also fetch the peer folder's front-cover image, best-effort (see search.artwork_files).
 download_artwork = None
 extensions_whitelist = []
 minimum_match_ratio = None
