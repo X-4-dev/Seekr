@@ -1,0 +1,1032 @@
+"""fastart (tools/beets-plugs/fastart.py): album art fetched alongside the import
+rather than in front of it, and only art that fits the album.
+
+- matching: iTunes and Last.fm answers are taken only when they name this album;
+  fetchart's blind first-result fallback never comes back;
+- iTunes lanes: discogspacer's lanes, but a 429 benches one lane and resends;
+- the overlap: fetches run on a pool, are waited for in order, and a failure
+  costs only that album its art;
+- embedded art is used first, without asking anyone;
+- a real `beet import` with fetchart, embedart, beettiming and stand-in iTunes.
+
+Skipped where beets isn't installed. Run under the repo .venv.
+"""
+import http.server
+import importlib.util
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("beets", reason="needs an interpreter that has beets")
+pytest.importorskip("beetsplug.fetchart")
+
+REPO = Path(__file__).resolve().parent.parent
+PLUGS = REPO / "tools" / "beets-plugs"
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(f"beetsplug.{name}", PLUGS / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[f"beetsplug.{name}"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def fa():
+    module = _load("fastart")
+    for key in module._stats:
+        module._stats[key] = 0
+    return module
+
+
+@pytest.fixture
+def dp():
+    return _load("discogspacer")
+
+
+# --- matching ---------------------------------------------------------------------
+
+@pytest.mark.parametrize("want,got", [
+    ("Simon & Garfunkel", "Simon and Garfunkel"),
+    ("The Beatles", "Beatles"),
+    ("Abbey Road", "Abbey Road (Remastered)"),
+    ("Rumours", "Rumours (Super Deluxe Edition)"),
+    ("Kids", "Kids - EP"),
+    ("Kids EP", "Kids - EP"),
+    ("Blue Monday", "Blue Monday - Single"),
+    ("AC/DC", "AC DC"),
+    ("Beyoncé", "Beyonce"),
+    ("ＡＢＣ", "ABC"),
+    ("Hello, Goodbye!", "hello goodbye"),
+])
+def test_names_that_are_the_same_album_match(fa, want, got):
+    assert fa.name_distance(want, got) <= 0.15
+
+
+@pytest.mark.parametrize("want,got", [
+    ("Abbey Road", "Let It Be"),
+    ("Greatest Hits", "Greatest Hits Volume 2"),
+    ("Thriller", "Bad"),
+    ("Madonna", "Madness"),
+    ("", "Anything"),
+])
+def test_names_of_other_albums_do_not(fa, want, got):
+    assert fa.name_distance(want, got) > 0.15
+
+
+def test_track_count_must_be_close(fa):
+    assert fa.tracks_fit(10, 11)
+    assert fa.tracks_fit(10, 12)
+    assert not fa.tracks_fit(10, 1)
+    assert fa.tracks_fit(None, 3)
+    assert fa.tracks_fit(10, None)
+
+
+def _result(artist, album, url, tracks=10):
+    return {"artistName": artist, "collectionName": album,
+            "artworkUrl100": url, "trackCount": tracks}
+
+
+def test_itunes_takes_the_fitting_result_not_the_first(fa):
+    results = [_result("Artist", "Other Album", "wrong"),
+               _result("Artist", "The Album (Deluxe Edition)", "right"),
+               _result("Someone Else", "The Album", "namesake")]
+    assert fa.rank_itunes(results, "Artist", "The Album", 10, 0.15) == ["right"]
+
+
+def test_itunes_with_nothing_fitting_yields_nothing(fa):
+    results = [_result("Artist", "Other Album", "wrong"),
+               _result("Artist", "The Album", "single", tracks=1)]
+    assert fa.rank_itunes(results, "Artist", "The Album", 12, 0.15) == []
+
+
+def test_a_bigger_edition_of_the_same_title_fits(fa):
+    deluxe = [_result("Oasis", "Definitely Maybe (Deluxe Edition Remastered)", "deluxe", 44)]
+    assert fa.rank_itunes(deluxe, "Oasis", "Definitely Maybe", 13, 0.15) == ["deluxe"]
+    # ...but not a smaller release that only shares the name.
+    single = [_result("Oasis", "Definitely Maybe - Single", "single", 1)]
+    assert fa.rank_itunes(single, "Oasis", "Definitely Maybe", 13, 0.15) == []
+
+
+def test_itunes_exact_spelling_ranks_first(fa):
+    results = [_result("Artist", "The Album - EP", "ep"),
+               _result("Artist", "The Album", "exact")]
+    assert fa.rank_itunes(results, "Artist", "The Album", 10, 0.15)[0] == "exact"
+
+
+class _Response:
+    def __init__(self, status=200, body=None, headers=None):
+        self.status_code = status
+        self._body = body
+        self.headers = headers or {}
+
+    def json(self):
+        if isinstance(self._body, Exception):
+            raise self._body
+        return self._body
+
+    def raise_for_status(self):
+        import requests
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"{self.status_code}")
+
+
+def _source(fa, cls_name, **attrs):
+    from beets import config
+    from beetsplug import fetchart
+    cls = getattr(fetchart, cls_name)
+    view = config["fastart-test"]
+    view.add({"high_resolution": False, "lastfm_key": "k"})
+    from beets import logging
+    source = cls(logging.getLogger("beets"), view)
+    for k, v in attrs.items():
+        setattr(source, k, v)
+    return source
+
+
+def _album(**fields):
+    album = SimpleNamespace(albumartist="Artist", album="The Album",
+                            mb_albumid="mbid-1", _fastart_n_items=10)
+    album.__dict__.update(fields)
+    return album
+
+
+def test_validated_itunes_never_yields_the_blind_fallback(fa):
+    body = {"results": [_result("Artist", "Other Album", "http://x/wrong/100x100bb.jpg")]}
+    source = _source(fa, "ITunesStore")
+    get = fa.validated_itunes_get(source, 0.15, request=lambda url, **kw: _Response(body=body))
+    assert list(get(_album(), None, None)) == []
+    assert fa._stats["itunes_rejected"] == 1
+
+
+def test_validated_itunes_yields_the_fitting_cover_at_1200(fa):
+    body = {"results": [_result("Artist", "Other", "http://x/a/100x100bb.jpg"),
+                        _result("Artist", "The Album", "http://x/b/100x100bb.jpg")]}
+    source = _source(fa, "ITunesStore")
+    get = fa.validated_itunes_get(source, 0.15, request=lambda url, **kw: _Response(body=body))
+    assert [c.url for c in get(_album(), None, None)] == ["http://x/b/1200x1200bb.jpg"]
+
+
+def test_validated_itunes_survives_a_429(fa):
+    source = _source(fa, "ITunesStore")
+    get = fa.validated_itunes_get(source, 0.15, request=lambda url, **kw: _Response(429))
+    assert list(get(_album(), None, None)) == []
+
+
+def _lastfm(fa, body):
+    source = _source(fa, "LastFM")
+    source.request = lambda url, **kw: _Response(body=body)
+    return fa.validated_lastfm_get(source, 0.15)
+
+
+def test_lastfm_answer_for_another_album_is_rejected(fa):
+    body = {"album": {"name": "Something Else", "artist": "Artist",
+                      "image": [{"size": "mega", "#text": "http://x/i.png"}]}}
+    assert list(_lastfm(fa, body)(_album(), None, None)) == []
+    # Asked by MBID, then by name: both answers are another album.
+    assert fa._stats["lastfm_rejected"] == 2
+
+
+def test_lastfm_answer_for_this_album_is_taken(fa):
+    body = {"album": {"name": "The Album", "artist": "Artist",
+                      "image": [{"size": "large", "#text": "http://x/l.png"},
+                                {"size": "mega", "#text": "http://x/m.png"}]}}
+    assert [c.url for c in _lastfm(fa, body)(_album(), None, None)] == [
+        "http://x/m.png", "http://x/l.png"]
+
+
+def test_art_match_names_how_the_cover_was_found(fa):
+    from beetsplug.fetchart import MetadataMatch
+    c = lambda source, match=MetadataMatch.EXACT: SimpleNamespace(source_name=source, match=match)
+    assert fa.art_match(c("coverart")) == "release"
+    assert fa.art_match(c("coverart", MetadataMatch.FALLBACK)) == "release-group"
+    assert fa.art_match(c("itunes")) == "itunes-validated"
+    assert fa.art_match(c("embedded")) == "embedded"
+    assert fa.art_match(c("spotify")) == "spotify-id"
+    assert fa.art_match(c("cover_art_url")) == "matched-source"
+
+
+def test_this_beets_fetchart_has_the_expected_shape(fa):
+    from beetsplug import fetchart
+    plugin = object.__new__(fetchart.FetchArtPlugin)
+    plugin.art_candidates = {}
+    fa.fetchart_shape(fetchart, plugin)
+
+
+# --- iTunes lanes -----------------------------------------------------------------
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class FakeSession:
+    def __init__(self, replies, proxies=None):
+        self.replies = list(replies)
+        self.proxies = proxies or {}
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append(kwargs)
+        reply = self.replies.pop(0) if self.replies else _Response()
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def _pool(fa, dp, sessions, per_minute=20):
+    clock = FakeClock()
+    pool = fa.build_itunes_lanes("http://rotator:3128", 0, True, per_minute, dp=dp,
+                                 clock=clock, sleep=clock.sleep)
+    pool.lanes = [dp.Lane(f"lane-{i}", s, dp.Pacer(headroom=0, limit=per_minute, clock=clock))
+                  for i, s in enumerate(sessions)]
+    return pool, clock
+
+
+def test_a_429_benches_that_lane_only_and_resends(fa, dp):
+    first = FakeSession([_Response(429, headers={"Retry-After": "120"})],
+                        proxies={"https": "http://rotator:3128"})
+    second = FakeSession([_Response(200)], proxies={"https": "http://rotator:3128"})
+    pool, clock = _pool(fa, dp, [first, second])
+    response = fa.lane_request(pool, dp=dp)("https://itunes/search", params={"term": "x"})
+    assert response.status_code == 200
+    assert len(first.calls) == 1 and len(second.calls) == 1
+    assert pool.lanes[0].benched_until == clock.now + 120
+    assert pool.lanes[1].benched_until == 0
+    assert pool.parked_until == 0  # Discogs would have parked every lane
+    assert fa._stats["itunes_429"] == 1
+
+
+def test_proxies_go_with_every_attempt(fa, dp):
+    lane = FakeSession([_Response(200)], proxies={"https": "http://rotator:3128"})
+    pool, _ = _pool(fa, dp, [lane])
+    fa.lane_request(pool, dp=dp)("https://itunes/search", params={})
+    assert lane.calls[0]["proxies"] == {"https": "http://rotator:3128"}
+    assert lane.calls[0]["headers"]["User-Agent"] == "beets"
+
+
+def test_a_dead_lane_is_benched_and_the_search_resent(fa, dp):
+    import requests
+    dead = FakeSession([requests.exceptions.ProxyError("down")], proxies={"https": "p"})
+    alive = FakeSession([_Response(200)])
+    pool, clock = _pool(fa, dp, [dead, alive])
+    assert fa.lane_request(pool, dp=dp)("https://itunes/search").status_code == 200
+    assert pool.lanes[0].benched_until == clock.now + dp.BENCH
+
+
+def test_every_lane_answering_429_gives_the_429_back(fa, dp):
+    sessions = [FakeSession([_Response(429)]) for _ in range(3)]
+    pool, _ = _pool(fa, dp, sessions)
+    assert fa.lane_request(pool, dp=dp)("https://itunes/search").status_code == 429
+    assert all(len(s.calls) == 1 for s in sessions)
+
+
+def test_lanes_are_paced_per_minute(fa, dp):
+    lane = FakeSession([_Response(200) for _ in range(5)])
+    pool, clock = _pool(fa, dp, [lane], per_minute=2)
+    request = fa.lane_request(pool, dp=dp)
+    start = clock.now
+    for _ in range(5):
+        request("https://itunes/search")
+    # 2 a minute: the 3rd and 5th waited a window each.
+    assert clock.now - start >= 120
+
+
+# --- the overlap ------------------------------------------------------------------
+
+class FakeAlbum(dict):
+    def __init__(self, name):
+        super().__init__()
+        self.albumartist = "Artist"
+        self.album = name
+
+    def items(self):
+        return []
+
+    def copy(self):
+        twin = FakeAlbum(self.album)
+        twin.update(self)
+        return twin
+
+
+class FakeTask:
+    def __init__(self, name):
+        self.album = FakeAlbum(name)
+
+
+def _fetchart(art_for_album):
+    from beets import logging
+    return SimpleNamespace(art_for_album=art_for_album, art_candidates={},
+                           _log=logging.getLogger("beets"))
+
+
+def _candidate(name, path=None):
+    from beetsplug.fetchart import MetadataMatch
+    return SimpleNamespace(source_name="itunes", match=MetadataMatch.EXACT,
+                           path=path, name=name)
+
+
+def test_fetches_overlap_and_each_task_gets_its_own_art(fa):
+    running, peak, lock = [0], [0], threading.Lock()
+
+    def slow(album, paths, local_only=False):
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        time.sleep(0.2)
+        with lock:
+            running[0] -= 1
+        return _candidate(album.album)
+
+    fetchart = _fetchart(slow)
+    overlap = fa.Overlap(fetchart, workers=4, embedded=False, validated=True)
+    overlap.install()
+    overlap.start()
+    tasks = [FakeTask(f"Album {i}") for i in range(4)]
+    t0 = time.perf_counter()
+    for task in tasks:  # what fetchart's stage does
+        fetchart.art_candidates[task] = fetchart.art_for_album(task.album, [b"/x"])
+    stage_secs = time.perf_counter() - t0
+    for task in tasks:  # what assign_art does, in order
+        assert task in fetchart.art_candidates
+        assert fetchart.art_candidates.pop(task).name == task.album.album
+        assert task.album["art_match"] == "itunes-validated"
+    overlap.stop()
+    assert stage_secs < 0.1  # the stage didn't wait for any fetch
+    assert peak[0] == 4
+
+
+def test_the_worker_gets_a_copy_of_the_album(fa):
+    seen = []
+    fetchart = _fetchart(lambda album, paths, local_only=False: seen.append(album))
+    overlap = fa.Overlap(fetchart, workers=2, embedded=False, validated=False)
+    overlap.install()
+    overlap.start()
+    task = FakeTask("A")
+    fetchart.art_candidates[task] = fetchart.art_for_album(task.album, [b"/x"])
+    assert task not in fetchart.art_candidates  # resolved: no art
+    overlap.stop()
+    assert seen and seen[0] is not task.album
+
+
+def test_a_failed_fetch_costs_that_album_its_art_only(fa):
+    def flaky(album, paths, local_only=False):
+        if album.album == "Bad":
+            raise RuntimeError("boom")
+        return _candidate(album.album)
+
+    fetchart = _fetchart(flaky)
+    overlap = fa.Overlap(fetchart, workers=2, embedded=False, validated=True)
+    overlap.install()
+    overlap.start()
+    bad, good = FakeTask("Bad"), FakeTask("Good")
+    for task in (bad, good):
+        fetchart.art_candidates[task] = fetchart.art_for_album(task.album, [])
+    assert bad not in fetchart.art_candidates
+    assert fetchart.art_candidates.pop(good).name == "Good"
+    overlap.stop()
+    assert fa._stats["failed"] == 1
+
+
+def test_outside_an_import_the_fetch_is_inline(fa):
+    fetchart = _fetchart(lambda album, paths, local_only=False: _candidate("inline"))
+    overlap = fa.Overlap(fetchart, workers=4, embedded=False, validated=True)
+    overlap.install()
+    assert fetchart.art_for_album(FakeAlbum("A"), []).name == "inline"
+
+
+def test_art_nobody_placed_is_deleted_at_the_end(fa, tmp_path):
+    leftover = tmp_path / "art.jpg"
+    leftover.write_bytes(b"x")
+    fetchart = _fetchart(lambda album, paths, local_only=False:
+                         _candidate("A", path=str(leftover).encode()))
+    overlap = fa.Overlap(fetchart, workers=1, embedded=False, validated=True)
+    overlap.install()
+    overlap.start()
+    task = FakeTask("A")
+    fetchart.art_candidates[task] = fetchart.art_for_album(task.album, [])
+    overlap.stop()  # the import ended before the task reached its files stage
+    assert not leftover.exists()
+    assert len(fetchart.art_candidates) == 0
+
+
+# --- embedded art -----------------------------------------------------------------
+
+def _png(size, colour):
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", size, colour).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _wav(path, artist="Artist", album="Album 101", title="Song 1", art=None, track=1):
+    mediafile = pytest.importorskip("mediafile")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(44100)
+        w.writeframes(b"\x00\x00" * 4410)
+    f = mediafile.MediaFile(str(path))
+    f.albumartist = f.artist = artist
+    f.album = album
+    f.title = title
+    f.track = track
+    if art is not None:
+        f.images = [mediafile.Image(art, type=mediafile.ImageType.front)]
+    f.save()
+
+
+def _plugin(minwidth=0):
+    pytest.importorskip("PIL")
+    from beets import logging
+    return SimpleNamespace(_log=logging.getLogger("beets"),
+                           enforce_ratio=False, minwidth=minwidth, maxwidth=0,
+                           max_filesize=0, deinterlace=False, cover_format=None,
+                           margin_px=None, margin_percent=None)
+
+
+def test_embedded_cover_is_used(fa, tmp_path):
+    track = tmp_path / "a.wav"
+    _wav(track, art=_png((500, 500), (0, 200, 0)))
+    candidate = fa.embedded_candidate(_plugin(minwidth=400),
+                                      [SimpleNamespace(path=str(track).encode())])
+    assert candidate is not None and candidate.source_name == "embedded"
+    assert Path(os.fsdecode(candidate.path)).read_bytes() == _png((500, 500), (0, 200, 0))
+
+
+def test_embedded_cover_below_minwidth_is_not(fa, tmp_path):
+    track = tmp_path / "a.wav"
+    _wav(track, art=_png((100, 100), (0, 200, 0)))
+    assert fa.embedded_candidate(_plugin(minwidth=400),
+                                 [SimpleNamespace(path=str(track).encode())]) is None
+
+
+def test_no_embedded_cover_means_none(fa, tmp_path):
+    track = tmp_path / "a.wav"
+    _wav(track)
+    assert fa.embedded_candidate(_plugin(), [SimpleNamespace(path=str(track).encode())]) is None
+
+
+# --- a real import ----------------------------------------------------------------
+
+# Points fetchart's iTunes source at the stand-in, from inside `beet`.
+POINTITUNES = """
+import os
+from beets.plugins import BeetsPlugin
+from beetsplug.fetchart import ITunesStore
+
+ITunesStore.API_URL = os.environ["ITUNES_BASE"] + "/search"
+
+
+class PointItunes(BeetsPlugin):
+    pass
+"""
+
+
+class _Itunes:
+    """iTunes search whose FIRST result is the wrong album, plus the images."""
+
+    def __init__(self):
+        self.hits = []
+        base_holder = {}
+        hits = self.hits
+        right, wrong = _png((600, 600), (200, 0, 0)), _png((600, 600), (0, 0, 200))
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                base = base_holder["base"]
+                if self.path.startswith("/search"):
+                    body = json.dumps({"results": [
+                        {"artistName": "Artist", "collectionName": "Another Album",
+                         "trackCount": 1, "artworkUrl100": base + "/img/wrong/100x100bb.png"},
+                        {"artistName": "Artist", "collectionName": "Album 101",
+                         "trackCount": 1, "artworkUrl100": base + "/img/right/100x100bb.png"},
+                    ]}).encode()
+                    ctype = "application/json"
+                elif "/right/" in self.path:
+                    body, ctype = right, "image/png"
+                else:
+                    body, ctype = wrong, "image/png"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        base_holder["base"] = self.url
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_a_real_import_places_the_right_cover_and_trusts_embedded_art(tmp_path):
+    from PIL import Image
+
+    fakedir = tmp_path / "fakeplugs"
+    fakedir.mkdir()
+    (fakedir / "pointitunes.py").write_text(POINTITUNES, encoding="utf-8")
+    beetsdir = tmp_path / "beetsdir"
+    beetsdir.mkdir()
+    timing = tmp_path / "timing.jsonl"
+    lib = tmp_path / "lib.db"
+    (beetsdir / "config.yaml").write_text(
+        f"directory: {(tmp_path / 'music').as_posix()}\n"
+        f"library: {lib.as_posix()}\n"
+        f"pluginpath: [{PLUGS.as_posix()}, {fakedir.as_posix()}]\n"
+        "plugins: pointitunes fetchart embedart beettiming fastart\n"
+        f"beettiming:\n  path: {timing.as_posix()}\n"
+        "fetchart:\n  sources: [itunes]\n  fetch_for_asis: yes\n  store_source: yes\n"
+        "embedart:\n  auto: yes\n  ifempty: yes\n"
+        "fastart:\n  workers: 4\n"
+        "import:\n  move: yes\n  write: yes\n  quiet: yes\n  autotag: no\n"
+        "  resume: no\n  incremental: no\n",
+        encoding="utf-8")
+    stage = tmp_path / "stage"
+    _wav(stage / "Album 101" / "01.wav", album="Album 101")
+    _wav(stage / "Album 202" / "01.wav", album="Album 202",
+         art=_png((500, 500), (0, 200, 0)))
+    server = _Itunes()
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "beets", "import", str(stage)],
+            env={**os.environ, "BEETSDIR": str(beetsdir), "PYTHONUTF8": "1",
+                 "ITUNES_BASE": server.url},
+            capture_output=True, text=True, timeout=180)
+    finally:
+        server.close()
+    assert result.returncode == 0, result.stderr
+
+    with sqlite3.connect(lib) as db:
+        rows = dict(db.execute("SELECT album, artpath FROM albums").fetchall())
+        match = dict(db.execute(
+            "SELECT a.album, f.value FROM albums a JOIN album_attributes f "
+            "ON f.entity_id = a.id AND f.key = 'art_match'").fetchall())
+    assert set(rows) == {"Album 101", "Album 202"}
+    assert match == {"Album 101": "itunes-validated", "Album 202": "embedded"}
+    # Album 101: the fitting result, not iTunes' first.
+    music = tmp_path / "music"  # artpath is relative to `directory`
+    art_101 = Image.open(music / os.fsdecode(rows["Album 101"])).convert("RGB")
+    assert art_101.getpixel((0, 0)) == (200, 0, 0)
+    assert not any("/wrong/" in p for p in server.hits)
+    # Album 202: its own embedded cover, and no search for it.
+    art_202 = Image.open(music / os.fsdecode(rows["Album 202"])).convert("RGB")
+    assert art_202.getpixel((0, 0)) == (0, 200, 0)
+    assert sum(p.startswith("/search") for p in server.hits) == 1
+
+    spans = [json.loads(line) for line in timing.read_text(encoding="utf-8").splitlines()]
+    fetches = [s for s in spans if s.get("kind") == "art" and s["name"] == "fetch"]
+    waits = [s for s in spans if s.get("kind") == "art" and s["name"] == "wait"]
+    assert len(fetches) == 1 and fetches[0]["album"].endswith("Album 101")
+    assert fetches[0]["thread"].startswith("fastart")
+    assert fetches[0]["match"] == "itunes-validated"
+    assert len(waits) == 1 and waits[0]["album"].endswith("Album 101")
+
+
+def test_a_resized_cover_leaves_no_download_behind(fa, tmp_path):
+    from PIL import Image
+
+    from beetsplug.fetchart import Candidate
+
+    class Patched(Candidate):  # a subclass, so the real class stays untouched
+        pass
+
+    temp = tmp_path / "beets"
+    temp.mkdir()
+    fa.drop_resized_originals(Patched, temp_dir=str(temp))
+    plugin = _plugin()
+    plugin.maxwidth, plugin.quality = 1200, 0
+    for folder, kept in ((temp, False), (tmp_path / "album", True)):
+        folder.mkdir(exist_ok=True)
+        big = folder / "cover.png"
+        Image.new("RGB", (1500, 1500), (9, 9, 9)).save(big)
+        candidate = Patched(plugin._log, source_name="x", path=str(big).encode())
+        candidate.resize(plugin)
+        assert Image.open(os.fsdecode(candidate.path)).size == (1200, 1200)
+        # A download in beets' temp dir goes; a file in the album's folder stays.
+        assert big.exists() is kept
+
+
+def test_fetchart_requests_ride_out_a_5xx_on_one_kept_alive_connection(fa):
+    from beets import logging
+
+    calls, ports = [], set()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            calls.append(self.path)
+            ports.add(self.client_address[1])
+            status = 500 if len(calls) == 1 else 200
+            self.send_response(status)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/release/x"
+    try:
+        log = logging.getLogger("beets")
+        assert fa.logged_get(log, url).status_code == 200  # the 500 was retried
+        assert fa.logged_get(log, url, message="again").status_code == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert len(calls) == 3
+    assert len(ports) == 1  # one connection for all three
+
+
+def test_a_failing_host_is_skipped_for_a_while_then_tried_again(fa):
+    clock = FakeClock()
+    breaker = fa.HostBreaker(failures=3, cooldown=300, clock=clock)
+    for _ in range(3):
+        assert breaker.allow("caa")
+        breaker.record("caa", False)
+    assert not breaker.allow("caa")
+    assert breaker.allow("itunes")  # per host
+    clock.now += 301
+    assert breaker.allow("caa")  # one trial...
+    assert not breaker.allow("caa")  # ...at a time
+    breaker.record("caa", False)  # still failing: skipped again
+    assert not breaker.allow("caa")
+    clock.now += 301
+    assert breaker.allow("caa")
+    breaker.record("caa", True)  # back
+    assert breaker.allow("caa") and breaker.allow("caa")
+
+
+def test_a_404_is_an_answer_not_a_failure(fa):
+    breaker = fa.HostBreaker(failures=1, cooldown=300, clock=FakeClock())
+    breaker.record("caa", True)
+    assert breaker.allow("caa")
+
+
+def test_logged_get_skips_a_host_that_keeps_failing(fa, monkeypatch):
+    import requests
+    from beets import logging
+
+    hits = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    monkeypatch.setattr(fa, "_breaker", fa.HostBreaker(failures=2, cooldown=300))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/release/x"
+    log = logging.getLogger("beets")
+    try:
+        for _ in range(2):
+            assert fa.logged_get(log, url).status_code == 503
+        sent = len(hits)
+        with pytest.raises(requests.ConnectionError):
+            fa.logged_get(log, url)
+        assert len(hits) == sent  # not asked
+        assert fa._stats["host_skips"] == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("maxwidth,front", [(1200, "front-1200"), (500, "front-500"),
+                                            (0, "front"), (800, "front")])
+def test_cover_art_archive_is_asked_for_the_front_cover_directly(fa, maxwidth, front):
+    from beetsplug.fetchart import MetadataMatch
+    source = _source(fa, "CoverArtArchive")
+    plugin = SimpleNamespace(maxwidth=maxwidth)
+    album = _album(mb_albumid="r-1", mb_releasegroupid="g-1")
+    got = [(c.url, c.match) for c in fa.direct_caa_get(source)(album, plugin, None)]
+    assert got == [(f"https://coverartarchive.org/release/r-1/{front}", MetadataMatch.EXACT),
+                   (f"https://coverartarchive.org/release-group/g-1/{front}",
+                    MetadataMatch.FALLBACK)]
+
+
+def test_cover_art_archive_by_release_only_when_so_configured(fa):
+    source = _source(fa, "CoverArtArchive", match_by=["release"])
+    album = _album(mb_albumid="", mb_releasegroupid="g-1")
+    assert list(fa.direct_caa_get(source)(album, SimpleNamespace(maxwidth=1200), None)) == []
+
+
+
+# --- more places to look ----------------------------------------------------------
+
+def test_storefronts_start_with_the_release_country_then_the_script(fa):
+    fr = _album(albumartist="Shy'm", album="Héros", country="FR")
+    assert fa.storefronts(fr, ["us", "gb"], 6) == ["fr", "us", "gb"]
+    jp = _album(albumartist="サニーデイ・サービス", album="MUGEN", country="XE")
+    assert fa.storefronts(jp, ["us", "jp"], 6) == ["jp", "us"]  # XE is no store
+    ru = _album(albumartist="Алёна Апина", album="Лимита", country="")
+    assert fa.storefronts(ru, ["us", "gb", "de"], 3) == ["ru", "ua", "kz"]
+
+
+def test_itunes_tries_the_next_store_when_one_has_nothing_fitting(fa):
+    asked = []
+
+    def request(url, params):
+        asked.append(params["country"])
+        hit = params["country"] == "fr"
+        return _Response(body={"results": [
+            _result("Artist", "The Album" if hit else "Other", "http://x/a/100x100bb.jpg")]})
+
+    source = _source(fa, "ITunesStore")
+    get = fa.validated_itunes_get(source, 0.15, request, ["us", "fr", "de"], 6)
+    urls = [c.url for c in get(_album(country="XW"), None, None)]
+    assert urls == ["http://x/a/1200x1200bb.jpg"]
+    assert asked == ["us", "fr"]  # stopped at the first store that had it
+    assert fa._stats["itunes_found_elsewhere"] == 1
+
+
+def test_itunes_stops_on_an_exhausted_429(fa):
+    asked = []
+
+    def request(url, params):
+        asked.append(params["country"])
+        return _Response(429)
+
+    get = fa.validated_itunes_get(_source(fa, "ITunesStore"), 0.15, request, ["us", "fr"], 6)
+    assert list(get(_album(), None, None)) == [] and asked == ["us"]
+
+
+def _deezer_album(artist, title, tracks=10, cover="http://dz/xl.jpg"):
+    return {"artist": {"name": artist}, "title": title, "nb_tracks": tracks,
+            "cover_xl": cover}
+
+
+def test_deezer_results_are_checked_like_itunes(fa):
+    results = [_deezer_album("Artist", "Other", cover="wrong"),
+               _deezer_album("Artist", "The Album (Remastered)", cover="right")]
+    assert fa.rank_deezer(results, "Artist", "The Album", 10, 0.15) == ["right"]
+
+
+def _custom(fa, **kw):
+    from beetsplug import fetchart
+    return fa.custom_sources(fetchart, 0.15, **kw)
+
+
+def _instance(fa, cls):
+    from beets import config, logging
+    view = config["fastart-test-custom"]
+    return cls(logging.getLogger("beets"), view)
+
+
+def test_upc_asks_deezer_then_itunes_by_barcode(fa, monkeypatch):
+    calls = []
+
+    def deezer(log, url, params=None):
+        calls.append(url)
+        return _Response(body={"error": {"code": 800}})
+
+    monkeypatch.setattr(fa, "_deezer_get", deezer)
+
+    def itunes(url, params):
+        calls.append((url, params["upc"], params["country"]))
+        return _Response(body={"results": [
+            {"wrapperType": "track"},
+            dict(_result("Artist", "The Album", "http://it/100x100bb.jpg"),
+                 wrapperType="collection")]})
+
+    upc = _instance(fa, _custom(fa, itunes_request=itunes)["upc"])
+    album = _album(country="GB")
+    album.get = lambda key, default=None: "0 720642-442524" if key == "barcode" else default
+    urls = [c.url for c in upc.get(album, None, None)]
+    assert urls == ["http://it/1200x1200bb.jpg"]
+    assert calls[0].endswith("/album/upc:0720642442524")
+    assert calls[1] == (fa.ITUNES_LOOKUP, "0720642442524", "gb")
+
+
+def test_upc_takes_deezer_when_it_knows_the_barcode(fa, monkeypatch):
+    monkeypatch.setattr(fa, "_deezer_get", lambda log, url, params=None: _Response(
+        body=_deezer_album("Artist", "The Album (Remastered)", cover="http://dz/1000.jpg")))
+    upc = _instance(fa, _custom(fa, itunes_request=lambda url, params: _Response(
+        body={"results": []}))["upc"])
+    album = _album()
+    album.get = lambda key, default=None: "5099749534728" if key == "barcode" else default
+    assert [c.url for c in upc.get(album, None, None)][0] == "http://dz/1000.jpg"
+
+
+def test_no_barcode_no_lookup(fa, monkeypatch):
+    monkeypatch.setattr(fa, "_deezer_get", lambda *a, **k: pytest.fail("asked"))
+    upc = _instance(fa, _custom(fa)["upc"])
+    album = _album()
+    album.get = lambda key, default=None: default
+    album.items = lambda: SimpleNamespace(get=lambda: SimpleNamespace(barcode=""))
+    assert list(upc.get(album, None, None)) == []
+
+
+def test_discogs_takes_the_primary_image_of_the_linked_release(fa, monkeypatch):
+    import discogs_client
+
+    class FakeRelease:
+        def __init__(self, client, data):
+            assert client == "client" and data == {"id": 478237}
+            self.images = [{"type": "secondary", "uri": "http://d/back.jpg"},
+                           {"type": "primary", "uri": "http://d/front.jpg"}]
+
+    monkeypatch.setattr(discogs_client, "Release", FakeRelease)
+    source = _instance(fa, _custom(fa, discogs=lambda: "client")["discogs"])
+    album = _album()
+    album.get = lambda key, default=None: "478237" if key == "discogs_album_id" else default
+    assert [c.url for c in source.get(album, None, None)] == ["http://d/front.jpg"]
+
+
+def test_discogs_is_unavailable_without_the_discogs_plugin(fa):
+    from beets import config
+    cls = _custom(fa)["discogs"]
+    assert not cls.available(None, config)
+
+
+def test_deezer_search_is_validated(fa, monkeypatch):
+    monkeypatch.setattr(fa, "_deezer_get", lambda log, url, params=None: _Response(
+        body={"data": [_deezer_album("Artist", "Other", cover="wrong"),
+                       _deezer_album("Artist", "The Album", cover="right")]}))
+    source = _instance(fa, _custom(fa)["deezer"])
+    assert [c.url for c in source.get(_album(), None, None)] == ["right"]
+
+
+def test_mbsearch_finds_the_release_group_for_an_album_without_one(fa):
+    source = _instance(fa, _custom(fa, mb_root="http://mb/ws/2")["mbsearch"])
+    asked = []
+
+    def request(url, params):
+        asked.append((url, params["query"]))
+        return _Response(body={"release-groups": [
+            {"id": "rg-other", "title": "Other",
+             "artist-credit": [{"name": "Artist"}]},
+            {"id": "rg-1", "title": "The Album",
+             "artist-credit": [{"name": "Artist", "joinphrase": ""}]}]})
+
+    source.request = request
+    album = _album(mb_releasegroupid="")
+    urls = [c.url for c in source.get(album, SimpleNamespace(maxwidth=1200), None)]
+    assert urls == ["https://coverartarchive.org/release-group/rg-1/front-1200"]
+    assert asked[0][0] == "http://mb/ws/2/release-group"
+    # Already has a release group: coverart: releasegroup covers it.
+    assert list(source.get(_album(mb_releasegroupid="rg"), SimpleNamespace(maxwidth=0),
+                           None)) == []
+
+
+def test_sources_are_built_in_the_order_given_without_the_unusable(fa):
+    from types import SimpleNamespace as NS
+
+    from beets import config, logging
+    from beetsplug import fetchart
+
+    view = config["fastart-build"]
+    view.add({"lastfm_key": None, "google_key": None, "fanarttv_key": None,
+              "high_resolution": False, "google_engine": "x"})
+    plugin = NS(_log=logging.getLogger("beets"), config=view)
+    custom = fa.custom_sources(fetchart, 0.15)  # no discogs, no MB root
+    built = fa.build_sources(plugin, fetchart, [
+        {"coverart": "release"}, "upc", "discogs", "itunes", "nosuch", "lastfm",
+        "amazon", {"coverart": "releasegroup"}, "mbsearch", "fanarttv", "wikipedia",
+        "google"], custom)
+    assert [s.description for s in built] == [
+        "coverart[release]", "upc[default]", "itunes[default]", "amazon[default]",
+        "coverart[releasegroup]", "fanarttv[default]", "wikipedia[default]"]
+
+
+def test_amazon_uses_the_host_that_still_serves(fa):
+    source = _source(fa, "Amazon")
+    fa.fix_amazon(source)
+    urls = [c.url for c in source.get(_album(asin="B000003TA4"), None, None)]
+    assert urls == ["https://m.media-amazon.com/images/P/B000003TA4.01.LZZZZZZZ.jpg"]
+
+
+def test_wikipedia_matches_the_whole_name_and_both_artist_spellings(fa):
+    source = _source(fa, "Wikipedia")
+    seen = []
+
+    def inner(album, plugin, paths):
+        seen.append((album.albumartist.title(), album.album))
+        return iter(())
+
+    source.get = inner
+    get = fa.wikipedia_get(source)
+    assert 'lcase(str(?name)) = lcase("{album}")' in source.SPARQL_QUERY
+    assert "regex(?name" not in source.SPARQL_QUERY
+    list(get(_album(albumartist="The xx", album='Say "Hi"?'), None, None))
+    assert seen == [("The xx", 'Say \\"Hi\\"?'), ("The Xx", 'Say \\"Hi\\"?')]
+
+
+class _BatchAlbum(FakeAlbum):
+    def __init__(self, name, art=None):
+        super().__init__(name)
+        self.artpath = art
+        self.path = b"/x"
+        self.stored = 0
+
+    def store(self):
+        self.stored += 1
+
+    def __str__(self):
+        return self.album
+
+
+def test_batch_fetches_in_parallel_and_places_art_in_order(fa, capsys):
+    running, peak, lock = [0], [0], threading.Lock()
+
+    def slow(album, paths, local_only=False):
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        time.sleep(0.15)
+        with lock:
+            running[0] -= 1
+        return None if album.album == "None" else _candidate(album.album)
+
+    placed = []
+    fetchart = _fetchart(slow)
+    fetchart._set_art = lambda album, candidate: placed.append(album.album) or True
+    overlap = fa.Overlap(fetchart, workers=4, embedded=False, validated=True)
+    overlap.install()
+    albums = [_BatchAlbum(f"A{i}") for i in range(6)] + [_BatchAlbum("None")]
+    overlap.batch_fetch_art(None, albums, force=False, quiet=True)
+    assert placed == [f"A{i}" for i in range(6)]
+    assert peak[0] == 4
+    assert albums[0]["art_match"] == "itunes-validated"
+    assert albums[-1]["art_tried"] > 0 and albums[-1].stored == 1
+    out = capsys.readouterr().out
+    assert out.index("A0") < out.index("A5") < out.index("None")
+
+
+class _SizedSource:
+    LOC = "remote"
+
+    def __init__(self, sizes):
+        self.sizes = list(sizes)
+        self.cleaned = []
+
+    def get(self, album, plugin, paths):
+        for size in self.sizes:
+            yield SimpleNamespace(size=size, resized=False, bad=size is None,
+                                  validate=lambda plugin, s=size: (
+                                      __import__("beetsplug.fetchart", fromlist=["x"])
+                                      .ImageAction.BAD if s is None else
+                                      __import__("beetsplug.fetchart", fromlist=["x"])
+                                      .ImageAction.EXACT),
+                                  resize=lambda plugin: None)
+
+    def fetch_image(self, candidate, plugin):
+        pass
+
+    def cleanup(self, candidate):
+        self.cleaned.append(candidate.size)
+
+
+def test_a_small_cover_is_held_while_later_sources_are_asked_for_a_bigger_one(fa):
+    small, none, big = _SizedSource([(600, 600)]), _SizedSource([None]), \
+        _SizedSource([(1200, 1200)])
+    fetchart = SimpleNamespace(sources=[small, none, big])
+    got = fa.best_art(fetchart, None, None, prefer_width=1000)
+    assert got.size == (1200, 1200)
+    assert small.cleaned == [(600, 600)]  # the held one's download is dropped
+
+
+def test_the_small_cover_is_used_when_nothing_bigger_fits(fa):
+    small, other = _SizedSource([(600, 600)]), _SizedSource([(500, 500)])
+    fetchart = SimpleNamespace(sources=[small, other])
+    assert fa.best_art(fetchart, None, None, prefer_width=1000).size == (600, 600)
+    assert other.cleaned == [(500, 500)] and small.cleaned == []
+
+
+def test_without_prefer_width_the_first_fitting_cover_wins(fa):
+    first, second = _SizedSource([(600, 600)]), _SizedSource([(1200, 1200)])
+    fetchart = SimpleNamespace(sources=[first, second])
+    assert fa.best_art(fetchart, None, None, prefer_width=0).size == (600, 600)

@@ -482,3 +482,100 @@ def test_only_quiet_imports_take_over_the_signals(env):
     out = subprocess.run([sys.executable, "-c", script], env=env["env"],
                          capture_output=True, text=True, timeout=60)
     assert out.stdout.split() == ["True", "True"], out.stderr
+
+
+def test_art_backfill_picks_newest_artless_albums_not_tried_lately(env):
+    import importlib.util
+
+    _imported(env)
+    spec = importlib.util.spec_from_file_location("beetsplug.importguard_t",
+                                                  PLUGS / "importguard.py")
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    from beets.library import Library
+
+    lib = Library(str(env["lib"]), str(env["music"]))
+    ids = sorted((a.id for a in lib.albums()), reverse=True)
+    assert len(ids) >= 3
+    tried = lib.get_album(ids[0])
+    tried["art_tried"] = 1_000_000          # long ago: due again
+    tried.store()
+    recent = lib.get_album(ids[1])
+    recent["art_tried"] = 2_000_000_000     # "now": not due yet
+    recent.store()
+    cover = env["tmp"] / "cover.jpg"
+    cover.write_bytes(b"x")
+    has_art = lib.get_album(ids[2])
+    has_art.artpath = os.fsencode(str(cover))
+    has_art.store()
+    picked = guard.art_backfill_ids(lib, 10, 7, now=2_000_000_000 + 3600)
+    assert picked[0] == ids[0]              # newest first
+    assert ids[1] not in picked and ids[2] not in picked
+    assert guard.art_backfill_ids(lib, 1, 7, now=2_000_000_000 + 3600) == [ids[0]]
+    assert ids[0] not in guard.art_backfill_ids(lib, 10, 7, exclude=[ids[0]],
+                                                now=2_000_000_000 + 3600)
+    # Its cover file deleted: due again, after the albums with none recorded.
+    cover.unlink()
+    picked = guard.art_backfill_ids(lib, 10, 7, now=2_000_000_000 + 3600)
+    assert picked[-1] == ids[2] and ids[1] not in picked
+
+
+def test_art_backfill_finds_gone_cover_files_in_a_moving_window(env, tmp_path):
+    import importlib.util
+
+    _imported(env)
+    spec = importlib.util.spec_from_file_location("beetsplug.importguard_t2",
+                                                  PLUGS / "importguard.py")
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    from beets.library import Library
+
+    lib = Library(str(env["lib"]), str(env["music"]))
+    ids = sorted((a.id for a in lib.albums()), reverse=True)
+    assert len(ids) >= 3
+    kept = tmp_path / "kept.jpg"
+    kept.write_bytes(b"x")
+    for album_id in ids:
+        album = lib.get_album(album_id)
+        album.artpath = os.fsencode(str(kept))
+        album.store()
+    gone = lib.get_album(ids[-1])           # the oldest: only a later window reaches it
+    gone.artpath = os.fsencode(str(tmp_path / "gone.jpg"))
+    gone.store()
+    cursor = tmp_path / "cursor"
+    # A window of 1 album per run: the newest first, then the next one down.
+    assert guard.art_backfill_ids(lib, 5, 7, scan=1, cursor_path=str(cursor)) == []
+    assert cursor.read_text() == str(ids[0])
+    runs = [guard.art_backfill_ids(lib, 5, 7, scan=1, cursor_path=str(cursor))
+            for _ in range(len(ids) - 1)]
+    assert runs[-1] == [ids[-1]] and not any(runs[:-1])
+    # Past the bottom: the next window starts at the top again.
+    guard.art_backfill_ids(lib, 5, 7, scan=1, cursor_path=str(cursor))
+    assert guard.art_backfill_ids(lib, 5, 7, scan=len(ids) + 1,
+                                  cursor_path=str(cursor)) == [ids[-1]]
+    assert cursor.read_text() == ""
+
+
+def test_importcheck_art_backfill_fetches_and_stamps(env):
+    _imported(env)
+    db = sqlite3.connect(env["lib"])
+    rows = db.execute("SELECT a.id, min(i.path) FROM albums a JOIN items i "
+                      "ON i.album_id = a.id GROUP BY a.id ORDER BY a.id").fetchall()
+    db.close()
+    # One album has a cover beside its files (found by fetchart's filesystem
+    # source); the rest have none anywhere.
+    with_cover = rows[0]
+    (env["music"] / os.fsdecode(with_cover[1])).parent.joinpath("cover.png") \
+        .write_bytes(_PNG_1PX)
+    out = _beet(env, "importcheck", "--repair", "--art-backfill", "50")
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert f"art backfill: {len(rows)} album(s)" in out.stdout
+    assert "art fetched for 1;" in out.stdout
+    db = sqlite3.connect(env["lib"])
+    stamped = {i for (i,) in db.execute(
+        "SELECT entity_id FROM album_attributes WHERE key='art_tried'")}
+    db.close()
+    assert stamped == {r[0] for r in rows[1:]}
+    # Tried just now: the next backfill leaves them alone.
+    again = _beet(env, "importcheck", "--repair", "--art-backfill", "50")
+    assert "art backfill: 0 album(s)" in again.stdout

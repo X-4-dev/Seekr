@@ -1,8 +1,9 @@
 """One live-drive run: a fresh copy of the corpus imported with the music server's
-beets config (local paths), as variant A (the plugins deployed today) or B (the
-new ones).
+beets config (local paths), as variant A (the plugins deployed before
+2026-10-09), B (deployed 2026-10-09: fastsources, discogsfallback, the Discogs
+lanes), C (B + fastart) or a variant of those (see main).
 
-    python run_drive.py <drive_dir> <run_name> A|B
+    python run_drive.py <drive_dir> <run_name> A|B|Bnoguard|Bdead|C|Cprev|Cdead
 
 drive_dir holds data/master (the corpus). The run gets data/<run_name>/ with its
 own import copy, library, BEETSDIR, beettiming file and logs.
@@ -20,6 +21,11 @@ SERVER_CONFIG = f"{REPO}/tools/beets-plugs/music-server-beets-config.yml"
 PYTHON = f"{REPO}/.venv/Scripts/python.exe"
 TEST_UA = "seekr-test/2.0"  # never prod's identity, never an email
 NEW_PLUGINS = ("fastsources", "discogsfallback")
+# fetchart as deployed before fastart (2026-10-10). store_source is kept on in
+# every variant: it only records the source, so runs can be compared.
+OLD_FETCHART_SOURCES = ["itunes", "lastfm", "spotify", "coverart"]
+PREV_FASTART_SOURCES = [{"coverart": "release"}, "cover_art_url", "itunes", "lastfm",
+                        "spotify", {"coverart": "releasegroup"}]
 
 
 def posix(p):
@@ -54,6 +60,25 @@ def main(drive, run, variant):
     cfg["lyrics"]["genius_api_keys_file"] = posix(os.path.join(root, "no-genius-keys.txt"))
 
     plugins = cfg["plugins"].split()
+    cfg["fetchart"]["store_source"] = True
+    if not variant.startswith("C"):
+        # Before fastart: its plugin, sources order and maxwidth go, and
+        # fetchart's checks are as deployed (`midwidth` typo: no minimum; 10px).
+        plugins = [p for p in plugins if p != "fastart"]
+        cfg["plugins"] = " ".join(plugins)
+        cfg["fetchart"]["sources"] = OLD_FETCHART_SOURCES
+        cfg["fetchart"].pop("maxwidth", None)
+        cfg["fetchart"].pop("minwidth", None)
+        cfg["fetchart"]["enforce_ratio"] = "10px"
+    if variant == "Cprev":
+        # fastart as first built (2026-10-10 morning): its own sources list off,
+        # fetchart's six, 10px, no minimum.
+        cfg["fetchart"]["sources"] = PREV_FASTART_SOURCES
+        cfg["fetchart"].pop("minwidth", None)
+        cfg["fetchart"]["enforce_ratio"] = "10px"
+        cfg["fastart"].pop("sources", None)
+        cfg["fastart"]["itunes_max_storefronts"] = 1
+        variant = "C"
     if variant == "A":
         # As deployed today: no new plugins, MusicBrainz at 4/s, Discogs paced
         # from this host's IP only.
@@ -70,8 +95,15 @@ def main(drive, run, variant):
         # The rotator down: nothing listens there.
         cfg["discogspacer"]["user_agent"] = TEST_UA
         cfg["discogspacer"]["proxy"] = "http://127.0.0.1:9"
+    elif variant == "C":
+        cfg["discogspacer"]["user_agent"] = TEST_UA
+    elif variant == "Cdead":
+        # The rotator down for Discogs and iTunes alike.
+        cfg["discogspacer"]["user_agent"] = TEST_UA
+        cfg["discogspacer"]["proxy"] = "http://127.0.0.1:9"
+        cfg["fastart"]["itunes_proxy"] = "http://127.0.0.1:9"
     else:
-        raise SystemExit("variant is A, B, Bnoguard or Bdead")
+        raise SystemExit("variant is A, B, Bnoguard, Bdead, C, Cprev or Cdead")
     with open(os.path.join(beetsdir, "config.yaml"), "w", encoding="utf-8") as fh:
         yaml.safe_dump(cfg, fh, allow_unicode=True, sort_keys=False)
 
@@ -97,6 +129,14 @@ def main(drive, run, variant):
                 time.sleep(0.2)
             proc.wait()
             print(f"killed after {done} lookups, rc {proc.returncode}")
+            if os.environ.get("KILL_REPAIR"):
+                # As autotag.sh does before every run (importguard).
+                repair = subprocess.run(
+                    [PYTHON, "-m", "beets", "importcheck", "--repair", "--inbox", imp],
+                    env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                print(f"importcheck --repair rc {repair.returncode}: "
+                      f"{(repair.stdout + repair.stderr).strip()[-400:]}")
+                err.write("\n===== IMPORTCHECK --repair =====\n" + repair.stdout + repair.stderr)
             err.write("\n===== RESUMED RUN =====\n")
             err.flush()
         rc = subprocess.run(cmd, env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL,

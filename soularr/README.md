@@ -443,6 +443,10 @@ use_extension_whitelist = false
 # Only used when use_extension_whitelist = true. 'nfo' is intentionally not
 # in the default — it is the file type most commonly unwanted.
 extensions_whitelist = txt,jpg
+# Also download the matched folder's front-cover image, best-effort, for beets
+# to embed. Never holds up, retries, parks or blames a peer for an album. See
+# "The peer's cover (fetchart + embedart)". Default True.
+download_artwork = True
 
 # Download window: limits albums admitted to slskd at once (downloading +
 # queued). 0 (default) = enqueue everything and drain (batch behaviour).
@@ -1120,7 +1124,7 @@ afterwards, so a config seeded before this feature will not load the plugin. Add
 both lines to `<beets_config_dir>/config.yaml`:
 
     pluginpath: [/app/beets/pluginpath]
-    plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict lyrics discard_weak indexedpaths filenametracks fromfilename
+    plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict lyrics discard_weak indexedpaths filenametracks fromfilename fetchart embedart
 
 Soularr checks this at the first beets import of each run and logs a WARNING
 naming these exact lines when the plugin is not loaded.
@@ -1163,6 +1167,41 @@ two files in one folder share a number, it changes nothing. Real tags always win
 `<beets_config_dir>/config.yaml`. If `fromfilename` is already there, put
 `filenametracks` before it: both run as each album starts, in list order, and
 `fromfilename` leaves alone a title `filenametracks` has filled.
+
+#### The peer's cover (`fetchart` + `embedart`)
+
+`download_filter` keeps only the audio, so a peer's `cover.jpg` used to stay behind.
+With `[Download Settings] download_artwork = True` (the default) Soularr also asks for
+the matched folder's front cover:
+
+- **Which image.** The one named `cover`, `front` or `folder` (the biggest of them),
+  else the folder's only image. Never a back, inlay, tray, booklet, label or CD/disc
+  scan, a resource fork, an empty file or one over 20 MB. A folder of several unnamed
+  scans gets none: a guess embedded as the album's art is worse than no art. Names are
+  read word by word, and the album's own title and artist words count for nothing
+  ("Back to Black.jpg" is a candidate).
+- **How it is fetched.** As an optional file in the audio's own slskd enqueue. The
+  album is admitted on its audio alone: a cover slskd refuses, or lists late, never
+  holds it up, and none is ever charged to the peer. The cover is kept as the album's
+  `extras` in `grab_list.json`: tracked, so the untracked-transfer sweep leaves it
+  alone (a parked album's too), but never polled for completion or retried. A cover
+  slskd has not listed when the album is admitted is tracked by name, and its id is
+  looked up when it is cancelled. A cover another album already tracks is not asked
+  for.
+- **At import.** Once the audio has staged and passed coverage and validation, a cover
+  that has fully arrived (at the size the peer listed, or under slskd's
+  `<name>_<ticks>` rename beside a leftover) is moved in as `cover.<ext>`. beets'
+  `fetchart` (`sources: [filesystem]`, `cautious`, minwidth 300, `enforce_ratio: 5%`,
+  maxwidth 1200) takes it and `embedart` (`ifempty`: files that carry art keep their
+  own) embeds it. A cover still downloading is left out and its transfer cancelled
+  after the import.
+- **Docker:** rebuild the image (it needs Pillow for fetchart's size checks).
+
+**Existing installs need a one-time config edit:** append `fetchart embedart` to the
+`plugins:` line of `<beets_config_dir>/config.yaml` and copy the `fetchart:` and
+`embedart:` blocks from the image's `/app/beets/config.yaml`. The config drift check
+names the plugins until you do. To turn the download off, set
+`download_artwork = False`.
 
 ---
 

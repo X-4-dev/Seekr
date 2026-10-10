@@ -3,7 +3,7 @@ library: /home/debian/beets/library.db
 #This sets where I want my music stored (directory), and where the database file is located (library).
 
 pluginpath: [/home/debian/beets/plugins]
-plugins: duplicates fetchart embedart musicbrainz deezer discogs missing mbsync lyrics beettiming indexedpaths discard_weak discogspacer filenametracks fromfilename zero fastsources discogsfallback importguard
+plugins: duplicates fetchart embedart musicbrainz deezer discogs missing mbsync lyrics beettiming indexedpaths discard_weak discogspacer filenametracks fromfilename zero fastsources discogsfallback fastart importguard
 #These are the plugins that I use to maintain my metadata. "the" is able to recognize prefixes in artist names, and move them to the end of the string. "fetchart" and "embedart" are relatively self-explanatory. "scrub" clears all metadata before applying the new, clean metadata.
 
 beettiming:
@@ -48,6 +48,35 @@ deezer:
     search_query_ascii: no
     data_source_mismatch_penalty: 0.2
     search_limit: 2
+
+fastart:
+    workers: 8
+    itunes_proxy: http://100.64.10.14:3128   # iTunes searches over the rotator's 13 exits + this IP
+    itunes_lanes: 13
+    itunes_per_minute: 20
+    # Every source that still answers, exact IDs first, checked guesses after,
+    # the whole release group last. Not here: filesystem (Platinum Notes cuts
+    # folder art before it gets here), albumart (albumart.org is down: 523),
+    # google (needs a key; 100 searches a day free).
+    sources:
+      - coverart: release        # Cover Art Archive, by release MBID
+      - cover_art_url            # the matched source's own cover (Deezer, Discogs)
+      - upc                      # the barcode on Deezer, then the iTunes store
+      - discogs                  # the linked Discogs release's primary image
+      - itunes                   # checked search, store by store
+      - deezer                   # checked search
+      - amazon                   # by ASIN
+      - lastfm                   # by MBID, then by name; checked
+      - spotify                  # by Spotify album id
+      - coverart: releasegroup   # Cover Art Archive, the release group's cover
+      - mbsearch                 # no release group: search the mirror for one
+      - fanarttv                 # by release group
+      - wikipedia                # by exact album and artist name
+    # iTunes: the release country's store, the stores for the names' script,
+    # then these; at most itunes_max_storefronts searches an album.
+    itunes_countries: [us, gb, de, fr, jp, br, it, es, nl, se]
+    itunes_max_storefronts: 6
+    prefer_width: 1000           # a cover under 1000px: ask the other sources for a bigger one
 
 discogspacer:
     proxy: http://100.64.10.14:3128   # Discogs over the rotator's 13 exits + this IP
@@ -104,13 +133,30 @@ lyrics:
         url: http://127.0.0.1:3300/api   # local mirror, /srv/lrclib (2026-10-06)
 
 fetchart:
-    midwidth: 400
-    enforce_ratio: 10px
+    # 2026-10-10: was `midwidth: 400`, a typo, so NO minimum was enforced. 300,
+    # not 400: Last.fm's biggest is 300px, and Amazon answers an unknown ASIN
+    # with a 1x1 GIF that only a minimum keeps out.
+    minwidth: 300
+    # 5% (was 10px): Cover Art Archive's booklet scans run 1-3.5% off square
+    # (599x587, 640x618, 1200x1189); gatefolds and back covers are 10%+ off
+    # (600x542, 1065x942, 1200x943), so they are still turned away.
+    enforce_ratio: 5%
+    # 1200 makes Cover Art Archive send its 1200px thumbnail instead of the
+    # full scan, and caps what gets embedded.
+    maxwidth: 1200
+    store_source: yes   # album field art_source; fastart adds art_match
+    # fastart.sources below decides the order; this list only has to be valid
+    # for fetchart itself (fastart's own sources aren't fetchart's).
     sources:
+      - coverart: release
+      - cover_art_url
       - itunes
+      - amazon
       - lastfm
       - spotify
-      - coverart
+      - coverart: releasegroup
+      - fanarttv
+      - wikipedia
     lastfm_key: YOUR_LASTFM_API_KEY
 
 #This is the arguments for the fetchart plugin. The minimum width of the downloaded album art is 400 pixels. The maximum deviation from perfectly square the photo can have is 10px, either vertically or horizontally. The sources are a list of where beets will look for album art, starting at the left and going to the right. I put filesystem first so beets checks my files for a cover first, and only goes onto the internet to find one if there isn't one already.

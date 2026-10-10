@@ -57,7 +57,9 @@ pluginpath: [/app/beets/pluginpath]
 # and swaps any within 10s of each other (beets/pluginpath/filenametracks.py).
 # filenametracks must come BEFORE fromfilename: it reads `Artist - Album - 01 -
 # Title` too, and a title it fills is one fromfilename then leaves alone.
-plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict lyrics discard_weak indexedpaths filenametracks fromfilename
+# fetchart + embedart embed the cover image Soularr downloads beside the audio
+# (download_artwork in config.ini); see `fetchart:` below.
+plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict lyrics discard_weak indexedpaths filenametracks fromfilename fetchart embedart
 
 import:
   move: yes              # move files into `directory` (don't copy — source is the staging folder)
@@ -78,6 +80,24 @@ per_disc_numbering: yes
 
 scrub:
     auto: yes
+
+# The peer's own cover. Soularr downloads the matched folder's front-cover image
+# with the album (config.ini download_artwork) and stages it as cover.<ext>
+# beside the audio; fetchart takes it from there (filesystem only: online
+# sources are the music server's job, after Platinum Notes, which drops folder
+# images but not embedded ones) and embedart writes it into every file that has
+# no art of its own. An album without a staged cover imports without one.
+fetchart:
+    auto: yes
+    sources: [filesystem]
+    cautious: yes        # only images named cover/front/folder..., never a stray scan
+    minwidth: 300        # a thumbnail is no cover
+    enforce_ratio: 5%    # booklet scans run a few % off square; back/gatefold scans do not pass
+    maxwidth: 1200       # what gets embedded stays reasonably small
+
+embedart:
+    auto: yes
+    ifempty: yes         # files that already carry art keep their own
 
 duplicates:
     merge: yes

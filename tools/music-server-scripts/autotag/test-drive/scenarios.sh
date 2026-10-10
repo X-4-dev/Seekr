@@ -202,11 +202,26 @@ rm -f $L
 echo "== 18. importcheck before every run; the import runs as debian, via setpriv"
 echo lyrics=ok > /ctl/mode
 drop Lambda 2
+before_id=$(python -c 'import sqlite3; print(sqlite3.connect("/home/debian/beets/library.db").execute("select max(id) from items").fetchone()[0])')
 run
 check "exit 0" '[[ $(rc) == 0 ]]'
 check "importcheck --repair first, no window" '[[ "$(head -1 /ctl/calls)" == "importcheck --repair --inbox /mnt/data/uploaded_music" ]]'
 check "import ran as debian" '[[ $(cat /ctl/import-uid) == $(id -u debian) ]]'
-check "only one importcheck (the import finished)" '[[ $(calls "^importcheck") == 1 ]]'
+check "the import finished: then the art pass for its albums" '[[ $(calls "^importcheck") == 2 && "$(grep ^importcheck /ctl/calls | tail -1)" == "importcheck --repair --since-item $before_id --inbox /mnt/data/uploaded_music" ]]'
+check "the art pass runs after the import" '[[ $(grep -n "^import " /ctl/calls | cut -d: -f1) -lt $(grep -n ^importcheck /ctl/calls | tail -1 | cut -d: -f1) ]]'
+
+echo "== 18b. art backfill: only in the pass after the import"
+drop Lambda2 2
+before_id=$(python -c 'import sqlite3; print(sqlite3.connect("/home/debian/beets/library.db").execute("select max(id) from items").fetchone()[0])')
+AUTOTAG_ART_BACKFILL=25 run
+check "exit 0" '[[ $(rc) == 0 ]]'
+check "first importcheck without a backfill" '[[ "$(head -1 /ctl/calls)" == "importcheck --repair --inbox /mnt/data/uploaded_music" ]]'
+check "art pass with --art-backfill 25" '[[ "$(grep ^importcheck /ctl/calls | tail -1)" == "importcheck --repair --since-item $before_id --art-backfill 25 --art-retry-days 7 --inbox /mnt/data/uploaded_music" ]]'
+
+echo "== 18c. ART_PASS=0: one importcheck, as before"
+drop Lambda3 2
+AUTOTAG_ART_PASS=0 run
+check "exit 0, one importcheck" '[[ $(rc) == 0 && $(calls "^importcheck") == 1 ]]'
 
 echo "== 19. importcheck finds what it cannot repair: blocked"
 printf 'lyrics=ok\nimportcheck=broken\n' > /ctl/mode

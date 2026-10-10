@@ -662,3 +662,22 @@ def test_work_fanned_out_inside_a_source_call_counts_as_nested(monkeypatch):
     rows, per_lookup = _report_module().source_times(records)
     outer = [r for r in records if r["name"] == "albums_for_ids"][0]
     assert list(per_lookup.values()) == [{"mb": outer["ms"]}]
+
+
+def test_report_shows_fastart_fetch_and_wait():
+    # Two fetches overlapping on fastart's pool, one wait by the files stage.
+    spans = [
+        {"kind": "session", "name": "import", "t": 0.0, "ms": 10000.0},
+        {"kind": "task", "name": "lookup", "t": 0.0, "ms": 100.0, "task": 1},
+        {"kind": "art", "name": "fetch", "t": 0.0, "ms": 4000.0, "task": 1,
+         "match": "release"},
+        {"kind": "art", "name": "fetch", "t": 1.0, "ms": 4000.0, "task": 2,
+         "source": None},
+        {"kind": "art", "name": "wait", "t": 4.0, "ms": 500.0, "task": 1},
+    ]
+    text = _report_module().run_report("r", None, spans, 5)
+    fetch = next(line for line in text.splitlines() if "art fetch" in line)
+    wait = next(line for line in text.splitlines() if "art wait" in line)
+    assert "50.0%" in fetch  # busy 0-5s of 10s: the union, not the 8s sum
+    assert "5.0%" in wait
+    assert "release 1" in text and "(no art) 1" in text

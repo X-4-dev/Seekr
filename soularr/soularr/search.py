@@ -773,13 +773,16 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
         # Build the full remote paths on copies — the file dicts are shared
         # with folder_cache and must not be mutated.
         files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in filtered["files"]]
+        cover = soularr.artwork_files(album, directory, file_dir, files) if match_info is not None else []
+        extras = []
         try:
             downloads = soularr.slskd_do_enqueue(
                 username=username, files=files, file_dir=file_dir,
-                album_id=album["id"])
+                album_id=album["id"], **_with_cover(cover, extras))
             if downloads is not None and len(downloads) > 0:
                 logger.info(f"Assigned to user: {username} (load now {soularr.user_load[username]})")
                 _flag_single_from_album(directory, downloads)
+                _keep_artwork(album, extras, match_info)
                 if match_info is not None:
                     if ratio is not None:
                         match_info["ratio"] = ratio
@@ -806,6 +809,56 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
             )
     logger.info(f"All candidates exhausted for {artist_name} - {album_title}")
     return False, None
+
+
+def artwork_files(album, directory, file_dir, files):
+    """
+    The peer folder's front-cover image (matching.pick_cover) as an optional file
+    for the audio's own enqueue (slskd_do_enqueue's optional_files), or [].
+
+    `directory` is the RAW listing (download_filter drops images); `files` the
+    audio about to be requested, so a cover already among them is not asked twice.
+    Never raises: a listing it cannot read means no cover, never no album.
+    """
+    if not soularr.download_artwork:
+        return []
+    try:
+        cover = soularr.pick_cover(directory.get("files") or [], album.get("title", ""),
+                                   album.get("artistName", ""))
+        if cover is None:
+            return []
+        remote = file_dir + "\\" + cover["filename"]
+        if remote in {f["filename"] for f in files}:
+            return []  # already one of the album's files (extensions_whitelist)
+        return [dict(cover, filename=remote)]
+    except Exception:
+        logger.warning(f"Could not pick the cover image for {album.get('artistName')} - "
+                       f"{album.get('title')}; the album downloads without it", exc_info=True)
+        return []
+
+
+def _with_cover(cover, extras):
+    """slskd_do_enqueue's cover kwargs; none at all without a cover, so the call
+    is exactly what it was for every album that has none (or download_artwork off)."""
+    return {"optional_files": cover, "extras_out": extras} if cover else {}
+
+
+def _keep_artwork(album, extras, match_info):
+    """
+    Put the cover transfers slskd registered into match_info["extras"], which
+    becomes the grab entry's "extras": tracked (the untracked-transfer sweep leaves
+    them alone), but never polled for completion, retried, or held against the peer.
+    importer.stage_artwork takes the cover at import if it has arrived; every path
+    that ends the album cancels or clears it with the rest.
+    """
+    if not extras or match_info is None:
+        return
+    for extra in extras:
+        extra["artwork"] = True
+    match_info.setdefault("extras", []).extend(extras)
+    name = extras[0]["filename"].rsplit("\\", 1)[-1]
+    logger.info(f"Cover image {name!r} queued too (best-effort) for "
+                f"{album.get('artistName')} - {album.get('title')}")
 
 
 def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, match_info=None):
@@ -920,7 +973,6 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
             )
             soularr._release_reservations(reserved_users)
             return False, None
-        directory = soularr.download_filter(allowed_filetype, directory)
         disk["source"] = (username, directory, file_dir)
         logger.info(
             f"Disk {disk['disk_no']}: {len(disk_candidates)} candidate(s), "
@@ -930,16 +982,22 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
         )
     # All disks have a source — enqueue them
     all_downloads = []
+    # The cover rides disc 1's enqueue (its folder); kept here so a later disc's
+    # failure cancels it with the audio.
+    extras = []
     enqueued = 0
     for disk in split_release:
         username, directory, file_dir = disk["source"]
+        filtered = soularr.download_filter(allowed_filetype, directory)
         # Build the full remote paths on copies — the file dicts are shared
         # with folder_cache and must not be mutated.
-        files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in directory["files"]]
+        files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in filtered["files"]]
+        cover = (soularr.artwork_files(album, directory, file_dir, files)
+                 if enqueued == 0 and match_info is not None else [])
         try:
             downloads = soularr.slskd_do_enqueue(
                 username=username, files=files, file_dir=file_dir,
-                album_id=album["id"])
+                album_id=album["id"], **_with_cover(cover, extras))
             if downloads is not None and len(downloads) > 0:
                 for file in downloads:
                     file["disk_no"] = disk["disk_no"]
@@ -952,7 +1010,7 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
                     f"{artist_name} - {album_title} from {username}"
                 )
                 if len(all_downloads) > 0:
-                    soularr.cancel_and_delete(all_downloads)
+                    soularr.cancel_and_delete(all_downloads + extras)
                 soularr._release_reservations(reserved_users)
                 return False, None
         except Exception:
@@ -962,7 +1020,7 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
                 f"{artist_name} - {album_title} from {username}"
             )
             if len(all_downloads) > 0:
-                soularr.cancel_and_delete(all_downloads)
+                soularr.cancel_and_delete(all_downloads + extras)
             soularr._release_reservations(reserved_users)
             return False, None
     if enqueued == total:
@@ -974,10 +1032,11 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
             # One reservation per disk (a peer serving two disks appears twice),
             # mirroring the per-disk user_load increments taken above.
             match_info["reserved_users"] = list(reserved_users)
+        _keep_artwork(album, extras, match_info)
         return True, all_downloads
     else:
         if len(all_downloads) > 0:
-            soularr.cancel_and_delete(all_downloads)
+            soularr.cancel_and_delete(all_downloads + extras)
         soularr._release_reservations(reserved_users)
         return False, None
 
@@ -1034,6 +1093,8 @@ def find_download(album, grab_list, results=None, record_outcome=True):
                 # one-shot batch run never reads it back, but a long-lived daemon
                 # on the batch path needs the release or user_load only ever grows.
                 "reserved_users": match_info.get("reserved_users", []),
+                # The cover image, best-effort (artwork_files): never a "file".
+                "extras": match_info.get("extras", []),
             }
             _reset_read_stats(album_id)
             return True
@@ -1201,13 +1262,16 @@ def _enqueue_single(album, candidates, allowed_filetype, match_info):
         # Build full remote paths on copies — the file dicts are shared with
         # folder_cache and must not be mutated.
         files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in filtered["files"]]
+        cover = soularr.artwork_files(album, directory, file_dir, files)
+        extras = []
         try:
             downloads = soularr.slskd_do_enqueue(
                 username=username, files=files, file_dir=file_dir,
-                album_id=album["id"])
+                album_id=album["id"], **_with_cover(cover, extras))
             if downloads is not None and len(downloads) > 0:
                 logger.info(f"Assigned to user: {username} (load now {soularr.user_load[username]})")
                 _flag_single_from_album(directory, downloads)
+                _keep_artwork(album, extras, match_info)
                 if ratio is not None:
                     match_info["ratio"] = ratio
                 return True, downloads, [username]
@@ -1297,19 +1361,23 @@ def _enqueue_multi(album, disks, allowed_filetype, match_info):
             )
             soularr._release_reservations(reserved_users)
             return False, None, []
-        directory = soularr.download_filter(allowed_filetype, directory)
         sources.append((disk, username, directory, file_dir))
         logger.info(
             f"Disk {disk['disk_no']}: assigned to least-loaded user {username} "
             f"(load now {soularr.user_load[username]})"
         )
     all_downloads = []
+    # The cover rides disc 1's enqueue; see try_multi_enqueue.
+    extras = []
     for disk, username, directory, file_dir in sources:
-        files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in directory["files"]]
+        filtered = soularr.download_filter(allowed_filetype, directory)
+        files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in filtered["files"]]
+        cover = (soularr.artwork_files(album, directory, file_dir, files)
+                 if disk is sources[0][0] else [])
         try:
             downloads = soularr.slskd_do_enqueue(
                 username=username, files=files, file_dir=file_dir,
-                album_id=album["id"])
+                album_id=album["id"], **_with_cover(cover, extras))
             if downloads is not None and len(downloads) > 0:
                 for file in downloads:
                     file["disk_no"] = disk["disk_no"]
@@ -1320,19 +1388,20 @@ def _enqueue_multi(album, disks, allowed_filetype, match_info):
                     f"Failed to enqueue {artist_name} - {album_title} from {username}"
                 )
                 if all_downloads:
-                    soularr.cancel_and_delete(all_downloads)
+                    soularr.cancel_and_delete(all_downloads + extras)
                 soularr._release_reservations(reserved_users)
                 return False, None, []
         except Exception:
             logger.exception("Exception enqueueing tracks")
             if all_downloads:
-                soularr.cancel_and_delete(all_downloads)
+                soularr.cancel_and_delete(all_downloads + extras)
             soularr._release_reservations(reserved_users)
             return False, None, []
     if disk_ratios:
         total_weight = sum(w for _, w in disk_ratios)
         if total_weight:
             match_info["ratio"] = sum(r * w for r, w in disk_ratios) / total_weight
+    _keep_artwork(album, extras, match_info)
     return True, all_downloads, reserved_users
 
 
@@ -1398,6 +1467,8 @@ def _enqueue_plan(plan, grab_list, failed_grab, record_no_match):
                 "reserved_users": reserved,
                 "album": album,
                 "admit_retries": plan.get("admit_retries", 0),
+                # The cover image, best-effort (artwork_files): never a "file".
+                "extras": match_info.get("extras", []),
             }
             # Phase 4.4: this is the admit-worker write. With enqueue_workers > 1 it
             # runs on a background pool thread concurrently with _poll_cycle's

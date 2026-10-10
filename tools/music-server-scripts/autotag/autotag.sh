@@ -202,6 +202,17 @@ IMPORT_STOP_GRACE=15m
 # art before beets resumes over it. What it cannot repair blocks imports.
 IMPORTCHECK=1
 IMPORTCHECK_TIMEOUT=2h
+# Album art. After every import (finished or not, unless a stop is pending),
+# `importcheck --repair --since-item` gives the import's albums that ended up
+# without a cover a second try with every source: one a source could not serve
+# during the import (an outage, a host fastart was skipping) is fetched now.
+# 0 = only after an import that did not finish, as before.
+ART_PASS="${AUTOTAG_ART_PASS:-1}"
+# Also, in that same pass, fetch art for up to this many albums anywhere in the
+# library that have none, newest first. An album no source had art for is
+# left out for ART_RETRY_DAYS, so each run reaches others. 0 = off.
+ART_BACKFILL="${AUTOTAG_ART_BACKFILL:-0}"
+ART_RETRY_DAYS="${AUTOTAG_ART_RETRY_DAYS:-7}"
 
 # Lyrics. The import itself fetches none (lyrics.auto: no in the beets
 # config): `beet lyrics` fetches them afterwards on LYRICS_THREADS threads,
@@ -1024,17 +1035,25 @@ scan() {
 }
 
 # --- Half-imported albums -------------------------------------------------
-# importcheck <when> [since-item] - `beet importcheck` (importguard): albums a
-# killed import left half-done (rows in the library, files still in the inbox)
-# are moved into place, tagged and given art before beets resumes over them;
-# with since-item, the files and art of every item above it are checked too.
+# importcheck <when> [since-item] [art|art-pass] - `beet importcheck`
+# (importguard): albums a killed import left half-done (rows in the library,
+# files still in the inbox) are moved into place, tagged and given art before
+# beets resumes over them; with since-item, the files and art of every item
+# above it are checked too; with `art` or `art-pass`, ART_BACKFILL more albums
+# without art are tried.
 # Dies when something cannot be repaired (a file is gone): imports stay
-# blocked until a human has looked (`beet importcheck` lists it).
+# blocked until a human has looked (`beet importcheck` lists it). `art-pass`
+# (after a FINISHED import, nothing half-done to repair) only warns when
+# importcheck itself fails or hits its ceiling: art is best-effort, and dying
+# there would skip the lyrics step and the Navidrome scan of a good import.
 importcheck() {
     (( IMPORTCHECK )) || return 0
     local args=(importcheck) rc=0
     (( DRY_RUN )) || args+=(--repair)
     [[ -n "${2:-}" ]] && args+=(--since-item "$2")
+    if [[ "${3:-}" == art* ]] && (( ART_BACKFILL > 0 && ! DRY_RUN )); then
+        args+=(--art-backfill "$ART_BACKFILL" --art-retry-days "$ART_RETRY_DAYS")
+    fi
     args+=(--inbox "$INBOX")
     log "Checking for albums a stopped import left half-done ($1) ..."
     # setpriv, not runuser (see MUSIC_USER_EXEC): importcheck holds a stop
@@ -1049,6 +1068,10 @@ importcheck() {
             fi
             die "beet importcheck found albums it could not repair (see above) - imports are BLOCKED until they are fixed by hand" ;;
         *)  ceiling_warning "$rc" "beet importcheck" "$IMPORTCHECK_TIMEOUT" || true
+            if [[ "${3:-}" == art-pass ]]; then
+                warn "beet importcheck's art pass failed (exit $rc); the import itself finished, carrying on"
+                return 0
+            fi
             die "beet importcheck failed (exit $rc) - is importguard in the beets config's plugins? Imports are BLOCKED until it runs" ;;
     esac
 }
@@ -1210,10 +1233,14 @@ took "beets import" "$t0"
 # the ceiling (a beets without importguard dies on the SIGTERM), so check.
 # Not while a stop is pending: systemd's SIGKILL may be minutes away, and the
 # next run starts with the same check (from this import's window) anyway.
+# After a finished import it is the art pass (ART_PASS): its albums without a
+# cover get every source again, and ART_BACKFILL more from the library.
 case "$beet_rc" in
-    0|130) ;;
+    0|130) (( STOP_REQUESTED || ! ART_PASS )) ||
+               importcheck "after the import: art for its albums without any" \
+                   "$beets_max_id" art-pass ;;
     *) (( STOP_REQUESTED )) ||
-           importcheck "after an import that did not finish" "$beets_max_id" ;;
+           importcheck "after an import that did not finish" "$beets_max_id" art ;;
 esac
 IN_IMPORT=0
 stop_point

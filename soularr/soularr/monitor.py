@@ -623,6 +623,9 @@ def _run_threaded_import(album_data, grab_list, failed_grab, failed_grab_lock,
         # remove_completed_downloads here would wipe those). Done after the import
         # completes, so a crash leaves the album "importing" for recovery instead.
         soularr._remove_album_downloads(album_data["files"])
+        # Its cover image: cleared when it was staged, cancelled (and its partial
+        # deleted) when it had not arrived by import time.
+        soularr.clear_artwork_transfers(album_data)
     finally:
         with soularr.grab_list_lock:
             soularr._import_owned.discard(album_id)
@@ -684,7 +687,8 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
     def delete_album(reason, block_users=None, block_failures=1):
         if block_users:
             block_failing_peers(block_users, failures=block_failures)
-        soularr.cancel_and_delete(grab_list[album_id]["files"])
+        soularr.cancel_and_delete(grab_list[album_id]["files"]
+                                  + (grab_list[album_id].get("extras") or []))
         logger.info(f"{reason} Album: {grab_list[album_id]['title']} Artist: {grab_list[album_id]['artist']}")
         failed_grab.append({
             "id": album_id,
@@ -787,7 +791,8 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 # sweep would otherwise cancel-and-remove them all on every retry.
                 requeue = soularr.slskd_do_enqueue(
                     file["username"], data_dict, file["file_dir"],
-                    keep_filenames={f["filename"] for f in grab_list[album_id]["files"]},
+                    keep_filenames={f["filename"] for f in grab_list[album_id]["files"]
+                                    + (grab_list[album_id].get("extras") or [])},
                 )
                 if requeue is not None:
                     download_file["id"] = requeue[0]["id"]
@@ -1386,7 +1391,12 @@ def _remove_album_downloads(files):
     import), so a failed removal just leaves a stale completed entry in slskd — never
     a lost file. Errors are swallowed per file so one failure can't strand the rest.
     """
+    files = list(files)
+    if any(f.get("id") is None for f in files):
+        soularr.resolve_transfer_ids(files)  # a cover tracked by name (slskd_do_enqueue)
     for file in files:
+        if file.get("id") is None:
+            continue  # never registered in slskd: no record to remove
         try:
             soularr.slskd.transfers.cancel_download(
                 username=file["username"], id=file["id"], remove=True
@@ -1522,7 +1532,7 @@ def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_i
         if entry["not_started_polls"] < soularr.not_started_grace_polls:
             continue
         # Grace exceeded: reclaim the slot.
-        soularr.cancel_and_delete(entry["files"])
+        soularr.cancel_and_delete(entry["files"] + (entry.get("extras") or []))
         soularr._release_album_load(entry, album_id)
         retries = entry.get("admit_retries", 0)
         # albums_by_id is the canonical Seekr record; in-flight-resumed albums

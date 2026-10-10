@@ -41,3 +41,7 @@ beautifulsoup4==4.15.0
 # `py -3.14 -m pytest -o addopts= tests/test_audio_check.py` and read any
 # failure as "mutagen changed".
 mutagen==1.48.1
+# fetchart (beets/config.yaml) measures the cover image Soularr downloads beside
+# an album (minwidth, enforce_ratio, maxwidth) through it. Without an image
+# backend fetchart skips those checks and takes any image as it is.
+pillow==12.3.0

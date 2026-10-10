@@ -244,6 +244,11 @@ def _cancel_one(file):
     nothing tracking it, which is copy A of the double-download shape. Observed
     live 2026-09-20 as a 500 from slskd's cancel endpoint.
     """
+    if file.get("id") is None:
+        # Tracked by name and still not in slskd (resolve_transfer_ids; one it
+        # could not look up is held back by cancel_and_delete): nothing is
+        # transferring it, so nothing can be writing the file.
+        return True
     try:
         soularr.slskd.transfers.cancel_download(username=file["username"], id=file["id"], remove=True)
         return True
@@ -270,6 +275,10 @@ def cancel_and_delete(files, workers=1):
     file, so one unconfirmed cancel does not spare the rest of the album.
     """
     files = list(files)
+    # A file tracked by name only gets its id now; one slskd never registered has
+    # no transfer to cancel, only (at most) bytes to delete.
+    unknown = (resolve_transfer_ids(files)
+               if any(f.get("id") is None for f in files) else set())
     # Never cancel a transfer slskd is still enqueueing -- that is what strands it.
     wait_out_mid_enqueue(files)
     if workers > 1 and len(files) > 1:
@@ -278,6 +287,9 @@ def cancel_and_delete(files, workers=1):
             confirmed = list(pool.map(_cancel_one, files))
     else:
         confirmed = [_cancel_one(file) for file in files]
+    # Could not tell whether slskd holds it: as unconfirmed as a failed cancel.
+    confirmed = [ok and (f.get("username"), f.get("filename")) not in unknown
+                 for f, ok in zip(files, confirmed)]
     affected_dirs = set()
     kept = []
     for file, is_confirmed in zip(files, confirmed):
@@ -721,7 +733,8 @@ def _unaccepted_summary(never_accepted, limit=5):
     return shown
 
 
-def slskd_do_enqueue(username, files, file_dir, keep_filenames=None, album_id=None):
+def slskd_do_enqueue(username, files, file_dir, keep_filenames=None, album_id=None,
+                      optional_files=None, extras_out=None):
     """
     Takes a list of files to download and returns a list of files that were successfully added to the download queue.
     It also adds to each file the details needed to track that specific file.
@@ -746,20 +759,54 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None, album_id=No
     a single file, so a shortfall leaves `registered` empty and takes the other exit,
     which says nothing about the peer.
 
+    optional_files: files sent in the SAME enqueue POST but never required: the
+    grab is admitted on `files` alone, and none is ever charged to the peer. Each
+    one is appended to extras_out (a list the caller owns) -- tracked like the
+    rest, but outside the returned set, so never polled for completion; one slskd
+    has not listed by then is tracked by name with id None (resolve_transfer_ids
+    finds the id when it is needed). One
+    POST instead of a second enqueue: no second folder preparation or registration
+    poll, and no sibling sweep cancelling the file a moment before it is asked for
+    again (the album's cover image, search.try_enqueue).
+
     Two guards against untracked transfers (untracked.py) wrap the whole call: the
     target folder is cleared of leftovers no tracked album owns before anything is
     enqueued (a leftover under a tracked name is what the new download collides
     with), and the requested files count as tracked until this returns, so the
     untracked-transfer sweep never cancels an admission in progress.
     """
+    required = {f["filename"] for f in files or []}
+    optional_files = [f for f in optional_files or []
+                      if f["filename"] not in required] if files else []
+    if optional_files:
+        # Never ask for an optional file another album already tracks (a parked
+        # album's cover from this same peer folder, say): slskd skips it as
+        # "already in progress", the old record is what registration then finds
+        # by name, and two albums would own one transfer -- whichever ended first
+        # cancelling it under the other. Unknown ownership (None) goes ahead.
+        owned = soularr.tracked_keys()
+        if owned:
+            taken = [f for f in optional_files if (username, f["filename"]) in owned]
+            if taken:
+                logger.info(f"Not asking for {len(taken)} optional file(s) another "
+                            f"album already tracks (dir: {file_dir})")
+                optional_files = [f for f in optional_files if f not in taken]
+    # The folder is prepared for the required files only: a leftover image there
+    # must never turn the album away (importer.stage_artwork finds the cover under
+    # slskd's "<stem>_<ticks>" rename instead).
     if files and not soularr.prepare_download_folder(file_dir, [f["filename"] for f in files]):
         return None
-    with soularr.enqueue_in_flight(username, [f["filename"] for f in files or []]):
-        downloads = _enqueue_and_register(username, files, file_dir, keep_filenames, album_id)
+    names = [f["filename"] for f in (files or []) + optional_files]
+    with soularr.enqueue_in_flight(username, names):
+        extras = []
+        downloads = _enqueue_and_register(username, files, file_dir, keep_filenames, album_id,
+                                          optional_files, extras)
         if downloads:
             # Taken before enqueue_in_flight lets go, so there is no gap: under an
             # admission_hold these stay tracked until the album is in grab_list.
-            soularr.hold_until_admitted(username, [d["filename"] for d in downloads])
+            soularr.hold_until_admitted(username, [d["filename"] for d in downloads + extras])
+            if extras_out is not None:
+                extras_out.extend(extras)
         return downloads
 
 
@@ -804,9 +851,17 @@ def _abandon_after_failed_enqueue(username, file_dir, requested_filenames, keep_
         return
 
 
-def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id):
-    """slskd_do_enqueue's body; see its docstring."""
+# Polls an optional file may add after the required set has registered: slskd
+# registers a batch gradually, and the optional one is last in the POST.
+OPTIONAL_GRACE_POLLS = 1
+
+
+def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id,
+                          optional_files=(), extras=None):
+    """slskd_do_enqueue's body; see its docstring. Registered optional files are
+    appended to `extras`."""
     keep_filenames = keep_filenames or frozenset()
+    optional_files = list(optional_files or [])
     downloads = []
     if not files:
         # Nothing to grab. Reachable when download_filter keeps none of a candidate
@@ -817,18 +872,22 @@ def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id):
         logger.debug(f"No files to enqueue for {username} (dir: {file_dir})")
         return None
     try:
-        enqueue = soularr.slskd.transfers.enqueue(username=username, files=files)
+        enqueue = soularr.slskd.transfers.enqueue(username=username,
+                                                  files=files + optional_files)
     except Exception:
         logger.debug("Enqueue failed", exc_info=True)
         # Not "nothing was queued": observed 2026-09-27, a POST that took minutes under
         # slskd database locks and then errored had registered the files, which slskd
         # later downloaded with nothing tracking them.
         _abandon_after_failed_enqueue(
-            username, file_dir, {f["filename"] for f in files}, keep_filenames)
+            username, file_dir, {f["filename"] for f in files + optional_files},
+            keep_filenames)
         return None
     if not enqueue:
         return None
     requested_filenames = {f["filename"] for f in files}
+    optional_filenames = {f["filename"] for f in optional_files}
+    optional_grace = OPTIONAL_GRACE_POLLS
     # Poll for slskd to register the enqueued transfers rather than relying on a
     # single fixed sleep. Under parallel load slskd is slower to surface newly
     # enqueued downloads, and a one-shot sleep would frequently find nothing —
@@ -873,13 +932,17 @@ def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id):
         # The most dangerous cancel in the codebase: these files were enqueued
         # seconds ago, so they are the MOST likely to still be mid-enqueue. This is
         # the path that produced the batch ghosts — 12 files of one album at once.
+        #
+        # Another album's transfers in the same folder (a parked album's, say) are
+        # spared: walking away from this grab is no reason to end theirs.
+        spared = keep_filenames | _tracked_elsewhere(
+            username, requested_filenames | optional_filenames)
         doomed = [dict(slskd_file, username=username)
                   for slskd_file in (target_dir or {}).get("files", [])
-                  if slskd_file["filename"] not in keep_filenames]
+                  if slskd_file["filename"] not in spared]
         wait_out_mid_enqueue(doomed)
-        for slskd_file in (target_dir or {}).get("files", []):
-            if slskd_file["filename"] not in keep_filenames:
-                _cancel_slskd_file(username, slskd_file, "abandoned transfer")
+        for slskd_file in doomed:
+            _cancel_slskd_file(username, slskd_file, "abandoned transfer")
 
     while True:
         time.sleep(2)
@@ -903,6 +966,10 @@ def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id):
         if target_dir is not None:
             registered = {f["filename"] for f in target_dir["files"]} & requested_filenames
         if target_dir is not None and len(registered) == len(requested_filenames):
+            seen = {f["filename"] for f in target_dir["files"]}
+            if optional_filenames - seen and optional_grace > 0:
+                optional_grace -= 1
+                continue
             break
         if len(registered) > high_water:
             high_water = len(registered)
@@ -930,6 +997,7 @@ def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id):
                 )
             _abandon()
             return None
+    spared = None  # read only if slskd listed something unrequested
     for slskd_file in target_dir["files"]:
         if slskd_file["filename"] in requested_filenames:
             # This is a file we wanted — track it
@@ -940,14 +1008,78 @@ def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id):
                 "username": username,
                 "size": slskd_file["size"],
             })
+        elif slskd_file["filename"] in optional_filenames:
+            # Registered in time: tracked, outside the required set.
+            if extras is not None:
+                extras.append({
+                    "filename": slskd_file["filename"],
+                    "id": slskd_file["id"],
+                    "file_dir": file_dir,
+                    "username": username,
+                    "size": slskd_file["size"],
+                })
         elif slskd_file["filename"] in keep_filenames:
             # A transfer the caller already tracks (another file of the same
             # album) — leave it alone.
             continue
         else:
+            if spared is None:
+                spared = _tracked_elsewhere(username, requested_filenames | optional_filenames)
+            if slskd_file["filename"] in spared:
+                # Another album tracks it (same peer folder): not ours to cancel.
+                continue
             # SLSKD queued this file but we didn't request it — cancel it.
             _cancel_slskd_file(username, slskd_file, "unrequested file")
+    if extras is not None:
+        # Not listed yet: tracked by NAME (id None) all the same. slskd was asked for
+        # it and may list it any moment; untracked, it would download into the
+        # album's folder with no owner, and the untracked sweep -- which goes by
+        # name -- would cancel it out from under the album. The id is looked up
+        # when it is needed (resolve_transfer_ids); one slskd never registered has
+        # nothing to cancel.
+        listed = {e["filename"] for e in extras}
+        extras.extend({"filename": f["filename"], "id": None, "file_dir": file_dir,
+                       "username": username, "size": f.get("size")}
+                      for f in optional_files if f["filename"] not in listed)
     return downloads
+
+
+def _tracked_elsewhere(username, mine):
+    """Filenames of `username`'s transfers some OTHER tracked or in-flight grab owns
+    (everything tracked but `mine`, this grab's own requested names, which count as
+    in flight while it registers). Empty when ownership cannot be told."""
+    owned = soularr.tracked_keys() or ()
+    return {name for user, name in owned if user == username and name not in mine}
+
+
+def resolve_transfer_ids(files):
+    """
+    Fill in the slskd id of each file tracked by name only (id None: an optional
+    file slskd had not listed at admission, slskd_do_enqueue), from one downloads
+    read per peer, in place, so the entry keeps it. A file slskd still does not
+    list keeps None: there is no transfer to cancel. Never raises. Returns the
+    (username, filename) of each file it could not look up (slskd unreadable):
+    for those, None says nothing about whether a transfer exists.
+    """
+    pending = [f for f in files if f.get("id") is None and f.get("username")]
+    unknown = set()
+    for username in {f["username"] for f in pending}:
+        try:
+            download_list = soularr.slskd.transfers.get_downloads(username=username)
+        except Exception:
+            logger.debug(f"Could not read {username}'s downloads to resolve transfer "
+                         f"ids", exc_info=True)
+            unknown.update((username, f["filename"]) for f in pending
+                           if f["username"] == username)
+            continue
+        ids = {}
+        for directory in (download_list or {}).get("directories", []):
+            for slskd_file in directory.get("files", []):
+                ids.setdefault(slskd_file.get("filename"), slskd_file.get("id"))
+        for f in pending:
+            if f["username"] == username and ids.get(f["filename"]) is not None:
+                f["id"] = ids[f["filename"]]
+    return unknown
 
 
 def _download_is_missing(file, exc):
