@@ -2395,6 +2395,15 @@ class EmptyArtistsTest(_DBFixture):
         remaining = {r["id"] for r in self.db.get_artists(limit=None, with_genres=False)}
         self.assertEqual(remaining, {c})
 
+    def test_remove_artists_past_one_chunk(self):
+        # Deleted in chunks of bound variables; every chunk must land, not
+        # just the first.
+        ids = [self._artist("A%d" % n) for n in range(2500)]
+        keep = self._artist("Keep")
+        self.db.remove_artists(ids)
+        remaining = {r["id"] for r in self.db.get_artists(limit=None, with_genres=False)}
+        self.assertEqual(remaining, {keep})
+
     def test_remove_artists_empty_noop(self):
         a = self._artist("A")
         self.db.remove_artists([])   # must not raise, must delete nothing

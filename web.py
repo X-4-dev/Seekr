@@ -4685,17 +4685,52 @@ def empty_artists_page(request: Request):
     )
 
 
-@router.post("/ui/empty-artists/delete", include_in_schema=False)
-def empty_artists_delete(
-    request: Request,
-    csrf: str = Form(""),
-    ids: list[int] = Form(default=[]),
-):
+# Field cap for the forms that post one checkbox per row (the Wanted queue,
+# the empty-artists buckets). Starlette's default of 1,000 raises a 400 during
+# dependency resolution, before the handler runs, so a list past ~1,000 rows
+# could not be acted on at all. The count is bounded by the user's own
+# library, so a high cap is safe.
+_FORM_MAX_FIELDS = 1_000_000
+
+
+def _form_ids(tokens) -> list[int]:
+    """Posted id tokens as ints, dropping anything that isn't one."""
+    out = []
+    for raw in tokens:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        # A positive id SQLite can bind; a bigger one raised
+        # OverflowError out of the write.
+        if 0 < value < 2 ** 63:
+            out.append(value)
+    return out
+
+
+async def _admin_form(request: Request):
+    """Parse an admin form that posts one field per row, or None when the
+    caller is not an admin or the CSRF token fails. Parsed by hand, not
+    through Form() parameters, for the field cap: the empty-artists buckets
+    post an `ids` checkbox per artist, a split an `album_ids` per album, a
+    merge a `victim_ids` per row, and all of them run past 1,000."""
     if not _require_admin(request):
+        return None
+    form = await request.form(max_fields=_FORM_MAX_FIELDS)
+    if not _csrf_value_ok(request, str(form.get("csrf") or "")):
+        return None
+    return form
+
+
+@router.post("/ui/empty-artists/delete", include_in_schema=False)
+async def empty_artists_delete(request: Request):
+    form = await _admin_form(request)
+    if form is None:
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    if not _csrf_value_ok(request, csrf):
-        return Response(status_code=status.HTTP_403_FORBIDDEN)
-    request.app.state.db.remove_artists(ids)
+    # Off the event loop: the cascade over thousands of artists' albums
+    # is one long write.
+    await run_in_threadpool(
+        request.app.state.db.remove_artists, _form_ids(form.getlist("ids")))
     return RedirectResponse("/ui/empty-artists", status_code=_SEE_OTHER)
 
 
@@ -4860,34 +4895,27 @@ def _start_empty_sweep(
 
 
 @router.post("/ui/empty-artists/sync-sweep", include_in_schema=False)
-def empty_artists_sync_sweep(
-    request: Request,
-    background_tasks: BackgroundTasks,
-    csrf: str = Form(""),
-    ids: list[int] = Form(default=[]),
+async def empty_artists_sync_sweep(
+    request: Request, background_tasks: BackgroundTasks,
 ):
-    if not _require_admin(request):
+    form = await _admin_form(request)
+    if form is None:
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    if not _csrf_value_ok(request, csrf):
-        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    ids = _form_ids(form.getlist("ids"))
     # The Re-syncable bucket's whole point is the discography pull, and it
     # gathers popular releases after it — no controls, so every axis is fixed
     # and top-N stays on the resolved setting default.
-    return _start_empty_sweep(
-        request, background_tasks, ids, resync=True, want_scope="popular",
-        popular_top_n=_popular_default(request.app.state.db),
-    )
+    def _start() -> Response:
+        return _start_empty_sweep(
+            request, background_tasks, ids, resync=True, want_scope="popular",
+            popular_top_n=_popular_default(request.app.state.db),
+        )
+    return await run_in_threadpool(_start)
 
 
 @router.post("/ui/empty-artists/want", include_in_schema=False)
-def empty_artists_want(
-    request: Request,
-    background_tasks: BackgroundTasks,
-    csrf: str = Form(""),
-    ids: list[int] = Form(default=[]),
-    resync: str = Form(""),
-    want_scope: str = Form("popular"),
-    popular_top_n: int = Form(0),
+async def empty_artists_want(
+    request: Request, background_tasks: BackgroundTasks,
 ):
     """Add the selected shells' releases to the Wanted list. `want_scope`
     picks how much — their popular releases (default) or the whole unowned
@@ -4895,10 +4923,16 @@ def empty_artists_want(
     `resync` checkbox promotes the run to a full re-sync first (the same path
     as the Re-syncable bucket's sweep), off by default because a discography
     pull through the rate-limited proxy costs minutes per artist."""
-    if not _require_admin(request):
+    form = await _admin_form(request)
+    if form is None:
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    if not _csrf_value_ok(request, csrf):
-        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    ids = _form_ids(form.getlist("ids"))
+    resync = str(form.get("resync") or "")
+    want_scope = str(form.get("want_scope") or "popular")
+    try:
+        popular_top_n = int(form.get("popular_top_n") or 0)
+    except (TypeError, ValueError):
+        popular_top_n = 0
     # Same checkbox parse as the importers' resync_existing — an unticked box
     # submits nothing at all, so the absent field must read as "no".
     want_resync = resync.strip().lower() in ("on", "true", "1", "yes")
@@ -4909,12 +4943,16 @@ def empty_artists_want(
     # unposted-field 0, and the field IS unposted when the scope select
     # disables it) means "use the setting default". Resolved here rather than
     # down in want_popular_for_artist so the status panel can name the number.
-    top_n = _clamp_popular_top_n(popular_top_n) or _popular_default(
-        request.app.state.db)
-    return _start_empty_sweep(
-        request, background_tasks, ids, resync=want_resync, want_scope=scope,
-        popular_top_n=top_n,
-    )
+    def _start() -> Response:
+        top_n = _clamp_popular_top_n(popular_top_n) or _popular_default(
+            request.app.state.db)
+        return _start_empty_sweep(
+            request, background_tasks, ids, resync=want_resync,
+            want_scope=scope, popular_top_n=top_n,
+        )
+    # Off the event loop: the setting read and the sweep start both touch
+    # the DB.
+    return await run_in_threadpool(_start)
 
 
 @router.get("/ui/empty-artists/sweep-status", include_in_schema=False)
@@ -5126,19 +5164,28 @@ def merge_split_merge_preview(
 
 
 @router.post("/ui/merge-split-artists/merge", include_in_schema=False)
-def merge_split_merge(
-    request: Request,
-    csrf: str = Form(""),
-    survivor_id: int = Form(...),
-    victim_ids: list[int] = Form(default=[]),
-    mb_id: str = Form(""),
-    deezer_id: str = Form(""),
-    discogs_id: str = Form(""),
-):
-    if not _require_admin(request):
+async def merge_split_merge(request: Request):
+    form = await _admin_form(request)
+    if form is None:
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    if not _csrf_value_ok(request, csrf):
-        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    try:
+        survivor_id = int(form.get("survivor_id") or "")
+    except ValueError:
+        # The required-int contract the Form(...) parameter enforced.
+        return Response(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT)
+    victim_ids = _form_ids(form.getlist("victim_ids"))
+    mb_id = str(form.get("mb_id") or "")
+    deezer_id = str(form.get("deezer_id") or "")
+    discogs_id = str(form.get("discogs_id") or "")
+    # Off the event loop: the rewrite guard's locks and the merge's write.
+    return await run_in_threadpool(
+        _merge_split_merge, request, survivor_id, victim_ids,
+        mb_id, deezer_id, discogs_id)
+
+
+def _merge_split_merge(request: Request, survivor_id: int,
+                       victim_ids: list[int], mb_id: str, deezer_id: str,
+                       discogs_id: str):
     keep_ids: dict = {}
     if mb_id:
         keep_ids["mb_id"] = mb_id
@@ -5293,21 +5340,31 @@ def merge_split_split_preview(
 
 
 @router.post("/ui/merge-split-artists/split", include_in_schema=False)
-def merge_split_split(
-    request: Request,
-    csrf: str = Form(""),
-    artist_id: int = Form(...),
-    move_xrefs: list[str] = Form(default=[]),
-    album_ids: list[int] = Form(default=[]),
-    target_kind: str = Form("new"),
-    target_artist_id: str = Form(""),
-    target_mb_id: str = Form(""),
-    target_name: str = Form(""),
-):
-    if not _require_admin(request):
+async def merge_split_split(request: Request):
+    form = await _admin_form(request)
+    if form is None:
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    if not _csrf_value_ok(request, csrf):
-        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    try:
+        artist_id = int(form.get("artist_id") or "")
+    except ValueError:
+        # The required-int contract the Form(...) parameter enforced.
+        return Response(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT)
+    move_xrefs = [str(v) for v in form.getlist("move_xrefs")]
+    album_ids = _form_ids(form.getlist("album_ids"))
+    target_kind = str(form.get("target_kind") or "new")
+    target_artist_id = str(form.get("target_artist_id") or "")
+    target_mb_id = str(form.get("target_mb_id") or "")
+    target_name = str(form.get("target_name") or "")
+    # Off the event loop: the rewrite guard's locks and the split's write.
+    return await run_in_threadpool(
+        _merge_split_split, request, artist_id, move_xrefs, album_ids,
+        target_kind, target_artist_id, target_mb_id, target_name)
+
+
+def _merge_split_split(request: Request, artist_id: int,
+                       move_xrefs: list[str], album_ids: list[int],
+                       target_kind: str, target_artist_id: str,
+                       target_mb_id: str, target_name: str):
     if target_kind == "existing":
         try:
             target = {"artist_id": int(target_artist_id)}
@@ -5874,21 +5931,9 @@ async def remove_wanted(request: Request):
     # raises a 400 during dependency resolution before this handler ever runs —
     # forcing the user to fall back to per-artist Unwant-all. The field count is
     # bounded by the user's own wanted list, so a high cap is safe.
-    form = await request.form(max_fields=1_000_000)
+    form = await request.form(max_fields=_FORM_MAX_FIELDS)
     db = request.app.state.db
-
-    def ids(tokens):
-        out = []
-        for raw in tokens:
-            try:
-                value = int(raw)
-            except (TypeError, ValueError):
-                continue
-            # A positive id SQLite can bind; a bigger one raised
-            # OverflowError out of the write.
-            if 0 < value < 2 ** 63:
-                out.append(value)
-        return out
+    ids = _form_ids
 
     album_ids = ids(form.getlist("album_ids"))
     # A group's own checkbox carries the album ids that group SHOWED,
@@ -5921,7 +5966,7 @@ async def reorder_wanted(request: Request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     # Same generous field cap as remove_wanted: one artist_ids field per wanted
     # artist, bounded by the user's own list.
-    form = await request.form(max_fields=1_000_000)
+    form = await request.form(max_fields=_FORM_MAX_FIELDS)
     ids = []
     for raw in form.getlist("artist_ids"):
         try:

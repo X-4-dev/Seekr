@@ -6687,6 +6687,34 @@ class RoleAccessTest(_RouteFixture):
         self.assertEqual(r.status_code, 303)
         self.assertIsNone(self.db.get_artist(aid))
 
+    def test_empty_delete_takes_more_than_a_thousand_ids(self):
+        # Every row posts its own `ids` checkbox, so a bucket past ~1,000 rows
+        # tripped Starlette's default 1,000-field form cap: a 400 before the
+        # handler ran, and nothing deleted.
+        self._login("admin", "adminpass1")
+        ids = [self._artist("Ghost %d" % n) for n in range(1500)]
+        with patch.object(web, "_csrf_value_ok", lambda request, token: True):
+            r = self.client.post(
+                "/ui/empty-artists/delete",
+                data={"csrf": "x", "ids": ids},
+                follow_redirects=False,
+            )
+        self.assertEqual(r.status_code, 303)
+        self.assertIsNone(self.db.get_artist(ids[0]))
+        self.assertIsNone(self.db.get_artist(ids[-1]))
+
+    def test_empty_sweeps_take_more_than_a_thousand_ids(self):
+        # The shells form carries the same per-row checkboxes into its
+        # add-to-Wanted button, and the Re-syncable form into its sweep.
+        self._login("admin", "adminpass1")
+        ids = list(range(1, 1501))
+        for path in ("/ui/empty-artists/want", "/ui/empty-artists/sync-sweep"):
+            with self.subTest(path=path):
+                seen = []
+                r = self._post_sweep(path, seen, ids=ids)
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(seen[0][2], ids)
+
     def test_empty_delete_blocked_for_downloader(self):
         self._login("dl", "dlpass1234")
         r = self.client.post(
@@ -7185,6 +7213,24 @@ class MergeSplitArtistsMergeRouteTest(_RouteFixture):
         self.assertEqual(
             sorted(a["title"] for a in self.db.get_albums_for_artist(small)),
             ["One", "Three", "Two"])
+
+    def test_merge_takes_more_than_a_thousand_victims(self):
+        # One victim_ids hidden field per merged row: past ~1,000 the form
+        # tripped Starlette's default field cap and 400'd before the handler.
+        survivor = self._artist("Culture Shock", sid="cs-keep")
+        victims = [self._artist("Culture Shock", sid="cs-%d" % n)
+                   for n in range(1100)]
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/merge-split-artists/merge", headers=_HEADERS,
+                data={"csrf": "x", "survivor_id": survivor,
+                      "victim_ids": victims},
+                follow_redirects=False,
+            )
+        self.assertEqual(r.status_code, 303)
+        self.assertIsNone(self.db.get_artist(victims[0]))
+        self.assertIsNone(self.db.get_artist(victims[-1]))
+        self.assertIsNotNone(self.db.get_artist(survivor))
 
     def test_only_the_ids_typed_reach_the_merge(self):
         # A third same-named row that is a genuine namesake. It is not typed,
@@ -10060,6 +10106,29 @@ class MergeSplitArtistsSplitRouteTest(_RouteFixture):
                 follow_redirects=False)
         page = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
         self.assertIn("Moved 1 release", html.unescape(page.text))
+        self.assertEqual(
+            [a["title"] for a in self.db.get_albums_for_artist(self.artist_id)],
+            ["Whatever"])
+
+    def test_split_takes_more_than_a_thousand_albums(self):
+        # The preview posts one album_ids checkbox per album, so an artist
+        # past ~1,000 albums tripped Starlette's default 1,000-field form cap:
+        # a 400 before the handler ran, and nothing moved.
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Moving %d" % n, mb_release_group_id="rg%d" % n)
+            for n in range(1200)
+        ] + [_route_album("Whatever", source="deezer", deezer_album_id=5001)])
+        moving = [a["id"] for a in self.db.get_albums_for_artist(self.artist_id)
+                  if a["title"] != "Whatever"]
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/merge-split-artists/split", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_xrefs": ["mb_id"], "album_ids": moving,
+                      "target_kind": "new", "target_mb_id": _SPLIT_PUNK,
+                      "target_name": "Culture Shock"},
+                follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
         self.assertEqual(
             [a["title"] for a in self.db.get_albums_for_artist(self.artist_id)],
             ["Whatever"])

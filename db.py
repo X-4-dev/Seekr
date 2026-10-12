@@ -2197,12 +2197,19 @@ class Database:
         Returns the count requested."""
         if not ids:
             return 0
-        placeholders = ",".join("?" * len(ids))
+        ids = list(ids)
+        # Chunked under SQLite's bound-variable cap (32,766), still one
+        # transaction: a bucket that size would otherwise raise "too many
+        # SQL variables" and delete nothing.
+        chunk = 1000
         with self._tx() as conn:
-            conn.execute(
-                f"DELETE FROM artists WHERE id IN ({placeholders})",
-                list(ids),
-            )
+            for start in range(0, len(ids), chunk):
+                part = ids[start:start + chunk]
+                conn.execute(
+                    "DELETE FROM artists WHERE id IN (%s)"
+                    % ",".join("?" * len(part)),
+                    part,
+                )
         self._genre_cache = None
         self._stats_cache = None
         return len(ids)
