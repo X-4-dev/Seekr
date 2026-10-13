@@ -196,6 +196,8 @@ $FL  = Join-Path $mod 'Private\Fleet.ps1'
 # The click scale (2.52.1): the monitor's DPI, not the window's. Its own file, ~2s.
 $PUI = Join-Path $mod 'Private\PnUi.ps1'
 $tClickScale = @(Join-Path $mod 'tests\PnClickScale.Tests.ps1')
+# The mass-quarantine stop (2.52.0) and its retried-album exemption (2.52.2).
+$tBatchFail = @(Join-Path $mod 'tests\BatchFailure.Tests.ps1')
 
 # Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
 # The 2.45.0 review fixes, and the seam-parity contract that kills the ClaimsLocal /
@@ -1100,6 +1102,18 @@ $mutations = @(
     @{ F=$PUI; N='clicks: an unreadable DPI scales by 0 instead of 1'
        From='    return 1.0'
        To  ='    return 0.0'; Tests=$tClickScale }
+
+    # ------------------- the mass-quarantine stop: retried albums (2026-10-14, 2.52.2)
+    # The 10-13 defect: 5 retried + 6 new short albums read as an outage, every restart.
+    @{ F=$Q; N='mass stop: retried albums count toward the limit again'
+       From='    if (($Count - $Retried) -gt (Get-PnMaxBatchQuarantines -Config $Config)) { return $true }'
+       To  ='    if ($Count -gt (Get-PnMaxBatchQuarantines -Config $Config)) { return $true }'; Tests=$tBatchFail }
+    @{ F=$Q; N='mass stop: a whole batch failing no longer stops'
+       From='    return ($Total -gt $script:PnWholeBatchFloor -and $Count -ge $Total)'
+       To  ='    return $false'; Tests=$tBatchFail }
+    @{ F=$P; N='mass stop: Collect never counts its retried albums'
+       From='            if ($albSrc -eq $script:PnRetrySource) { $shortRetried++ }'
+       To  ='            '; Tests=$tBatchFail }
 
     # ---------------------------- PnWorker.ps1: the Platinum Notes boundary (2026-09-22)
     # §11e ranks this second for "where the next defect is": the most timing-dependent

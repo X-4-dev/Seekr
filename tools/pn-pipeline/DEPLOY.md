@@ -1075,6 +1075,27 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.52.2.** Nothing to do, and no new keys. One fix:
+
+- **Retried albums no longer count toward `MaxBatchQuarantines` in Collect.** On
+  2026-10-13, batch `2026-10-13T170659` (551 albums) came back with 11 albums short. Six
+  were new. Five had been quarantined by the batch before and came back through the retry
+  source, and Platinum Notes refused them again. 11 is more than 10, so Collect treated
+  the batch as an outage and stopped. Every watchdog restart after that judged the same
+  11 albums again and stopped again, from 20:52 until the limit was raised by hand. The
+  albums that came through the retry source have already failed once on their own, so
+  failing again says something about the album, not about Platinum Notes or the box. They are still
+  quarantined, and on their second strike deleted, as before. They just don't count
+  toward the limit. The rest of the batch's protection is unchanged:
+  - More than `MaxBatchQuarantines` *other* albums short still stops the batch.
+  - A whole batch of more than two albums short still stops it, retried albums included.
+    A Platinum Notes that masters nothing is an outage, whoever's albums it had.
+  - Ship counts every album as before. A refused or vanished output is never the album's fault.
+
+  The stop message now says how many of the short albums were retried. **If you raised
+  `MaxBatchQuarantines` to get past this, set it back to 10** (or remove the line) after
+  upgrading.
+
 **Upgrading to 2.52.1.** Nothing to do, and no new keys. One fix:
 
 - **The clicks are scaled by the monitor's DPI, not Platinum Notes' window DPI.** On

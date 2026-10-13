@@ -43,14 +43,16 @@ BeforeAll {
     }
 
     # $Count one-track albums from stack1, staged in the inbox; the first $Mastered of them
-    # also have their output in the outbox. Returns the manifest at $Phase.
+    # also have their output in the outbox. The LAST $Retry of them come from the retry
+    # source instead. Returns the manifest at $Phase.
     function New-BfBatch {
-        param([hashtable]$Config, [string]$BatchId, [int]$Count, [int]$Mastered, [string]$Phase)
-        return (InModuleScope PnPipeline -Parameters @{ c = $Config; id = $BatchId; n = $Count; done = $Mastered; ph = $Phase } {
-            param($c, $id, $n, $done, $ph)
+        param([hashtable]$Config, [string]$BatchId, [int]$Count, [int]$Mastered, [string]$Phase, [int]$Retry = 0)
+        return (InModuleScope PnPipeline -Parameters @{ c = $Config; id = $BatchId; n = $Count; done = $Mastered; ph = $Phase; rt = $Retry } {
+            param($c, $id, $n, $done, $ph, $rt)
             $list = foreach ($i in 1..$n) {
                 $rel   = "Artist\Album $i"
-                $stage = Get-PnStageRelPath -Source 'stack1' -RelPath $rel
+                $src   = if ($i -gt ($n - $rt)) { $script:PnRetrySource } else { 'stack1' }
+                $stage = Get-PnStageRelPath -Source $src -RelPath $rel
                 $in    = [System.IO.Path]::Combine($c.PnInputDir, $stage)
                 New-Item -ItemType Directory -Path $in -Force | Out-Null
                 Set-Content -LiteralPath ([System.IO.Path]::Combine($in, '01.mp3')) -Value 'a' -NoNewline
@@ -59,7 +61,7 @@ BeforeAll {
                     New-Item -ItemType Directory -Path $out -Force | Out-Null
                     Set-Content -LiteralPath ([System.IO.Path]::Combine($out, '01_pn.mp3')) -Value 'b' -NoNewline
                 }
-                [PSCustomObject]@{ RelPath = $rel; TrackCount = 1; Bytes = [long]1; Source = 'stack1' }
+                [PSCustomObject]@{ RelPath = $rel; TrackCount = 1; Bytes = [long]1; Source = $src }
             }
             $m = New-PnManifest -BatchId $id -Now (Get-Date) -Units @(
                 [PSCustomObject]@{ Name = 'Artist'; TrackCount = $n; Bytes = [long]$n; OldestWrite = (Get-Date); Albums = @($list) })
@@ -127,6 +129,66 @@ Describe 'Collect: more than a few short albums is a pipeline failure' {
 
         $r.Outcome     | Should -Be 'ok'
         $r.Quarantined | Should -Be 2
+    }
+}
+
+Describe 'Collect: retried albums do not count toward MaxBatchQuarantines' {
+    # 2026-10-13, batch 2026-10-13T170659. The batch before quarantined 7 albums; 5 came
+    # back through the retry source and Platinum Notes refused them again, alongside 6 new
+    # ones. 11 > 10 stopped the pipeline as an outage, and every watchdog restart re-judged
+    # the same 11 -- the stop the threshold exists for never happened. A retried album has
+    # already failed on its own once; failing again is evidence about the album, not the box.
+    It 'quarantines 6 new and 5 retried short albums instead of stopping' {
+        $cfg = New-BfConfig
+        $m = New-BfBatch -Config $cfg -BatchId 'RC1' -Count 20 -Mastered 9 -Retry 5 -Phase 'processed'
+
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg; m = $m } {
+            param($c, $m)
+            Mock Invoke-RestMethod { }
+            $res = Invoke-PnCollectPhase -Config $c -Manifest $m
+            [PSCustomObject]@{ Outcome = $res.Outcome
+                               Quarantined = @(@($m.Albums) | Where-Object { $_.Status -eq 'quarantined' }).Count }
+        }
+
+        $r.Outcome     | Should -Be 'ok'
+        $r.Quarantined | Should -Be 11
+    }
+
+    It 'still stops when the albums not retried are more than MaxBatchQuarantines' {
+        $cfg = New-BfConfig
+        $m = New-BfBatch -Config $cfg -BatchId 'RC2' -Count 20 -Mastered 4 -Retry 5 -Phase 'processed'
+
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg; m = $m } {
+            param($c, $m)
+            Mock Invoke-RestMethod { }
+            $res = Invoke-PnCollectPhase -Config $c -Manifest $m
+            [PSCustomObject]@{ Outcome = $res.Outcome; Message = $res.Message
+                               Statuses = @(@($m.Albums) | ForEach-Object { [string]$_.Status } | Select-Object -Unique) }
+        }
+
+        $r.Outcome  | Should -Be 'systemic'
+        $r.Message  | Should -BeLike '*16 album(s)*5 of them retried*'
+        $r.Statuses | Should -Be @('pending')
+        Get-BfFailedFiles -Config $cfg | Should -BeNullOrEmpty
+    }
+
+    It 'still stops when a whole batch of retried albums comes back short' {
+        $cfg = New-BfConfig
+        $m = New-BfBatch -Config $cfg -BatchId 'RC3' -Count 3 -Mastered 0 -Retry 3 -Phase 'processed'
+        # One album mastered somewhere else in the outbox, so this is not the "no outputs
+        # anywhere" stop that runs before the count.
+        $other = Join-Path $cfg.PnOutputDir 'elsewhere'
+        New-Item -ItemType Directory -Path $other -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $other '01_pn.mp3') -Value 'b' -NoNewline
+
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg; m = $m } {
+            param($c, $m)
+            Mock Invoke-RestMethod { }
+            (Invoke-PnCollectPhase -Config $c -Manifest $m).Outcome
+        }
+
+        $r | Should -Be 'systemic'
+        Get-BfFailedFiles -Config $cfg | Should -BeNullOrEmpty
     }
 }
 
@@ -327,6 +389,24 @@ Describe 'Test-PnMassQuarantine: more than a few, or a whole batch of more than 
         InModuleScope PnPipeline -Parameters @{ n = $Count; t = $Total } {
             param($n, $t)
             Test-PnMassQuarantine -Config @{ MaxBatchQuarantines = 10 } -Count $n -Total $t
+        } | Should -Be $Expected
+    }
+
+    # -Retried leaves the limit, never the whole-batch rule: a PN that masters nothing is
+    # an outage whoever's albums it was given.
+    It 'answers <Expected> for <Count> of <Total> with <Retried> retried' -TestCases @(
+        @{ Count = 11; Retried = 5;  Total = 551; Expected = $false }
+        @{ Count = 15; Retried = 5;  Total = 551; Expected = $false }
+        @{ Count = 16; Retried = 5;  Total = 551; Expected = $true }
+        @{ Count = 11; Retried = 0;  Total = 551; Expected = $true }
+        @{ Count = 3;  Retried = 3;  Total = 3;   Expected = $true }
+        @{ Count = 12; Retried = 12; Total = 12;  Expected = $true }
+        @{ Count = 2;  Retried = 2;  Total = 2;   Expected = $false }
+    ) {
+        param($Count, $Retried, $Total, $Expected)
+        InModuleScope PnPipeline -Parameters @{ n = $Count; r = $Retried; t = $Total } {
+            param($n, $r, $t)
+            Test-PnMassQuarantine -Config @{ MaxBatchQuarantines = 10 } -Count $n -Retried $r -Total $t
         } | Should -Be $Expected
     }
 }

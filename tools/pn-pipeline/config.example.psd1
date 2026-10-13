@@ -298,7 +298,9 @@
     # albums: the phase stops and moves, copies and deletes nothing, and the albums stay in
     # PnInputDir / PnOutputDir. Fix the cause, then retry -Batch <id>. Healthy batches
     # quarantine 4-6 (silence tracks, short rips), so keep it above that. A whole batch of
-    # more than two albums failing at once also stops, whatever this says. Reloads live.
+    # more than two albums failing at once also stops, whatever this says. Since 2.52.2,
+    # albums Collect finds short that came through the retry source (they already failed
+    # once) are not counted against this. Reloads live.
     # MaxBatchQuarantines  = 10
 
     # How long a failed\ entry may wait for its retry before Housekeep deletes it anyway

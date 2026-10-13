@@ -65,11 +65,25 @@ function Test-PnMassQuarantine {
         It shouldn't be copying data or deleting it." One or two albums still go through
         failed\ -> retry -> delete. A batch-level failure leaves its albums in the inbox
         (PnInputDir) or the outbox (PnOutputDir) and stops.
+
+        RETRIED ALBUMS ARE NOT COUNTED AGAINST THE LIMIT (operator, 2026-10-14). Batch
+        2026-10-13T170659 came back 11 short: 6 new albums and 5 that the batch before had
+        quarantined, back through the retry source and refused by Platinum Notes again. 11 >
+        10 read as an outage, and every watchdog restart re-judged the same 11 for hours.
+        An album that already failed on its own is evidence about the album, and the number
+        of them is bounded by the previous batch's own limit -- so they would otherwise
+        carry one batch's quarantines into the next batch's count. The whole-batch rule
+        still counts them: a PN that masters nothing is an outage whoever's albums it had.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
+        # Every album that would be quarantined, retried ones included.
         [Parameter(Mandatory)][int]$Count,
+        # How many of $Count came from the retry source. Only Collect passes it: there an
+        # album is judged on what Platinum Notes made of it. A refused ship or an output
+        # that vanished is never the album's fault, retried or not.
+        [int]$Retried = 0,
         # How many albums the judgement was over. When EVERY one of them failed, that is
         # "an entire batch" -- also a pipeline failure, whatever MaxBatchQuarantines says --
         # unless the batch is only one or two albums: "A single album should be deleted as
@@ -77,7 +91,7 @@ function Test-PnMassQuarantine {
         # 0 (not given) leaves only the MaxBatchQuarantines test.
         [int]$Total = 0
     )
-    if ($Count -gt (Get-PnMaxBatchQuarantines -Config $Config)) { return $true }
+    if (($Count - $Retried) -gt (Get-PnMaxBatchQuarantines -Config $Config)) { return $true }
     return ($Total -gt $script:PnWholeBatchFloor -and $Count -ge $Total)
 }
 
