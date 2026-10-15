@@ -112,7 +112,7 @@ Describe 'Collect: more than a few short albums is a pipeline failure' {
         $r.Phase    | Should -Be 'processed'
         $r.Statuses | Should -Be @('pending')
         Get-BfFailedFiles -Config $cfg | Should -BeNullOrEmpty
-        @(Get-ChildItem -LiteralPath $cfg.PnInputDir -Recurse -File).Count | Should -Be 12 -Because 'the inbox is untouched'
+        @(Get-ChildItem -LiteralPath $cfg.PnInputDir -Recurse -File | Where-Object Name -ne '.pn-batch.json').Count | Should -Be 12 -Because 'the inbox is untouched'
     }
 
     It 'still quarantines one or two short albums, as before' {

@@ -455,6 +455,13 @@ function Invoke-PnPullPhase {
     $claimCache  = @{}
     $identity    = $null
 
+    # THE STAGING MARKER STARTS HERE (2.53.0, spec 3.6): from now on the inbox can hold albums
+    # no stack has any more, so the manifest is also written beside them.
+    if (-not [bool]$Manifest.Staged) {
+        Add-PnManifestProperty -Manifest $Manifest -Name 'Staged' -Value $true
+        Save-PnManifest -Config $Config -Manifest $Manifest
+    }
+
     # FIRST: a stack with no recorded claim in this batch may still hold one whose reply was
     # lost, hiding its album from every pipeline. Nothing there is this pipeline's; give it
     # back now rather than at the end of Pull or the next Assemble.

@@ -117,7 +117,7 @@ BeforeAll {
             }
         }
         foreach ($c in $Configs) {
-            @(Get-ChildItem -LiteralPath $c.PnInputDir -Recurse -Force -File).Count | Should -Be 0 -Because "$($c.PipelineName) keeps no provisional copy"
+            @(Get-ChildItem -LiteralPath $c.PnInputDir -Recurse -Force -File | Where-Object Name -ne '.pn-batch.json').Count | Should -Be 0 -Because "$($c.PipelineName) keeps no provisional copy"
         }
     }
 }

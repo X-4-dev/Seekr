@@ -13,6 +13,10 @@
     # attempts against the BATCH id, and -Album clears only the per-album counter.
     .\pn-pipeline.ps1 retry -Batch '2026-08-27T0728'
 .EXAMPLE
+    # A batch's manifest was lost (Root deleted) but its files are still staged: put the
+    # manifest back from the marker in PnInputDir. The watcher resumes it where it was.
+    .\pn-pipeline.ps1 adopt
+.EXAMPLE
     # After a known outage: make one stack's cooling albums selectable again at once.
     .\pn-pipeline.ps1 retry -Source ovf-5f14b193
 .EXAMPLE
@@ -25,7 +29,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('status','enable','disable','retry','drain','run','scan-hostkey','claims','release-claims','trace')]
+    [ValidateSet('status','enable','disable','adopt','retry','drain','run','scan-hostkey','claims','release-claims','trace')]
     [string]$Command,
 
     [string]$Album,

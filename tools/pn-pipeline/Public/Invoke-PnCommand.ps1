@@ -2,7 +2,7 @@ function Invoke-PnCommand {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$ConfigPath,
-        [Parameter(Mandatory)][ValidateSet('status','enable','disable','retry','drain','scan-hostkey','claims','release-claims','trace')][string]$Command,
+        [Parameter(Mandatory)][ValidateSet('status','enable','disable','adopt','retry','drain','scan-hostkey','claims','release-claims','trace')][string]$Command,
         [string]$Album,
         [string]$Batch,
         # scan-hostkey only: one ad-hoc address instead of the config's endpoints.
@@ -155,6 +155,34 @@ function Invoke-PnCommand {
             Write-PnOperatorLine 'matching line: config.psd1 here for the destination, config.ini on the'
             Write-PnOperatorLine 'stack itself for a download host. The quotes belong to the .psd1 form only.'
             return
+        }
+        'adopt' {
+            # A LOST MANIFEST, PUT BACK FROM THE MARKER (2.53.0, spec 3.6). Never built from
+            # folder names: that cannot know which stack still holds a claim, so it could
+            # ship an album twice. Without a marker the folders are cleared by hand.
+            $marker = $null
+            try { $marker = Read-PnStagingMarker -Config $Config }
+            catch { throw "Cannot adopt: $($_.Exception.Message)." }
+            if ($null -eq $marker) {
+                throw ("Cannot adopt: there is no batch marker ($(Get-PnStagingMarkerPath -Config $Config)). Without one " +
+                       "nothing records which stack still holds which album, so the staged folders must be cleared by hand.")
+            }
+            $id = [string]$marker.BatchId
+            if (Test-Path -LiteralPath (Get-PnManifestPath -Config $Config -BatchId $id)) {
+                throw "Cannot adopt: batch $id already has a manifest in $($Config.BatchesDir); there is nothing to restore."
+            }
+            $active = Get-PnActiveManifest -Config $Config
+            if ($null -ne $active) {
+                throw ("Cannot adopt: batch $($active.BatchId) is active. Let it finish, or abandon it, before adopting batch $id.")
+            }
+            $raw = Read-PnFileWithRetry -Path (Get-PnStagingMarkerPath -Config $Config)
+            Write-PnFileAtomic -Path (Get-PnManifestPath -Config $Config -BatchId $id) -Content $raw
+            Write-PnDecision -Config $Config -Level 'INFO' -Event 'operator' -Batch $id `
+                -What "adopted batch $id at phase '$($marker.Phase)' from its staging marker" `
+                -Cause 'pn-pipeline.ps1 adopt (operator)' `
+                -Next 'the watcher resumes it at that phase on its next tick'
+            Write-PnOperatorLine "Batch $id adopted at phase '$($marker.Phase)'; the watcher resumes it there."
+            return [PSCustomObject]@{ BatchId = $id; Phase = [string]$marker.Phase }
         }
         'retry' {
             # -Batch revives a whole batch the watcher gave up on; -Album revives one

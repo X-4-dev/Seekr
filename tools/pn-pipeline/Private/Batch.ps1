@@ -877,6 +877,14 @@ function Save-PnManifest {
         # When each source was first found down in this batch (spec B). Named here or it
         # would not survive a restart, and a restart would reset the outage budget.
         SourceDown      = [object[]]@(@($Manifest.SourceDown) | Where-Object { $null -ne $_ })
+        # The batch has started staging (Pull sets it), so the marker is written (2.53.0).
+        Staged          = [bool]$Manifest.Staged
+        # The disk brake fired during Process: Collect charges no album (2.53.0, spec 3.3).
+        BrakeFired      = [bool]$Manifest.BrakeFired
+        # When Collect last rewound the batch after the brake; one automatic redo per batch.
+        # Re-formatted from a [datetime], never [string]'d: the ConvertFrom-Json date trap.
+        BrakeRedoneUtc  = $(if ($Manifest.BrakeRedoneUtc -is [datetime]) { ([datetime]$Manifest.BrakeRedoneUtc).ToUniversalTime().ToString('o') }
+                            else { [string]$Manifest.BrakeRedoneUtc })
     }
 
     # Depth 5 is enough for manifest -> Albums -> properties and keeps the file readable.
@@ -885,9 +893,47 @@ function Save-PnManifest {
     # another process while the watcher writes it. An in-place write refused those readers
     # outright ("used by another process") and, worse, handed some of them a half-written
     # album list that parsed cleanly. See Private/Atomic.ps1.
-    Write-PnFileAtomic `
-        -Path    (Get-PnManifestPath -Config $Config -BatchId $Manifest.BatchId) `
-        -Content ($shaped | ConvertTo-Json -Depth 5)
+    $json = $shaped | ConvertTo-Json -Depth 5
+    Write-PnFileAtomic -Path (Get-PnManifestPath -Config $Config -BatchId $Manifest.BatchId) -Content $json
+    Save-PnStagingMarker -Config $Config -Manifest $shaped -Content $json
+}
+
+function Save-PnStagingMarker {
+    <#
+        The manifest, written beside the files it describes as PnInputDir\.pn-batch.json
+        (2.53.0, spec 3.6). Root can be lost -- on 2026-10-14 a redeploy deleted it with the
+        code folder -- while the staging trees survive; this is what `adopt` reads back.
+
+        Only once the batch has staged (Staged, or any phase after 'assembled'): before Pull
+        nothing is in the inbox and every album is still on its stack. Never at 'done':
+        Housekeep has removed it by then. And NEVER OVER ANOTHER BATCH'S MARKER: that one is
+        the evidence of a lost batch, and the gate stops on it.
+
+        The other batch is told by the BatchId on the marker's first lines, without parsing
+        the whole file: this runs on every save, and Ship saves once per album.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Manifest,
+        [Parameter(Mandatory)][string]$Content
+    )
+    $in = [string]$Config['PnInputDir']
+    if ([string]::IsNullOrWhiteSpace($in) -or -not [System.IO.Directory]::Exists($in)) { return }
+    $phase = [string]$Manifest.Phase
+    if ($phase -eq 'done') { return }
+    if ($phase -eq 'assembled' -and -not [bool]$Manifest.Staged) { return }
+
+    $path = Get-PnStagingMarkerPath -Config $Config
+    $existing = $null
+    if ([System.IO.File]::Exists($path)) {
+        $head = ''
+        try { $head = Read-PnFileWithRetry -Path $path } catch { return }
+        $hit = [regex]::Match([string]$head, '"BatchId"\s*:\s*"([^"]*)"')
+        if ($hit.Success) { $existing = $hit.Groups[1].Value } else { return }
+    }
+    if ($null -ne $existing -and $existing -ne [string]$Manifest.BatchId) { return }
+    Write-PnFileAtomic -Path $path -Content $Content
 }
 
 function ConvertFrom-PnManifestTime {
