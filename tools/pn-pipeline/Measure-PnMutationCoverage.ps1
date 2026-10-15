@@ -2,9 +2,9 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **380 mutations across 36 files** at 2.53.0, heaviest first --
+        SCOPE, kept honest: **381 mutations across 36 files** at 2.53.0, heaviest first --
         Phases 36, Transfer 35, Quarantine 33, Start-PnPipeline 24, ClaimFlow 24, Budget 22,
-        PnWorker 22, Batch 17, Atomic 13, Disk 13, Fleet 12, StatusVerdict 11,
+        PnWorker 23, Batch 17, Atomic 13, Disk 13, Fleet 12, StatusVerdict 11,
         Reconnect-PnConsole 10, Claims 9, Invoke-PnCommand 9, State 8, Config 8, PnErrors 8,
         AlbumDelete 7, ConfigReload 6, Albums 6, Logging 6, ClaimsLocal 5, WatcherProcess 5,
         pn-control 5, AssembleState 4, Safety 4, ClaimsRemote 3, Ownership 3, PnTemp 3,
@@ -1333,6 +1333,7 @@ $mutations = @(
     @{ F=$BT; N='marker: written at Assemble'; From='    if ($phase -eq ''assembled'' -and -not [bool]$Manifest.Staged) { return }'; To='    $null = $phase'; Tests=$tMarker }
     @{ F=$BT; N='marker: another batch''s marker is overwritten'; From='    if ($null -ne $existing -and $existing -ne [string]$Manifest.BatchId) { return }'; To='    $null = $existing'; Tests=$tMarker }
     @{ F=$I;  N='adopt: overwrites an existing manifest'; From='            if (Test-Path -LiteralPath (Get-PnManifestPath -Config $Config -BatchId $id)) {'; To='            if ($false) {'; Tests=$tMarker }
+    @{ F=$PWK; N='rule 4: an owned inbox file''s output reads as a stray'; From='                elseif (-not $allowed.Contains($key)) { [void]$stray.Add($rel) }'; To='                else { [void]$stray.Add($rel) }'; Tests=$tExpected }
     @{ F=$PWK; N='rule 4: outputs nobody handed over are counted'; From='            if ($stray.Count -gt 0) {'; To='            if ($false) {'; Tests=$tExpected }
     @{ F=$P;  N='rule 4: Process ignores unexpected outputs'; From='    if ($result.PSObject.Properties[''Unexpected''] -and @($result.Unexpected).Count -gt 0) {'; To='    if ($false) {'; Tests=$tExpected }
     @{ F=$PWK; N='brake: the pause spends the ceiling'; From='                    $start        = $start + ($resumed - $pausedSince)'; To='                    $null = $resumed'; Tests=$tPause }

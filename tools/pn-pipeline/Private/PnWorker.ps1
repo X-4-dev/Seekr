@@ -36,6 +36,10 @@
         # look exactly like a hung watcher to anything watching the heartbeat.
         [scriptblock]$OnPoll,
         [string[]]$ExpectedKeys = $null,
+        # Outputs that are the batch's own but were not handed over -- ADD FOLDER masters the
+        # whole inbox, including an album Stage quarantined for MAX_PATH, whose input stays
+        # there until Housekeep. Neither a stray nor required for completion.
+        [string[]]$AllowedKeys = $null,
         [string]$OutputRoot = '',
         # @{ Check; Click; Kill; Record; Hold; Release; Log }, all plain scriptblocks or
         # closures that call nothing module-private. $null: no brake.
@@ -51,6 +55,8 @@
     if ($null -ne $ExpectedKeys) {
         $expected = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($k in $ExpectedKeys) { [void]$expected.Add([string]$k) }
+        $allowed = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($k in @($AllowedKeys)) { if ($k) { [void]$allowed.Add([string]$k) } }
         # Resolved ONCE: a poll lists every output, and resolving the root per file would
         # cost a Get-Item each -- thousands a poll on a full batch.
         $rootPrefix = (Resolve-PnDirectoryPath -Path $OutputRoot) + '\'
@@ -99,7 +105,7 @@
                 $rel = $full.Substring($rootPrefix.Length)
                 $key = ConvertTo-PnOutputKey -RelativePath $rel
                 if ($expected.Contains($key)) { [void]$seen.Add($key) }
-                else { [void]$stray.Add($rel) }
+                elseif (-not $allowed.Contains($key)) { [void]$stray.Add($rel) }
             }
             if ($stray.Count -gt 0) {
                 return [PSCustomObject]@{ Completed = $false; Reason = 'unexpected'
@@ -609,6 +615,15 @@ function New-PnRealWorker {
 
         # RULE 4 (2.53.0): the outputs this handover may produce, by name.
         $expectedKeys = @($AudioPaths | ForEach-Object { Get-PnExpectedOutputKey -InputRoot $InputRoot -Path $_ })
+        # ADD FOLDER masters the WHOLE inbox, so every audio file in it now may come back as an
+        # output: an album Stage quarantined for MAX_PATH keeps its input here until Housekeep,
+        # and PN masters the tracks of it that fit. The gate has just checked that the batch
+        # owns everything in the inbox, so these are allowed -- but only the handed-over ones
+        # are required. A file that reaches the inbox after this point is still a stray.
+        $audioExts   = Get-PnAudioExtension
+        $allowedKeys = @(Get-ChildItem -LiteralPath $InputRoot -File -Recurse -Force -ErrorAction SilentlyContinue |
+                         Where-Object { $audioExts -contains $_.Extension.ToLowerInvariant() } |
+                         ForEach-Object { Get-PnExpectedOutputKey -InputRoot $InputRoot -Path $_.FullName })
 
         $outRoot  = $OutputRoot
         $countOut = { @(Get-ChildItem -LiteralPath $outRoot -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue).Count }.GetNewClosure()
@@ -751,6 +766,7 @@ function New-PnRealWorker {
         $cfgForBeat = $this.Config
         $result = Wait-PnOutput `
             -ExpectedKeys        $expectedKeys `
+            -AllowedKeys         $allowedKeys `
             -OutputRoot          $outRoot `
             -StallTimeoutSeconds ([int]$this.Config.StallTimeoutSeconds) `
             -CeilingMinutes      ([int]$this.Config.PnBatchCeilingHours * 60) `

@@ -88,6 +88,61 @@ Describe 'Wait-PnOutput with expected keys' {
     }
 }
 
+Describe 'Outputs of inbox files the batch owns but did not hand over' {
+    <#
+        ADD FOLDER masters the WHOLE inbox. An album Stage quarantined for MAX_PATH keeps its
+        input there until Housekeep, so PN masters the tracks of it that fit under the limit.
+        Those outputs are the batch's own, not strays: they must neither stop the batch nor
+        count toward completing it.
+    #>
+    It 'neither stops on an allowed output nor completes on it' {
+        $r = InModuleScope PnPipeline -Parameters @{ o = $script:out } {
+            param($o)
+            $script:t = [datetime]'2026-10-14T12:00:00'
+            Wait-PnOutput -ExpectedKeys @('a\b\01_pn', 'a\b\02_pn') -AllowedKeys @('a\long\01_pn') -OutputRoot $o `
+                -StallTimeoutSeconds 30 -CeilingMinutes 60 -SettleSeconds 0 `
+                -GetNow { $script:t } -ListFiles {
+                    $script:t = $script:t.AddSeconds(5)
+                    @([PSCustomObject]@{ Name = '01_pn.mp3'; Length = 5; FullName = "$o\a\b\01_pn.mp3" },
+                      [PSCustomObject]@{ Name = '01_pn.mp3'; Length = 5; FullName = "$o\a\long\01_pn.mp3" })
+                }
+        }
+        $r.Reason | Should -Be 'stalled' -Because 'a\b\02_pn is still missing; the allowed output does not stand in for it'
+    }
+
+    It 'the real worker allows every audio file in the inbox at handover, and requires only the handed-over ones' {
+        $root = Join-Path $TestDrive 'allowed'
+        $c = @{
+            Root = $root; BatchesDir = (Join-Path $root 'batches'); FailedDir = (Join-Path $root 'failed')
+            StateDir = (Join-Path $root 'state'); LogDir = (Join-Path $root 'logs')
+            PnInputDir = (Join-Path $root 'in'); PnOutputDir = (Join-Path $root 'out')
+            NtfyUrl = 'http://127.0.0.1:9/x'; LogRetentionDays = 30; StallTimeoutSeconds = 60; PnBatchCeilingHours = 1
+        }
+        foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) { New-Item -ItemType Directory -Path $c[$k] -Force | Out-Null }
+        foreach ($f in @('A\B\01.flac', 'A\Long\01.flac', 'A\Long\cover.jpg')) {
+            New-Item -ItemType Directory -Path (Split-Path -Parent (Join-Path $c.PnInputDir $f)) -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $c.PnInputDir $f) -Value 'x'
+        }
+        $r = InModuleScope PnPipeline -Parameters @{ c = $c } {
+            param($c)
+            $script:seen = $null
+            Mock Reset-PnApplicationQueue { $false }
+            Mock Start-PnApplication { }
+            Mock Invoke-PnAddFolder { }
+            Mock Invoke-PnStartButton { }
+            Mock Start-Sleep { }
+            Mock Wait-PnProcessingStarted { [PSCustomObject]@{ Started = $true; Attempts = 1 } }
+            Mock Wait-PnOutput { $script:seen = [PSCustomObject]@{ Expected = @($ExpectedKeys); Allowed = @($AllowedKeys) }
+                                 [PSCustomObject]@{ Completed = $true; Reason = 'complete' } }
+            $w = New-PnWorker -Config $c -Kind 'Real'
+            $null = $w.ProcessBatch($c.PnInputDir, $c.PnOutputDir, [string[]]@((Join-Path $c.PnInputDir 'A\B\01.flac')), 'B1')
+            $script:seen
+        }
+        @($r.Expected) | Should -Be @('a\b\01_pn')
+        @($r.Allowed | Sort-Object) | Should -Be @('a\b\01_pn', 'a\long\01_pn') -Because 'cover art is not audio and gets no allowance'
+    }
+}
+
 Describe 'Invoke-PnProcessPhase and outputs nobody handed over' {
     It 'closes Platinum Notes, holds the batch at staged, and names the first file' {
         $root = Join-Path $TestDrive 'rule4'
