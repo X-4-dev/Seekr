@@ -467,6 +467,9 @@ Describe 'A rewind does not keep output Platinum Notes may have left half-writte
         New-Item -ItemType Directory -Path $out2 -Force | Out-Null
         Set-Content -LiteralPath (Join-Path $out2 '01_pn.mp3') -Value 'trunc' -NoNewline
         $m.Albums[1].TrackCount = 2
+        # Its input is whole -- both tracks -- or the gate would refuse to clear the output
+        # as the only copy left (SuspectOutput, 2.53.0).
+        Set-Content -LiteralPath (Join-Path $cfg.PnInputDir '_src_stack1\Artist\Album 2\02.mp3') -Value 'b' -NoNewline
 
         $r = InModuleScope PnPipeline -Parameters @{ c = $cfg; m = $m } {
             param($c, $m)
