@@ -158,7 +158,7 @@ function Write-PnFileAtomic {
             if ($i -eq $Attempts) {
                 # Leaving a stale .tmp would be read by nothing but would accumulate.
                 if (Test-Path -LiteralPath $tmp) {
-                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue   # safety-allow: atomic-write temporary
                 }
                 throw
             }

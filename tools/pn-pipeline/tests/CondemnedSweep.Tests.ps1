@@ -193,14 +193,12 @@ Describe 'Invoke-PnCondemnedSweep' {
         $r | Should -BeFalse
     }
 
-    It 'deletes orphaned-output directories however young they are' {
+    It 'leaves orphaned-output directories in place, however young, and reports them' {
         <#
-            NO AGE WINDOW ANYWHERE, and that is the policy rather than an oversight. This
-            is a pipeline: anything sitting in it that cannot move is a blockage, and
-            FailedDir hangs off Root -- on the production box, the same volume that sizes
-            every batch. An orphaned output carries no verdict and no album identity, so
-            no counter can apply and no batch can ever reprocess it. Holding storage for
-            an outcome that will never arrive is exactly what this sweep exists to stop.
+            NO LONGER DELETED (2.53.0). They used to go on sight; on 2026-10-14 such a folder
+            held the only masters of a lost batch's 737 albums. Stage no longer creates them
+            (the gate stops on stray output instead), so any that exist predate 2.53.0 and
+            are the operator's to move or delete.
         #>
         foreach ($n in @('orphaned-output-20260101-010101', 'orphaned-output-20991231-235959')) {
             $d = Join-Path $script:cfg.FailedDir $n
@@ -213,40 +211,32 @@ Describe 'Invoke-PnCondemnedSweep' {
             [PSCustomObject]@{ Removed = $s.Removed
                                Left = @(Get-ChildItem -LiteralPath $c.FailedDir -Directory).Count }
         }
-        $r.Removed | Should -Be 2
-        $r.Left    | Should -Be 0
+        $r.Removed | Should -Be 0
+        $r.Left    | Should -Be 2
     }
 
-    <#
-        The same order as the condemned entries (F1 of the 2026-09-28 drive): the record
-        first, then the delete. Before 2.49.1 a log write that threw after Remove-Item
-        left no line, and the throw escaped the sweep with its summary and alert.
-    #>
-    It 'records an orphan, naming what it held, before deleting it' {
+    It 'reports an orphan, naming what it holds, and deletes nothing' {
         $d = Join-Path $script:cfg.FailedDir 'orphaned-output-20260101-010101'
         New-Item -ItemType Directory -Path (Join-Path $d 'Artist\Album') -Force | Out-Null
         Set-Content -LiteralPath (Join-Path $d 'Artist\Album\01_pn.mp3') -Value 'x' -NoNewline
-        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; d = $d } {
-            param($c, $d)
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
             Mock Invoke-RestMethod { }
-            $script:orphan = $d
             $script:seen = New-Object System.Collections.ArrayList
             Mock Write-PnLog {
-                if ($Message -match '^deleted orphaned-output-') {
-                    [void]$script:seen.Add([PSCustomObject]@{
-                        Message = $Message; Existed = (Test-Path -LiteralPath $script:orphan) })
-                }
+                if ($Message -match 'no longer deleted') { [void]$script:seen.Add($Message) }
             }
             $s = Invoke-PnCondemnedSweep -Config $c
             [PSCustomObject]@{ Removed = $s.Removed; Seen = @($script:seen) }
         }
-        $r.Removed         | Should -Be 1
-        @($r.Seen).Count   | Should -Be 1
-        $r.Seen[0].Existed | Should -BeTrue
-        $r.Seen[0].Message | Should -Match ([regex]::Escape("it held 'Artist\Album'"))
+        $r.Removed       | Should -Be 0
+        @($r.Seen).Count | Should -Be 1
+        $r.Seen[0]       | Should -Match 'orphaned-output-20260101-010101'
+        $r.Seen[0]       | Should -Match ([regex]::Escape("it holds 'Artist\Album'"))
+        Test-Path -LiteralPath (Join-Path $d 'Artist\Album\01_pn.mp3') | Should -BeTrue
     }
 
-    It 'leaves an orphan in place, and still finishes the sweep, when its record cannot be written' {
+    It 'leaves an orphan in place, and still finishes the sweep, when its report cannot be written' {
         New-SweepEntry -Config $script:cfg -Attempts 2 | Out-Null
         $d = Join-Path $script:cfg.FailedDir 'orphaned-output-20260101-010101'
         New-Item -ItemType Directory -Path $d -Force | Out-Null
@@ -256,15 +246,15 @@ Describe 'Invoke-PnCondemnedSweep' {
             Mock Invoke-RestMethod { }
             $script:summary = $false
             Mock Write-PnLog {
-                if ($Message -match '^deleted orphaned-output-') { throw 'being used by another process' }
+                if ($Message -match 'no longer deleted') { throw 'being used by another process' }
                 if ($Message -match '^condemned sweep: removed') { $script:summary = $true }
             }
             $s = Invoke-PnCondemnedSweep -Config $c
             [PSCustomObject]@{ Removed = $s.Removed; Failed = $s.Failed; Summary = $script:summary }
         }
-        Test-Path -LiteralPath $d | Should -BeTrue   # no record, no delete
+        Test-Path -LiteralPath $d | Should -BeTrue   # never deleted
         $r.Removed | Should -Be 1                    # the condemned entry still went
-        $r.Failed  | Should -Be 1
+        $r.Failed  | Should -Be 0                    # a report that cannot be written fails nothing
         $r.Summary | Should -BeTrue                  # and the sweep reached its summary
     }
 
@@ -298,7 +288,8 @@ Describe 'Invoke-PnCondemnedSweep' {
             param($c); Mock Invoke-RestMethod { }
             (Invoke-PnCondemnedSweep -Config $c).Removed
         }
-        $r | Should -Be 2   # a ten-year retention buys nothing, because nothing reads it
+        $r | Should -Be 1   # a ten-year retention buys nothing, because nothing reads it
+        Test-Path -LiteralPath $d | Should -BeTrue -Because 'orphaned output is reported, no longer deleted (2.53.0)'
     }
 
     It 'never fails Housekeep when an entry cannot be deleted' {

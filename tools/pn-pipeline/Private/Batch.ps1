@@ -1124,7 +1124,7 @@ function Remove-PnAbandonedMarker {
         [Parameter(Mandatory)][string]$BatchId
     )
     $p = Get-PnAbandonedMarkerPath -Config $Config -BatchId $BatchId
-    if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }   # safety-allow: state marker
 }
 
 function Get-PnAbandonedBatch {
@@ -1213,7 +1213,7 @@ function Set-PnManifestAbandoned {
     catch {
         try {
             $s = Get-PnAbandonedIndexSentinelPath -Config $Config
-            if (Test-Path -LiteralPath $s) { Remove-Item -LiteralPath $s -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $s) { Remove-Item -LiteralPath $s -Force -ErrorAction SilentlyContinue }   # safety-allow: state marker
         }
         catch { }
     }

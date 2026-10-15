@@ -23,7 +23,7 @@ function Set-PnEnabled {
         Set-Content -LiteralPath $path -Value (Get-Date).ToString('o') -Encoding UTF8
     }
     else {
-        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }   # safety-allow: state file
     }
 }
 
@@ -226,7 +226,7 @@ function Clear-PnPullAttempt {
         try { $table = Import-PowerShellDataFile -LiteralPath $f.FullName } catch { continue }
         $parts = @(([string]$table['Key']) -split '\|', 3)
         if ($parts.Count -eq 3 -and $parts[0] -eq 'pull' -and $parts[2] -ieq $RelPath) {
-            Remove-Item -LiteralPath $f.FullName -Force
+            Remove-Item -LiteralPath $f.FullName -Force   # safety-allow: state file
         }
     }
 }
@@ -423,7 +423,7 @@ function Clear-PnSourcePullAttempt {
         try { $table = Import-PowerShellDataFile -LiteralPath $f.FullName } catch { continue }
         $parts = @(([string]$table['Key']) -split '\|', 3)
         if ($parts.Count -eq 3 -and $parts[0] -eq 'pull' -and $parts[1] -ieq $Source) {
-            [System.IO.File]::Delete($f.FullName)
+            [System.IO.File]::Delete($f.FullName)   # safety-allow: state file
             $n++
         }
     }
@@ -438,7 +438,7 @@ function Clear-PnAttempt {
         [ValidateSet('attempt','fault')][string]$Kind = 'attempt'
     )
     $path = Get-PnAttemptPath -Config $Config -Key $Key -Kind $Kind
-    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }   # safety-allow: state file
 }
 
 function Get-PnAttemptReason {
@@ -563,7 +563,7 @@ function Invoke-PnStaleAttemptSweep {
             # is a mutation anchor, and `-Force` there is a substring of `-Force
             # -ErrorAction Stop` here, so the two collided and the older anchor stopped
             # being unique. Distinct calls keep both mutations addressable.
-            [System.IO.File]::Delete($f.FullName)
+            [System.IO.File]::Delete($f.FullName)   # safety-allow: state file
             $result.Removed++
         }
         catch { $result.Kept++ }   # Best effort: a locked counter is swept next time.

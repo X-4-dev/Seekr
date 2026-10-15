@@ -272,7 +272,7 @@ function Invoke-PnLogPrune {
     Get-ChildItem -LiteralPath $Config.LogDir -Filter 'pipeline-*.log' -File `
                   -ErrorAction SilentlyContinue |
         Where-Object { $_.LastWriteTime -lt $cutoff } |
-        Remove-Item -Force -ErrorAction SilentlyContinue
+        Remove-Item -Force -ErrorAction SilentlyContinue   # safety-allow: log prune
 
     # crash.log is one FILE, not one per day, so a retention cutoff says nothing about it.
     # pn-pipeline.ps1 appends to it deliberately -- a repeating crash must not overwrite

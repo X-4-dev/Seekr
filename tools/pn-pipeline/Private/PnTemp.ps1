@@ -156,7 +156,7 @@ function Invoke-PnAppTempSweep {
             if ($f.LastWriteTime -ge $OlderThan) { $result.Skipped++; continue }
             $len = [long]$f.Length
             try {
-                Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
+                Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop   # safety-allow: Platinum Notes temp file
                 $result.Swept++
                 $result.Bytes += $len
             }

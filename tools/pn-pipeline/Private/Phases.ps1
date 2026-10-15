@@ -2287,7 +2287,10 @@ function Move-PnAlbumToFailed {
         # Remove the partial outputs so Ship cannot pick them up -- but only the ones that
         # were actually saved. Deleting what could not be copied would destroy it.
         if ($savedOutputs) {
-            Remove-Item -LiteralPath $outSrc -Recurse -Force -ErrorAction SilentlyContinue
+            # A DUPLICATE of the copy just saved (2.53.0). One that will not delete stays: the
+            # album is quarantined, so Ship skips it, and Housekeep clears it as suspect output.
+            $null = Remove-PnAlbumFiles -Config $Config -Reason 'Duplicate' -Path $outSrc -KeptPath $outDst `
+                        -Batch $Manifest.BatchId -Name $RelPath
         }
     }
 

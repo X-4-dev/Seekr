@@ -100,7 +100,7 @@ function Clear-PnLocalContent {
     # Deletes everything INSIDE a directory; answers whether it is now empty.
     param([Parameter(Mandatory)][string]$Dir)
     foreach ($e in @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue)) {
-        Remove-Item -LiteralPath $e.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $e.FullName -Recurse -Force -ErrorAction SilentlyContinue   # safety-allow: local seam: claim bookkeeping on the stack side
     }
     return (@(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue).Count -eq 0)
 }
@@ -135,7 +135,7 @@ function Invoke-PnLocalReleaseSlot {
         $f = [IO.Path]::Combine($fd, "$Tag+$sn")
         try {
             [IO.Directory]::Move($SlotDir, $f)
-            if ([IO.File]::Exists($relFile)) { Move-Item -LiteralPath $relFile -Destination "$f.rel" -Force -ErrorAction SilentlyContinue }
+            if ([IO.File]::Exists($relFile)) { Move-Item -LiteralPath $relFile -Destination "$f.rel" -Force -ErrorAction SilentlyContinue }   # safety-allow: local seam: claim bookkeeping on the stack side
             return [PSCustomObject]@{ Verdict = 'NOREL'; Key = $Key; Extra = "$today/$Tag+$sn" }
         }
         catch {
@@ -153,11 +153,11 @@ function Invoke-PnLocalReleaseSlot {
         # non-recursively first makes the seams agree, and cannot delete an album: the OS
         # refuses a directory that gained anything in between.
         if ([IO.Directory]::Exists($cand) -and @([IO.Directory]::GetFileSystemEntries($cand)).Count -eq 0) {
-            try { [IO.Directory]::Delete($cand, $false) } catch { }
+            try { [IO.Directory]::Delete($cand, $false) } catch { }   # safety-allow: local seam: claim bookkeeping on the stack side
         }
         try {
             [IO.Directory]::Move($SlotDir, $cand)
-            Remove-Item -LiteralPath $relFile -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $relFile -Force -ErrorAction SilentlyContinue   # safety-allow: local seam: claim bookkeeping on the stack side
             return [PSCustomObject]@{ Verdict = 'RELEASED'; Key = $Key; Extra = $sfx }
         }
         catch { }
@@ -226,7 +226,7 @@ function Invoke-PnLocalClaim {
                 $res.Verdicts[$slot] = 'WON'
             }
             catch {
-                Remove-Item -LiteralPath "$d.rel" -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath "$d.rel" -Force -ErrorAction SilentlyContinue   # safety-allow: local seam: claim bookkeeping on the stack side
                 if ([IO.Directory]::Exists($s)) { $res.Verdicts[$slot] = 'FAILED' } else { $res.Verdicts[$slot] = 'LOST' }
             }
         }
@@ -279,7 +279,7 @@ function Invoke-PnLocalCommit {
             $why   = ''
             try { [IO.Directory]::Move($s, $tomb); $moved = $true } catch { $moved = $false; $why = $_.Exception.Message }
             if ($moved) {
-                Remove-Item -LiteralPath "$s.rel" -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath "$s.rel" -Force -ErrorAction SilentlyContinue   # safety-allow: local seam: claim bookkeeping on the stack side
                 if (Clear-PnLocalContent -Dir $tomb) { $res.Verdicts[$slot] = 'COMMITTED' } else { $res.Verdicts[$slot] = 'COMMITTED_LEFT' }
             }
             elseif ([IO.Directory]::Exists($tomb)) { $res.Verdicts[$slot] = 'ALREADY' }
@@ -341,7 +341,7 @@ function Invoke-PnLocalFail {
             $dest = [IO.Path]::Combine($fd, "$Name+$BatchId+$slot")
             try {
                 [IO.Directory]::Move($s, $dest)
-                Move-Item -LiteralPath "$s.rel" -Destination "$dest.rel" -Force -ErrorAction SilentlyContinue
+                Move-Item -LiteralPath "$s.rel" -Destination "$dest.rel" -Force -ErrorAction SilentlyContinue   # safety-allow: local seam: claim bookkeeping on the stack side
                 $res.Verdicts[$slot] = [PSCustomObject]@{ Verdict = 'MOVED'; Extra = "$today/$Name+$BatchId+$slot" }
             }
             catch {
@@ -431,10 +431,10 @@ function Invoke-PnLocalReap {
         }
         if ($idle -ge ($ExpireMinutes * 60) -and @(Get-PnLocalSlotNames -Dir $C).Count -eq 0 -and -not $contentLeft) {
             if ([IO.Directory]::Exists($K)) {
-                foreach ($tomb in @([IO.Directory]::GetDirectories($K))) { try { [IO.Directory]::Delete($tomb, $false) } catch { } }
-                try { [IO.Directory]::Delete($K, $false) } catch { }
+                foreach ($tomb in @([IO.Directory]::GetDirectories($K))) { try { [IO.Directory]::Delete($tomb, $false) } catch { } }   # safety-allow: local seam: claim bookkeeping on the stack side
+                try { [IO.Directory]::Delete($K, $false) } catch { }   # safety-allow: local seam: claim bookkeeping on the stack side
             }
-            try { [IO.Directory]::Delete($C, $false); $out.Expired = $true } catch { }
+            try { [IO.Directory]::Delete($C, $false); $out.Expired = $true } catch { }   # safety-allow: local seam: claim bookkeeping on the stack side
         }
         return $out
     }
@@ -467,11 +467,11 @@ function Invoke-PnLocalReconcile {
             if ([IO.Directory]::Exists($K)) {
                 foreach ($tomb in @([IO.Directory]::GetDirectories($K))) {
                     $null = Clear-PnLocalContent -Dir $tomb
-                    try { [IO.Directory]::Delete($tomb, $false) } catch { [void]$left.Add("$bn/$([IO.Path]::GetFileName($tomb))") }
+                    try { [IO.Directory]::Delete($tomb, $false) } catch { [void]$left.Add("$bn/$([IO.Path]::GetFileName($tomb))") }   # safety-allow: local seam: claim bookkeeping on the stack side
                 }
-                try { [IO.Directory]::Delete($K, $false) } catch { }
+                try { [IO.Directory]::Delete($K, $false) } catch { }   # safety-allow: local seam: claim bookkeeping on the stack side
             }
-            try { [IO.Directory]::Delete($batchDir, $false) } catch { }
+            try { [IO.Directory]::Delete($batchDir, $false) } catch { }   # safety-allow: local seam: claim bookkeeping on the stack side
         }
         $out.Batches = @($batches); $out.Released = @($released); $out.Left = @($left)
         return $out
@@ -497,7 +497,7 @@ function Invoke-PnLocalExpireFailed {
             if ($date -ge $cut) { continue }
             $rels = @([IO.Directory]::GetFiles($dayDir, '*.rel') | ForEach-Object { ([IO.File]::ReadAllText($_)).Trim() })
             $row = [PSCustomObject]@{ Date = $dn; Count = @([IO.Directory]::GetDirectories($dayDir)).Count; Bytes = (Get-PnLocalBytes -Dir $dayDir); RelPaths = $rels }
-            Remove-Item -LiteralPath $dayDir -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $dayDir -Recurse -Force -ErrorAction SilentlyContinue   # safety-allow: local seam: claim bookkeeping on the stack side
             if (-not [IO.Directory]::Exists($dayDir)) { [void]$expired.Add($row) }
         }
         $out.Expired = @($expired)
@@ -516,8 +516,8 @@ function Invoke-PnLocalExpireOwner {
         $visible = @([IO.Directory]::GetFileSystemEntries($B) | Where-Object { -not ([IO.Path]::GetFileName($_)).StartsWith('.') })
         if ($visible.Count -gt 0) { return $false }
         if (-not $Force -and ((Get-PnLocalNow) - (Get-PnLocalMtime -Path $B)) -lt ($Minutes * 60)) { return $false }
-        foreach ($o in @([IO.Directory]::GetDirectories($B, '.owner-*'))) { try { [IO.Directory]::Delete($o, $false) } catch { } }
-        try { [IO.Directory]::Delete($B, $false); return $true } catch { return $false }
+        foreach ($o in @([IO.Directory]::GetDirectories($B, '.owner-*'))) { try { [IO.Directory]::Delete($o, $false) } catch { } }   # safety-allow: local seam: claim bookkeeping on the stack side
+        try { [IO.Directory]::Delete($B, $false); return $true } catch { return $false }   # safety-allow: local seam: claim bookkeeping on the stack side
     }
     finally { Exit-PnLocalClaimLock -Lock $lock }
 }
@@ -555,15 +555,15 @@ function Invoke-PnLocalCleanup {
             $tomb = [IO.Path]::Combine($K, $sn)
             if (-not [IO.Directory]::Exists($tomb)) { continue }
             $null = Clear-PnLocalContent -Dir $tomb
-            try { [IO.Directory]::Delete($tomb, $false); [void]$cleared.Add($sn) } catch { [void]$left.Add($sn) }
+            try { [IO.Directory]::Delete($tomb, $false); [void]$cleared.Add($sn) } catch { [void]$left.Add($sn) }   # safety-allow: local seam: claim bookkeeping on the stack side
         }
         $released = New-Object System.Collections.ArrayList
         foreach ($sn in @(Get-PnLocalSlotNames -Dir $C)) {
             if (@($Keep) -contains $sn) { continue }
             [void]$released.Add((Invoke-PnLocalReleaseSlot -Root $Root -SlotDir ([IO.Path]::Combine($C, $sn)) -Tag "$Name+$BatchId" -Cap $Cap -Key $sn))
         }
-        if ([IO.Directory]::Exists($K)) { try { [IO.Directory]::Delete($K, $false) } catch { } }
-        try { [IO.Directory]::Delete($C, $false); $out.Removed = $true } catch { }
+        if ([IO.Directory]::Exists($K)) { try { [IO.Directory]::Delete($K, $false) } catch { } }   # safety-allow: local seam: claim bookkeeping on the stack side
+        try { [IO.Directory]::Delete($C, $false); $out.Removed = $true } catch { }   # safety-allow: local seam: claim bookkeeping on the stack side
         $out.Cleared = @($cleared); $out.Left = @($left); $out.Released = @($released)
         return $out
     }

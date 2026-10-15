@@ -144,6 +144,7 @@ $ErrorActionPreference = 'Stop'
 $mod = $PSScriptRoot
 
 $Q = Join-Path $mod 'Private\Quarantine.ps1'
+$AD = Join-Path $mod 'Private\AlbumDelete.ps1'
 $T = Join-Path $mod 'Private\Transfer.ps1'
 $C = Join-Path $mod 'Private\Config.ps1'
 $P = Join-Path $mod 'Private\Phases.ps1'
@@ -314,7 +315,7 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 # undone with git. Keep this list and the $orig list below in step -- an omission from
 # EITHER is silent, and from $orig it also makes every anchor in that file report 0
 # matches, which reads exactly like a mutation that cannot be expressed.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP $SV $LG $AT $PWK $FL $DL $PUI 2>$null)
+$dirty = @(& git -C $mod status --porcelain -- $Q $AD $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP $SV $LG $AT $PWK $FL $DL $PUI 2>$null)
 if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -329,7 +330,7 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $PT, $PE, $WP, $SV, $LG, $AT, $PWK, $FL, $DL, $PUI)) {
+foreach ($f in @($Q, $AD, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $PT, $PE, $WP, $SV, $LG, $AT, $PWK, $FL, $DL, $PUI)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -672,8 +673,8 @@ $mutations = @(
     @{ F=$Q; N='collision dedupe dropped';        From='        if ($seen.ContainsKey($k)) { continue }'; To='        if ($false) { continue }' }
     @{ F=$Q; N='oldest-first sort dropped';       From='    foreach ($e in @($ok | Sort-Object -Property QuarantinedUtc, Path)) {'; To='    foreach ($e in @($ok | Sort-Object -Property Path -Descending)) {' }
     @{ F=$Q; N='husk parents not removed';        From='        Remove-PnEmptyQuarantineParent -Config $Config -Path $e.Path'; To='        ' }
-    @{ F=$Q; N='no-audio entry is kept';          From='        elseif ($e.TrackCount -le 0) {'; To='        elseif ($false) {' }
-    @{ F=$Q; N='orphaned outputs never swept';    From='    $orph = Remove-PnOrphanedOutput -Config $Config -BatchId $batchId'; To='    $orph = [PSCustomObject]@{ Removed = 0; Bytes = [long]0; Failed = 0 }' }
+    @{ F=$AD; N='no-audio entry is kept';         From='    if ($Entry.TrackCount -le 0) {'; To='    if ($false) {' }
+    @{ F=$Q; N='orphaned outputs never reported'; From='    $orph = Remove-PnOrphanedOutput -Config $Config -BatchId $batchId'; To='    $orph = [PSCustomObject]@{ Removed = 0; Bytes = [long]0; Failed = 0 }' }
     @{ F=$Q; N='the condemned album keeps its counter'; From='    if ($condemned.Count -gt 0) {'; To='    if ($false) {' }
     @{ F=$Q; N='a surviving twin does not protect the counter'; From='            if ($survivors.ContainsKey($rel.ToLowerInvariant())) { continue }'; To='            if ($false) { continue }' }
 
@@ -1051,19 +1052,19 @@ $mutations = @(
             Move-PnFileOverwrite -Source $tmp -Destination $Path'; Tests=$tAtomic }
     @{ F=$AT; N='atomic: a write that never succeeded returns quietly instead of throwing'
        From='                if (Test-Path -LiteralPath $tmp) {
-                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue   # safety-allow: atomic-write temporary
                 }
                 throw'
        To  ='                if (Test-Path -LiteralPath $tmp) {
-                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue   # safety-allow: atomic-write temporary
                 }
                 return'; Tests=$tAtomic }
     @{ F=$AT; N='atomic: the stale temp file is left behind when the write fails'
        From='                if (Test-Path -LiteralPath $tmp) {
-                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue   # safety-allow: atomic-write temporary
                 }'
        To  ='                if ($false) {
-                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue   # safety-allow: atomic-write temporary
                 }'; Tests=$tAtomic }
     @{ F=$AT; N='atomic: Write-PnFileAtomic no longer creates a missing directory'
        From='    if ($dir -and -not (Test-Path -LiteralPath $dir)) {'

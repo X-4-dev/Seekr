@@ -307,7 +307,7 @@ function Clear-PnBatchBudget {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
     $path = Get-PnBatchBudgetPath -Config $Config
-    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }   # safety-allow: state file
     return (Get-PnBatchBudget -Config $Config)
 }
 

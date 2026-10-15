@@ -53,13 +53,13 @@ function Send-PnCoalescedAlerts {
 
     $lines = @(Get-Content -LiteralPath $path -ErrorAction SilentlyContinue)
     if ($lines.Count -eq 0) {
-        Remove-Item -LiteralPath $path -Force
+        Remove-Item -LiteralPath $path -Force   # safety-allow: state file
         return
     }
 
     $title = "Platinum Notes pipeline: $($lines.Count) alert(s)"
     Send-PnNotification -Config $Config -Title $title -Message ($lines -join "`n") -Priority 'high'
-    Remove-Item -LiteralPath $path -Force
+    Remove-Item -LiteralPath $path -Force   # safety-allow: state file
 }
 
 function Send-PnDailySummary {

@@ -158,7 +158,7 @@ function Clear-PnProgress {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
     foreach ($p in @((Get-PnProgressPath -Config $Config), ((Get-PnProgressPath -Config $Config) + '.tmp'))) {
-        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }   # safety-allow: state file
     }
 }
 

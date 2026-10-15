@@ -85,7 +85,7 @@ function Clear-PnHeartbeat {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
     foreach ($p in @((Get-PnHeartbeatPath -Config $Config), ((Get-PnHeartbeatPath -Config $Config) + '.tmp'))) {
-        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }   # safety-allow: state file
     }
 }
 

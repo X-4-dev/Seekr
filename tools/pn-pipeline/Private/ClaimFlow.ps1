@@ -133,7 +133,7 @@ function Invoke-PnClaimMaintenance {
     # No batch is active, so no slot high-water mark is live either.
     if (-not [string]::IsNullOrWhiteSpace([string]$Config['StateDir']) -and (Test-Path -LiteralPath $Config.StateDir)) {
         Get-ChildItem -LiteralPath $Config.StateDir -Filter 'claim-slot-*' -File -ErrorAction SilentlyContinue |
-            Remove-Item -Force -ErrorAction SilentlyContinue
+            Remove-Item -Force -ErrorAction SilentlyContinue   # safety-allow: claim bookkeeping
     }
 
     foreach ($name in @($TransferSet.SourceNames())) {
@@ -704,7 +704,9 @@ function Set-PnAlbumCeded {
     )
     $src = Get-PnAlbumSource -Album $Album
     $local = Get-PnSourceStagePath -InputDir $Config.PnInputDir -Source $src -RelPath $Album.RelPath
-    if (Test-Path -LiteralPath $local) { Remove-Item -LiteralPath $local -Recurse -Force -ErrorAction SilentlyContinue }
+    # A PARTIAL COPY whose stack still holds the album: it was never committed (2.53.0).
+    $null = Remove-PnAlbumFiles -Config $Config -Reason 'Duplicate' -SourceHolds -Path $local -Album $Album `
+                -Batch $Manifest.BatchId -Name ([string]$Album.RelPath)
     Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $Album.RelPath -Source $src -Status 'ceded'
     if ($Event -eq 'cede') {
         Write-PnDecision -Config $Config -Level 'WARN' -Event 'cede' -Batch $Manifest.BatchId -Album $Album.RelPath `
@@ -954,11 +956,13 @@ function Invoke-PnPullDelete {
             $r = @{}
             try { $r = $t.RemoveRemoteAlbums([string[]]$toDelete) }
             catch {
+                if (Test-PnSafetyError -ErrorRecord $_) { throw }
+```
                 Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId `
                     -Message "batch delete failed on '$srcName', falling back to one at a time: $($_.Exception.Message)"
                 $r = @{}
                 foreach ($k in $toDelete) {
-                    try { $r[$k] = $t.RemoveRemoteAlbum($k) } catch { $r[$k] = $false }
+                    try { $r[$k] = $t.RemoveRemoteAlbum($k) } catch { if (Test-PnSafetyError -ErrorRecord $_) { throw }; $r[$k] = $false }
                 }
             }
             foreach ($k in @($r.Keys)) {
@@ -1034,7 +1038,9 @@ function Invoke-PnPullFailure {
     $until   = $g.NotBeforeUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm')
 
     $local = Get-PnSourceStagePath -InputDir $Config.PnInputDir -Source $src -RelPath $Album.RelPath
-    if (Test-Path -LiteralPath $local) { Remove-Item -LiteralPath $local -Recurse -Force -ErrorAction SilentlyContinue }
+    # A PARTIAL COPY whose stack still holds the album: it was never committed (2.53.0).
+    $null = Remove-PnAlbumFiles -Config $Config -Reason 'Duplicate' -SourceHolds -Path $local -Album $Album `
+                -Batch $Manifest.BatchId -Name ([string]$Album.RelPath)
 
     # NOT "in this batch": the count outlives a batch that ceded the album or sat it out, and
     # a 2.50.x counter carries its old total into its first give-up here.

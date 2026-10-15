@@ -578,7 +578,12 @@ Describe 'The retry transfer' {
     It 'deletes the entry and the husk directories above it' {
         # failed/ must not fill with husks the way /completed did before the
         # empty-directory sweep.
-        New-QEntry -Config $script:cfg -StageRel '_src_stack1\Artist\Album' | Out-Null
+        $entry = New-QEntry -Config $script:cfg -StageRel '_src_stack1\Artist\Album'
+        # Pull has staged and verified its copy first: the gate deletes the failed\ entry
+        # only as a Duplicate of that copy (2.53.0).
+        $kept = Join-Path $script:cfg.PnInputDir '_src_retry\Artist\Album'
+        New-Item -ItemType Directory -Path $kept -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $entry 'input\01.flac') -Destination $kept
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)
             $ok = (New-PnRetryTransfer -Config $c).RemoveRemoteAlbum('Artist\Album')

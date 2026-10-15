@@ -182,7 +182,11 @@ function Restore-PnProcessQuarantine {
             $entry = [System.IO.Path]::Combine([System.IO.Path]::Combine($Config.FailedDir, $Manifest.BatchId),
                                                (Get-PnStageRelPath -Source $src -RelPath $a.RelPath))
             if (Test-Path -LiteralPath $entry) {
-                Remove-Item -LiteralPath $entry -Recurse -Force -ErrorAction Stop
+                # A DUPLICATE: the inbox copy just counted holds every track (2.53.0).
+                $del = Remove-PnAlbumFiles -Config $Config -Reason 'Duplicate' -Path $entry `
+                           -ComparePath ([System.IO.Path]::Combine($entry, 'input')) -KeptPath $inDir `
+                           -MinTracks ([int]$a.TrackCount) -Batch $Manifest.BatchId -Name ([string]$a.RelPath)
+                if (-not $del.Removed) { throw "Could not remove the failed\ copy of '$($a.RelPath)': $($del.Error)" }
                 Remove-PnEmptyQuarantineParent -Config $Config -Path $entry
             }
 
@@ -235,9 +239,11 @@ function Reset-PnSuspectOutput {
         if (-not ($a.PSObject.Properties['RedoOutput'] -and $a.RedoOutput)) { continue }
         $outDir = Get-PnSourceStagePath -InputDir $Config.PnOutputDir -Source (Get-PnAlbumSource -Album $a) -RelPath $a.RelPath
         if (Test-Path -LiteralPath $outDir) {
-            try { Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction Stop }
-            catch {
-                throw ("Could not clear the mastered output of '$($a.RelPath)' ($($_.Exception.Message)). " +
+            # SUSPECT OUTPUT: derived files whose input is whole in the inbox (2.53.0).
+            $del = Remove-PnAlbumFiles -Config $Config -Reason 'SuspectOutput' -Path $outDir -Album $a `
+                       -Batch $Manifest.BatchId -Name ([string]$a.RelPath)
+            if (-not $del.Removed) {
+                throw ("Could not clear the mastered output of '$($a.RelPath)' ($($del.Error)). " +
                        "Platinum Notes is probably still holding it: close Platinum Notes, then run retry -Batch again.")
             }
         }
@@ -557,74 +563,44 @@ function Remove-PnEmptyQuarantineParent {
         $c = $cur.TrimEnd('\', '/')
         if ($c -eq $stop) { break }
         if (-not $c.StartsWith($stop, [StringComparison]::OrdinalIgnoreCase)) { break }
-        try { [System.IO.Directory]::Delete($cur, $false) } catch { break }
+        try { [System.IO.Directory]::Delete($cur, $false) } catch { break }   # safety-allow: empty failed\ folders only; a non-recursive delete refuses one that is not
         $cur = [System.IO.Path]::GetDirectoryName($cur)
     }
 }
 
 function Remove-PnOrphanedOutput {
     <#
-        failed\orphaned-output-* -- deleted on sight, whatever their age.
+        failed\orphaned-output-* -- REPORTED, NO LONGER DELETED (2.53.0).
 
-        Stage moves a dead batch's mastered outputs here when it finds PnOutputDir
-        non-empty. They carry no verdict and no album identity, so no counter can apply to
-        them and no batch can ever reprocess them: they are bytes that will never become
-        anything. They hold only OUTPUTS -- the inputs they belonged to were either
-        shipped or saved as their own quarantine entry -- so there is nothing here that
-        exists nowhere else.
+        Stage used to move a dead batch's outputs here, and this deleted them on sight. On
+        2026-10-14 those were the only masters of a lost batch's 737 albums. Stage no longer
+        creates these (the gate stops on stray output instead), so any that exist predate
+        2.53.0 and are the operator's to move or delete. One WARN per sweep names them.
 
-        NO AGE WINDOW, deliberately. This is a pipeline and anything sitting in it that
-        cannot move is a blockage: FailedDir hangs off Root, which on the production box
-        is the same volume that sizes every batch. A retention window would be storage
-        held for something that will never happen.
+        The name is kept so Invoke-PnCondemnedSweep's summary arithmetic is unchanged.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [string]$BatchId = ''
     )
-
-    $removed = 0; $bytes = [long]0; $failed = 0
+    $out  = [PSCustomObject]@{ Removed = 0; Bytes = [long]0; Failed = 0; Found = 0 }
     $root = [string]$Config['FailedDir']
-    if ([string]::IsNullOrWhiteSpace($root) -or -not (Test-Path -LiteralPath $root)) {
-        return [PSCustomObject]@{ Removed = 0; Bytes = [long]0; Failed = 0 }
+    if ([string]::IsNullOrWhiteSpace($root) -or -not (Test-Path -LiteralPath $root)) { return $out }
+    $dirs = @(Get-ChildItem -LiteralPath $root -Directory -Filter 'orphaned-output-*' -ErrorAction SilentlyContinue)
+    $out.Found = $dirs.Count
+    if ($dirs.Count -eq 0) { return $out }
+    $what = @($dirs | ForEach-Object {
+        $held = Get-PnOrphanedAlbumList -Path $_.FullName
+        if ($held) { "$($_.Name) (it holds $held)" } else { $_.Name }
+    }) -join '; '
+    try {
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $BatchId -Message (
+            "$($dirs.Count) orphaned-output folder(s) in failed\ hold mastered output with no album identity. They are " +
+            "no longer deleted: move or delete them by hand. $what")
     }
-
-    foreach ($d in @(Get-ChildItem -LiteralPath $root -Directory -Filter 'orphaned-output-*' `
-                                   -ErrorAction SilentlyContinue)) {
-        $size = Get-PnDirectorySize -Path $d.FullName
-
-        # THE RECORD IS WRITTEN BEFORE THE DELETE, the same rule as the condemned entries
-        # above: a log write that threw after Remove-Item left no line saying the directory
-        # went, and the throw escaped the sweep, taking its summary and alert with it. If
-        # the record cannot be written, the directory waits for the next sweep.
-        $held = Get-PnOrphanedAlbumList -Path $d.FullName
-        $what = if ($held) { "; it held $held" } else { '' }
-        try {
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $BatchId -Message (
-                "deleted $($d.Name) ($([math]::Round($size/1GB, 2))GB): mastered output with no " +
-                "album identity, which no batch can ever reprocess$what")
-        }
-        catch {
-            $failed++
-            continue
-        }
-
-        try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop }
-        catch {
-            # Corrects the "deleted" line just written; the next sweep writes it again.
-            $failed++
-            $msg = $_.Exception.Message
-            try {
-                Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $BatchId -Message (
-                    "could NOT delete $($d.Name) after all; leaving it for the next sweep: $msg")
-            }
-            catch { }
-            continue
-        }
-        $removed++; $bytes += $size
-    }
-    return [PSCustomObject]@{ Removed = $removed; Bytes = $bytes; Failed = $failed }
+    catch { }
+    return $out
 }
 
 function Get-PnOrphanedAlbumList {
@@ -713,7 +689,6 @@ function Invoke-PnCondemnedSweep {
         [object]$Manifest = $null
     )
 
-    $max = Get-PnMaxQuarantineAttempts -Config $Config
     # 0 or less turns the age limit off.
     $maxAge = 0
     try { $maxAge = [int]$Config['FailedMaxAgeHours'] } catch { $maxAge = 0 }
@@ -740,59 +715,33 @@ function Invoke-PnCondemnedSweep {
     foreach ($e in $entries) {
         Write-PnHeartbeat -Config $Config -Activity 'housekeep'
 
-        $why = ''
-        if ($e.Permanent) {
-            $why = ('the quarantine was permanent - retrying it could only fail ' +
-                    'identically, so it gets no retries rather than wasting them')
-        }
-        elseif ($e.Attempts -ge $max) {
-            $why = "$($e.Attempts) quarantine(s) against a budget of $max"
-        }
-        elseif ($e.TrackCount -le 0) {
-            $why = 'there is no audio in its input half, so no batch can ever retry it'
-        }
-        elseif ($maxAge -gt 0 -and $e.QuarantinedUtc -lt $now.AddHours(-$maxAge)) {
-            $why = ("it sat in failed\ for $([math]::Round(($now - $e.QuarantinedUtc).TotalHours)) h, past " +
-                    "FailedMaxAgeHours ($maxAge), and the batch just retired took no retry albums, so " +
-                    "nothing is picking it up")
-        }
+        $why = Get-PnCondemnedReason -Config $Config -Entry $e -MaxAgeHours $maxAge -Now $now
         if ($why -eq '') { continue }
 
         $size = [long]$e.TotalBytes
         $lastReason = $e.Reason
         if ([string]::IsNullOrWhiteSpace($lastReason)) { $lastReason = 'none recorded' }
 
-        # THE RECORD IS WRITTEN BEFORE THE DELETE, NEVER AFTER. This line is the only record
-        # that will remain of the album, so it has to exist before the album stops existing.
-        # MEASURED on the 2026-09-28 live drive: the delete ran first, the log write after it
-        # threw ("being used by another process"), and an album was destroyed with no record
-        # anywhere. If the record cannot be written, nothing is deleted: the entry waits for
-        # the next sweep, which is what a locked file already gets. Per album, at WARN,
-        # naming the path, the budget and the last reason it failed.
-        try {
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $batchId `
-                -Album $e.RelPath -Message ("condemned and DELETED from failed\ - $why. " +
-                    "Last reason: $lastReason. Source: $($e.Source), quarantined in batch " +
-                    "$($e.BatchId), $([math]::Round($size/1MB, 1))MB reclaimed.")
-        }
-        catch {
+        # THE RECORD IS WRITTEN BEFORE THE DELETE, NEVER AFTER -- now Remove-PnAlbumFiles'
+        # rule for every delete (2.53.0). MEASURED on the 2026-09-28 live drive: the delete
+        # ran first, the log write after it threw, and an album was destroyed with no record.
+        # The gate also re-checks the budget on a fresh read of the entry before it deletes.
+        $del = Remove-PnAlbumFiles -Config $Config -Reason 'Condemned' -Path $e.Path -Entry $e -MaxAgeHours $maxAge `
+                   -Batch $batchId -Name ([string]$e.RelPath) -Level 'WARN' -Message (
+                       "condemned and DELETED from failed\ - $why. Last reason: $lastReason. Source: $($e.Source), " +
+                       "quarantined in batch $($e.BatchId), $([math]::Round($size/1MB, 1))MB reclaimed.")
+        if (-not $del.Removed) {
+            # A locked file -- Platinum Notes still holding an output -- or a record that could
+            # not be written. The next Housekeep tries again either way.
             $stuck++
-            continue
-        }
-
-        try { Remove-Item -LiteralPath $e.Path -Recurse -Force -ErrorAction Stop }
-        catch {
-            # A locked file -- Platinum Notes still holding an output -- is the real cause,
-            # and the next Housekeep tries again. Counted so the caller can see it. This line
-            # corrects the "DELETED" one just written; the next sweep writes that one again.
-            $stuck++
-            $msg = $_.Exception.Message
-            try {
-                Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $batchId `
-                    -Album $e.RelPath -Message ("condemned, but it could NOT be deleted after all; " +
-                        "leaving it for the next sweep: $msg")
+            if ($del.Error -ne 'log') {
+                try {
+                    Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $batchId `
+                        -Album $e.RelPath -Message ("condemned, but it could NOT be deleted after all; " +
+                            "leaving it for the next sweep: $($del.Error)")
+                }
+                catch { }
             }
-            catch { }
             continue
         }
         Remove-PnEmptyQuarantineParent -Config $Config -Path $e.Path

@@ -461,7 +461,7 @@ function New-PnLocalTransfer {
         param([string]$RelPath)
         $src = [System.IO.Path]::Combine($this.Config.LocalCompletedRoot, $RelPath)
         if (-not (Test-Path -LiteralPath $src)) { return $true }
-        Remove-Item -LiteralPath $src -Recurse -Force
+        Remove-Item -LiteralPath $src -Recurse -Force   # safety-allow: local seam: the source delete on the stack side
         return (-not (Test-Path -LiteralPath $src))
     }
 
@@ -475,7 +475,7 @@ function New-PnLocalTransfer {
             if ([string]::IsNullOrWhiteSpace($r)) { continue }
             if (-not (Test-PnSafeRelPath -RelPath $r)) { $out[$r] = $false; continue }
             $v = $false
-            try { $v = $this.RemoveRemoteAlbum($r) } catch { $v = $false }
+            try { $v = $this.RemoveRemoteAlbum($r) } catch { if (Test-PnSafetyError -ErrorRecord $_) { throw }; $v = $false }
             $out[$r] = $v
         }
         return $out
@@ -507,7 +507,7 @@ function New-PnLocalTransfer {
         # non-empty directory, so a download that lands between the caller's emptiness
         # check and this line cannot be deleted by it. Remove-Item -Recurse would have no
         # such guarantee, and without -Recurse it prompts.
-        try { [System.IO.Directory]::Delete($p, $false) } catch { return $false }
+        try { [System.IO.Directory]::Delete($p, $false) } catch { return $false }   # safety-allow: local seam: empty source folder
         return (-not (Test-Path -LiteralPath $p))
     }
 
@@ -584,7 +584,7 @@ function New-PnLocalTransfer {
                 }
                 foreach ($cand in $cands) {
                     if ([System.IO.Directory]::Exists($cand) -and @([System.IO.Directory]::GetFileSystemEntries($cand)).Count -eq 0) {
-                        try { [System.IO.Directory]::Delete($cand, $false) } catch { }
+                        try { [System.IO.Directory]::Delete($cand, $false) } catch { }   # safety-allow: ship temporary on the destination
                     }
                     try { [System.IO.Directory]::Move($temp, $cand) }
                     catch {
@@ -592,7 +592,7 @@ function New-PnLocalTransfer {
                         # already holds our exact files is where this release landed.
                         $landedHere = Test-PnFilesLanded -SourcePath $LocalDir -DestinationPath $cand
                         if ($landedHere) {
-                            Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
+                            Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue   # safety-allow: ship temporary on the destination
                             return [PSCustomObject]@{ Success = $true; RemotePath = $cand; Reason = '' }
                         }
                         if (Test-Path -LiteralPath $cand) { continue }
@@ -688,7 +688,7 @@ function New-PnLocalTransfer {
         param([string]$RelPath, [string]$TempLeaf)
         $preferred = [System.IO.Path]::Combine([string]$this.Config.LocalMusicDownloadRoot, $RelPath)
         $temp = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($preferred), $TempLeaf)
-        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }   # safety-allow: ship temporary on the destination
         return (-not (Test-Path -LiteralPath $temp))
     }
 
@@ -702,7 +702,7 @@ function New-PnLocalTransfer {
         $n = 0
         foreach ($d in @(Get-ChildItem -LiteralPath $root -Directory -Recurse -Force -Depth 5 -ErrorAction SilentlyContinue |
                          Where-Object { $_.Name.StartsWith($prefix, [StringComparison]::Ordinal) })) {
-            Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue   # safety-allow: ship temporary on the destination
             if (-not (Test-Path -LiteralPath $d.FullName)) { $n++ }
         }
         return $n
@@ -849,8 +849,12 @@ function New-PnRetryTransfer {
         # ALREADY GONE IS SUCCESS. Reporting it as a failed delete would have Pull log
         # "could not delete it from the source" and raise an alert on every retry.
         if ($null -eq $e) { return $true }
-        Remove-Item -LiteralPath $e.Path -Recurse -Force -ErrorAction SilentlyContinue
-        if (Test-Path -LiteralPath $e.Path) { return $false }
+        # A DUPLICATE (2.53.0): the copy Pull staged and verified holds every track, so the
+        # failed\ entry is redundant. Kept = where Pull staged it under the retry source.
+        $kept = Get-PnSourceStagePath -InputDir ([string]$this.Config.PnInputDir) -Source $script:PnRetrySource -RelPath $RelPath
+        $del  = Remove-PnAlbumFiles -Config $this.Config -Reason 'Duplicate' -Path $e.Path -ComparePath $e.InputDir `
+                    -KeptPath $kept -MinTracks ([int]$e.TrackCount) -Name $RelPath
+        if (-not $del.Removed) { return $false }
         Remove-PnEmptyQuarantineParent -Config $this.Config -Path $e.Path
         return $true
     }

@@ -72,7 +72,7 @@ function Set-PnDrainRequested {
         Write-PnFileAtomic -Path $path -Content (($Mode, (Get-Date).ToString('o')) -join [Environment]::NewLine)
     }
     else {
-        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }   # safety-allow: state file
     }
 }
 
