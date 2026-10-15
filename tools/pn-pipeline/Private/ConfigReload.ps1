@@ -26,7 +26,7 @@ $script:PnLiveConfigKeys = @(
     'MaxTransientAttempts', 'MaxQuarantineAttempts', 'MaxAlbumDisambiguation', 'MaxOutputPathLength',
     'TransferWorkers', 'TransferCeilingMinutes', 'PullChunkGB', 'CleanEmptySourceDirs', 'OutputRecheckMs',
     'NtfyUrl', 'NtfyTimeoutSeconds', 'SummaryTime', 'LogRetentionDays',
-    'DiskMarginGB', 'OutputSizeRatio',
+    'DiskMarginGB', 'DiskBrakeGB', 'OutputSizeRatio',
     'StallTimeoutSeconds', 'PnBatchCeilingHours', 'DrainWaitMinutes', 'HeartbeatStaleMinutes',
     'HandoverRetrySeconds', 'HandoverRetryMinutes', 'MaxHandoverLadders', 'MaxBatchQuarantines', 'FailedMaxAgeHours',
     'ClaimReleaseMinutes', 'StackFailedRetentionDays', 'SourceDownCedeMinutes', 'PullCoolOffHours',

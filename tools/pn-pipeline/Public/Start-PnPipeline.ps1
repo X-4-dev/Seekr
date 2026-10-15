@@ -132,6 +132,15 @@ function Invoke-PnBatchCycle {
         $activity = Get-PnCurrentActivity -ManifestPhase ([string]$Manifest.Phase)
 
         try {
+            # THE GATE (2.53.0), before every phase. A hold changes nothing on disk; the
+            # watcher exits and asks again on its next start. Inside the try, so a gate that
+            # throws is a counted fault like any other.
+            $gate = Invoke-PnSafetyCheck -Config $Config -Manifest $Manifest
+            if ($null -ne $gate) {
+                $null = Set-PnSafetyStop -Config $Config -Key ([string]$gate.Key) -Message $gate.Message -Batch $Manifest.BatchId
+                return [PSCustomObject]@{ Success = $false; Outcome = 'safety'; Message = $gate.Message }
+            }
+
             switch ($Manifest.Phase) {
                 'assembled' { $r = Invoke-PnPullPhase      -Config $Config -TransferSet $TransferSet -Manifest $Manifest }
                 'pulled'    { $r = Invoke-PnStagePhase     -Config $Config -Manifest $Manifest }

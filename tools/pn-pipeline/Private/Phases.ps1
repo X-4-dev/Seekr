@@ -32,6 +32,12 @@ function Invoke-PnAssemblePhase {
         [object]$Fleet = $null
     )
 
+    # THE GATE FIRST (2.53.0), before claim maintenance: a lost batch's files in the staging
+    # trees must stop the pipeline before its claims are released to /completed and pulled a
+    # second time (spec 3.2), and a full disk must not start a batch at all.
+    $gate = Invoke-PnSafetyCheck -Config $Config -Manifest $null
+    if ($null -ne $gate) { return $gate }
+
     # A single transfer is a one-source fleet named 'default'.
     $TransferSet = ConvertTo-PnTransferSet -InputObject $TransferSet
 
@@ -558,6 +564,12 @@ function Invoke-PnPullPhase {
     foreach ($chunk in (Split-PnPullChunk -Albums $pending -ChunkBytes $chunkBytes)) {
         $chunk = @($chunk)
         Write-PnHeartbeat -Config $Config -Activity 'pull'
+
+        # THE DISK BRAKE, before a chunk lands (2.53.0). Throws a safety stop; the chunks
+        # already committed were saved at the end of their own pass through this loop.
+        $chunkNeed = [long](@($chunk | ForEach-Object { [long]$_.Bytes }) | Measure-Object -Sum).Sum
+        Assert-PnBrakeRoom -Config $Config -Bytes $chunkNeed -Path $Config.PnInputDir `
+            -What "pulling the next chunk ($(@($chunk).Count) album(s))"
 
         $sittingOut = @($chunk | Where-Object { $stackDown.ContainsKey([string](Get-PnAlbumSource -Album $_)) })
         if ($sittingOut.Count -gt 0) {
@@ -2149,10 +2161,17 @@ function Move-PnAlbumToFailed {
     $base   = [System.IO.Path]::Combine([System.IO.Path]::Combine($Config.FailedDir, $Manifest.BatchId), $stageRel)
     $inDst  = [System.IO.Path]::Combine($base, 'input')
     $outDst = [System.IO.Path]::Combine($base, 'output')
+    $inSrc  = [System.IO.Path]::Combine($Config.PnInputDir, $stageRel)
+    $outSrc = [System.IO.Path]::Combine($Config.PnOutputDir, $stageRel)
+
+    # THE DISK BRAKE, before anything is copied (2.53.0). 10-07 copied a whole batch into
+    # failed\ on C: until the disk filled. Throws a safety stop: nothing copied, nothing charged.
+    $need = [long](Get-PnDirectorySize -Path $inSrc) + [long](Get-PnDirectorySize -Path $outSrc)
+    Assert-PnBrakeRoom -Config $Config -Bytes $need -Path $Config.FailedDir -What "quarantining $RelPath"
+
     New-Item -ItemType Directory -Path $inDst  -Force | Out-Null
     New-Item -ItemType Directory -Path $outDst -Force | Out-Null
 
-    $inSrc = [System.IO.Path]::Combine($Config.PnInputDir, $stageRel)
     if (Test-Path -LiteralPath $inSrc) {
         Copy-PnDirectoryFile -SourcePath $inSrc -DestinationPath $inDst
     }
@@ -2167,7 +2186,6 @@ function Move-PnAlbumToFailed {
     # Never silent about it, though. A failure here means the mastered audio is still
     # sitting in PnOutputDir where Housekeep will eventually delete it, and the operator
     # should hear that rather than discover it.
-    $outSrc = [System.IO.Path]::Combine($Config.PnOutputDir, $stageRel)
     if (Test-Path -LiteralPath $outSrc) {
         $savedOutputs = $false
         try {

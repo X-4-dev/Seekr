@@ -174,3 +174,34 @@ function Test-PnSafetyError {
     param([Parameter(Mandatory)][AllowNull()][object]$ErrorRecord)
     return ($null -ne (ConvertFrom-PnSafetyError -ErrorRecord $ErrorRecord))
 }
+
+function Invoke-PnSafetyCheck {
+    <#
+        THE GATE. Before Assemble and before every phase. $null means go; a 'safety' result
+        means hold, and the caller records it (Set-PnSafetyStop) and exits.
+
+        THE BRAKE HAS HYSTERESIS: while a 'brake:' stop is in force it holds until every
+        volume has floor + 5 GB free; otherwise it holds below the floor.
+
+        A check that passes clears a stop the gate itself raised (brake:, strays:,
+        manifest-missing:), which is what sends "Cleared, resuming".
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][AllowNull()][object]$Manifest
+    )
+    $batch = ''
+    if ($null -ne $Manifest) { $batch = [string]$Manifest.BatchId }
+
+    $held    = Get-PnSafetyStop -Config $Config
+    $braking = ($null -ne $held -and ([string]$held.Key).StartsWith('brake:', [StringComparison]::Ordinal))
+    $b       = Get-PnBrakeState -Config $Config
+    $brakeOn = if ($braking) { -not $b.Released } else { $b.Below }
+    if ($b.Enabled -and $brakeOn) {
+        return (New-PnSafetyResult -Key "brake:$($b.Volume)" -Message (Format-PnBrakeMessage -State $b) -Manifest $Manifest)
+    }
+
+    $null = Clear-PnSafetyStop -Config $Config -Prefix $script:PnGateKeyPrefixes -Batch $batch
+    return $null
+}

@@ -210,6 +210,11 @@
     # intermediates are not modelled here and the margin is what absorbs them.
     # Values above 1.0 are allowed, for a deployment converting UP to FLAC.
     # OutputSizeRatio      = 0.55
+    # The disk brake: below this many GB free on any volume holding PnInputDir, PnOutputDir,
+    # Root or PN's temp folder, nothing is copied, moved or charged, and Platinum Notes is
+    # paused mid-batch with a START click. It releases by itself at DiskBrakeGB + 5. 0 disables.
+    # Reloads live.
+    DiskBrakeGB          = 5
     # How long `pn-control.ps1 stop` blocks watching for the watcher to exit.
     # NOT a timeout on the drain itself: nothing is cancelled when this expires. The
     # drain flag stays set and the watcher still exits at the next PHASE boundary --

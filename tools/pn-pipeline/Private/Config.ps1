@@ -85,6 +85,10 @@ function Get-PnConfig {
         TransferWorkers      = 8
         NtfyTimeoutSeconds   = 10
         DiskMarginGB         = 2
+        # THE DISK BRAKE (2.53.0): below this many GB free on any staging volume, nothing is
+        # copied, moved or charged, and PN is paused mid-batch. Releases at this + 5 GB.
+        # 0 disables it.
+        DiskBrakeGB          = 5
         # Output bytes as a FRACTION OF INPUT, for the disk headroom guard only. It sizes
         # nothing else and it is not a target -- Platinum Notes writes what it writes.
         #
