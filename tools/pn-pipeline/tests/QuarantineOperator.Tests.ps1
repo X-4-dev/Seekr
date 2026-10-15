@@ -7,12 +7,13 @@ BeforeAll {
     . "$PSScriptRoot\ClaimTestHelpers.ps1"
 
     function New-QoConfig {
-        param([string]$Dir)
+        param([string]$Dir, [string]$Root = '')
+        if (-not $Root) { $Root = "$Dir\root" }
         New-Item -ItemType Directory -Path $Dir -Force | Out-Null
         $p = Join-Path $Dir 'config.psd1'
         @(
             '@{'
-            "    Root = '$Dir\root'"
+            "    Root = '$Root'"
             "    DownloadSession = 'x'"
             "    CompletedPath = '/completed'"
             "    MusicDownloadPath = '/music_download'"
@@ -183,7 +184,8 @@ Describe 'pn-control.ps1 status shows cooling albums and down sources' {
             Copy-Item -LiteralPath (Join-Path $src $item) -Destination $script:ctl
         }
         foreach ($dir in @('Private', 'Public')) { Copy-Item -LiteralPath (Join-Path $src $dir) -Destination $script:ctl -Recurse }
-        $script:cfgPath = New-QoConfig -Dir $script:ctl
+        # Root BESIDE the copied code folder, never in it: 2.53.0 refuses that (Assert-PnRootOutsideCode).
+        $script:cfgPath = New-QoConfig -Dir $script:ctl -Root (Join-Path $TestDrive 'ctl-root')
     }
 
     It 'prints the cooling count with its next time, a Down line per source, and survives an unreadable time' {
