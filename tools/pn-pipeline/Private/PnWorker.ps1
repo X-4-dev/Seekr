@@ -750,43 +750,33 @@ function Reset-PnApplicationQueue {
     return $stopped
 }
 
-function Stop-PnApplicationHoldingStaging {
+function Stop-PnApplicationNow {
     <#
-        Stop Platinum Notes because Housekeep could not empty the staging trees.
+        Close every Platinum Notes process and wait for each to die. ONE kill, shared by
+        Housekeep (a PN still holding staged files), the disk brake (a PN that will not pause)
+        and rule 4 (a PN mastering files nobody handed it). No output-activity veto: each caller
+        has already decided that what PN is doing is not wanted.
 
-        Unlike Reset-PnApplicationQueue, there is no output-activity veto and no
-        PnRestartEachBatch opt-out: this runs only after the batch has shipped or
-        quarantined every album, so whatever PN is still doing in the staging trees is
-        discarded anyway -- and leaving it running is what deadlocked Housekeep on
-        2026-09-29 (see Invoke-PnHousekeepPhase). The next handover launches a fresh one.
-
-        Returns $true only when a process was actually stopped. A kill that fails is
-        logged and swallowed; Housekeep then reports systemic, naming the file.
+        Returns $true when a process was stopped. A kill that fails is logged and swallowed.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [string]$BatchId = '',
-        [string[]]$Held = @()
+        [string]$Why = '',
+        [string]$Event = 'process'
     )
-
     $procs = @(Get-Process -Name 'Platinum Notes' -ErrorAction SilentlyContinue)
     if ($procs.Count -eq 0) { return $false }
-
-    $first = ''
-    if ($Held.Count -gt 0) { $first = $Held[0] }
     $stopped = $false
     foreach ($p in $procs) {
-        Write-PnLog -Config $Config -Level 'WARN' -Event 'housekeep' -Batch $BatchId -Message (
-            "$($Held.Count) staged file(s) could not be deleted, first '$first'; stopping Platinum " +
-            "Notes (pid $($p.Id)), which is most likely still holding it: the batch is over, so " +
-            "nothing it is doing is needed. The next handover launches a fresh one")
+        Write-PnLog -Config $Config -Level 'WARN' -Event $Event -Batch $BatchId -Message "stopping Platinum Notes (pid $($p.Id)): $Why"
         try {
             Stop-Process -Id $p.Id -Force -ErrorAction Stop
             $stopped = $true
         }
         catch {
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'housekeep' -Batch $BatchId -Message (
+            Write-PnLog -Config $Config -Level 'WARN' -Event $Event -Batch $BatchId -Message (
                 "could not stop Platinum Notes (pid $($p.Id)): $($_.Exception.Message)")
             continue
         }
@@ -798,6 +788,25 @@ function Stop-PnApplicationHoldingStaging {
         catch { }
     }
     return $stopped
+}
+
+function Stop-PnApplicationHoldingStaging {
+    <#
+        Housekeep could not delete a staged file (2026-09-29: PN hung on one track with its
+        window up, and Housekeep went systemic every five minutes for ever). The batch is over,
+        so nothing PN is still doing in the staging trees is wanted.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [string]$BatchId = '',
+        [string[]]$Held = @()
+    )
+    $first = ''
+    if ($Held.Count -gt 0) { $first = $Held[0] }
+    return (Stop-PnApplicationNow -Config $Config -BatchId $BatchId -Event 'housekeep' -Why (
+        "$($Held.Count) staged file(s) could not be deleted, first '$first', and Platinum Notes is most likely " +
+        "still holding it: the batch is over, so nothing it is doing is needed. The next handover launches a fresh one"))
 }
 
 function Start-PnApplication {

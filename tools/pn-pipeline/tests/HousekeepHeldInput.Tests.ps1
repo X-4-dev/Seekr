@@ -30,8 +30,9 @@ BeforeAll {
             PnInputDir = (Join-Path $root '2process'); PnOutputDir = (Join-Path $root 'processed')
             NtfyUrl = ''; LogRetentionDays = 30; StallTimeoutSeconds = 180
             MaxTransientAttempts = 5; MaxQuarantineAttempts = 2
+            PnTempRoot = (Join-Path $root 'temp')
         }
-        foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
+        foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir','PnTempRoot')) {
             New-Item -ItemType Directory -Path $cfg[$k] -Force | Out-Null
         }
         return $cfg
@@ -47,8 +48,12 @@ BeforeAll {
         return [System.IO.File]::Open($path, 'Open', 'Read', 'Read')
     }
 
+    # Both files belong to SHIPPED albums: Housekeep deletes only what the batch owns.
     function New-HkManifest {
-        [PSCustomObject]@{ BatchId = 'B1'; CreatedUtc = ([datetime]::UtcNow.ToString('o')); Albums = @() }
+        [PSCustomObject]@{ BatchId = 'B1'; Phase = 'shipped'; CreatedUtc = ([datetime]::UtcNow.ToString('o')); SourceDown = @()
+            Albums = @(
+                [PSCustomObject]@{ RelPath = 'Allison Moorer\Down to Believing'; Source = 'default'; Status = 'shipped'; TrackCount = 13; Bytes = 10; Committed = $true },
+                [PSCustomObject]@{ RelPath = 'A\B'; Source = 'default'; Status = 'shipped'; TrackCount = 1; Bytes = 10; Committed = $true }) }
     }
 }
 

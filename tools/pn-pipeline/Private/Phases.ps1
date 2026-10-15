@@ -1988,24 +1988,28 @@ function Invoke-PnHousekeepPhase {
         [Parameter(Mandatory)][object]$Manifest
     )
 
-    # Everything worth keeping has already been copied to FailedDir or shipped.
-    #
-    # This deletes both staging trees -- about 100GB on a full production batch -- with no
-    # loop of its own to report from, so it beats per top-level entry. A watcher that is
-    # deleting is working, and the heartbeat is what stands between "working" and "killed".
-    $left = Remove-PnStagingTrees -Config $Config
+    # NOTHING PENDING IS EVER DELETED. Ship leaves every album shipped or quarantined; one
+    # still pending here is a bug upstream, and Housekeep would otherwise have no reason to
+    # give for deleting it.
+    $pending = @(@($Manifest.Albums) | Where-Object { $_.Status -eq 'pending' })
+    if ($pending.Count -gt 0) {
+        return (New-PnSafetyResult -Manifest $Manifest -Key "count:$($Manifest.BatchId)" -Message (
+            "Batch $($Manifest.BatchId) reached Housekeep with $($pending.Count) album(s) still pending, first " +
+            "'$($pending[0].RelPath)'. Housekeep deletes only albums that shipped or were quarantined, so nothing " +
+            "was deleted. Revive it with: pn-pipeline.ps1 retry -Batch '$($Manifest.BatchId)'"))
+    }
+
+    # 1. EACH ALBUM'S OWN FOLDERS, through the gate (2.53.0). This deleted both trees
+    #    wholesale until 2.53.0; on 2026-10-14 those trees held the only copy of 737 albums
+    #    no batch owned. It beats per album: a watcher that is deleting is working.
+    $left = Remove-PnBatchStaging -Config $Config -Manifest $Manifest
 
     # A PLATINUM NOTES STILL HOLDING A STAGED FILE. Measured 2026-09-29, batch
-    # 2026-09-29T150721: PN hung on one track with its window up, so the process phase
-    # ended reason=stalled with PN 'healthy' and -- by design -- left it running. Collect
-    # copied the album to failed\ (PN shares read), but PN does not share delete, so the
-    # input could not be removed and this phase went systemic every five minutes for ever:
-    # the only kill was the restart before the NEXT handover, which cannot come until this
-    # phase succeeds. By now everything worth keeping has shipped or been copied to
-    # failed\, so nothing PN can still be doing in these trees is wanted. No output-activity
-    # veto and no PnRestartEachBatch opt-out here: either would bring the deadlock back.
+    # 2026-09-29T150721: PN hung on one track with its window up and does not share delete,
+    # so this phase went systemic every five minutes for ever. The batch is over by now, so
+    # nothing PN can still be doing here is wanted.
     if ($left.Count -gt 0 -and (Stop-PnApplicationHoldingStaging -Config $Config -BatchId $Manifest.BatchId -Held $left)) {
-        $left = Remove-PnStagingTrees -Config $Config
+        $left = Remove-PnBatchStaging -Config $Config -Manifest $Manifest
     }
 
     if ($left.Count -gt 0) {
@@ -2019,6 +2023,18 @@ function Invoke-PnHousekeepPhase {
         return (New-PnPhaseResult -Success $false -Outcome 'systemic' -Message (
             "could not empty $dir`: $($left.Count) file(s) left, first '$first'"))
     }
+    Remove-PnEmptyStagingDirs -Config $Config
+
+    # 2. ANYTHING LEFT BELONGS TO NO ALBUM OF THIS BATCH: rule 2's stop, never a delete.
+    $stray = Get-PnOwnershipStop -Config $Config -Manifest $Manifest
+    if ($null -ne $stray) { return (New-PnSafetyResult -Manifest $Manifest -Key $stray.Key -Message $stray.Message) }
+    # NOT @(...): it returns ,$array, and @() would wrap that in a one-element array.
+    $rest = Get-PnStagingLeftover -Config $Config
+    if ($rest.Count -gt 0) {
+        return (New-PnSafetyResult -Manifest $Manifest -Key "strays:$($rest[0])" -Message (
+            "Batch $($Manifest.BatchId)'s albums are cleared, but the staging trees still hold $($rest.Count) item(s) " +
+            "no album of it owns, first '$($rest[0])'. Nothing was deleted. Move them out, then pn-control start."))
+    }
 
     # MAINTENANCE HANGING OFF THIS PHASE, not part of its contract.
     #
@@ -2030,6 +2046,9 @@ function Invoke-PnHousekeepPhase {
     # the case where the sweep itself cannot run at all.
     try { Invoke-PnCondemnedSweep -Config $Config -Manifest $Manifest | Out-Null }
     catch {
+        # A SAFETY STOP IS NOT "the sweep could not run": it is a delete the gate refused,
+        # and it must stop the pipeline (2.53.0).
+        if (Test-PnSafetyError -ErrorRecord $_) { throw }
         Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $Manifest.BatchId `
             -Message "condemned sweep failed: $($_.Exception.Message)"
     }
@@ -2083,6 +2102,14 @@ function Invoke-PnHousekeepPhase {
             -Message "stale counter sweep failed: $($_.Exception.Message)"
     }
 
+    # 3. THE MARKER GOES LAST, once both trees are otherwise empty (spec 3.6). Until here it
+    #    is what lets `adopt` restore this batch if Root is lost.
+    $markerPath = Get-PnStagingMarkerPath -Config $Config
+    if (Test-Path -LiteralPath $markerPath) {
+        Remove-Item -LiteralPath $markerPath -Force -ErrorAction Stop   # safety-allow: the batch marker, after the trees were verified empty
+        Write-PnLog -Config $Config -Level 'INFO' -Event 'housekeep' -Batch $Manifest.BatchId -Message 'removed the batch marker'
+    }
+
     # A retired batch must not leave a progress file behind, or `watch` shows a stale bar
     # from the batch before while the next one is still assembling.
     Clear-PnProgress -Config $Config
@@ -2092,32 +2119,99 @@ function Invoke-PnHousekeepPhase {
     return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'housekeep complete' -Manifest $Manifest)
 }
 
-function Remove-PnStagingTrees {
+function Remove-PnBatchStaging {
     <#
-        Delete everything under both staging trees; return the FILES still there after,
-        as full paths. Directories are not reported: a directory left behind only because
-        a file inside it is held says nothing the file does not.
+        Deletes this batch's staged folders, album by album, each through Remove-PnAlbumFiles
+        with the reason its status earns:
+
+          shipped       input and output: 'Shipped'
+          quarantined   OUTPUT FIRST, 'SuspectOutput', while its input is whole in the inbox --
+                        which clears an album whose copy into failed\ could not save the output
+                        (PN held a file); then input, 'Duplicate' against its failed\ entry, or
+                        '-SourceHolds' for a Pull give-up, which has no entry
+          ceded         input, '-SourceHolds': an uncommitted album's stack still holds it
+          pending       nothing (the caller has already refused)
+
+        DEEPEST FIRST, so an album nested in another album's folder is judged on its own
+        reason before the outer folder's recursive delete could take it.
+
+        Returns the FILES that would not go, as full paths.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable]$Config)
-
-    foreach ($dir in @($Config.PnInputDir, $Config.PnOutputDir)) {
-        Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue |
-            ForEach-Object {
-                Write-PnHeartbeat -Config $Config -Activity 'housekeep'
-                Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Manifest
+    )
+    $batch = [string]$Manifest.BatchId
+    $left  = New-Object System.Collections.Generic.List[string]
+    $order = @(@($Manifest.Albums) | Sort-Object -Descending -Property {
+        (Get-PnStageRelPath -Source (Get-PnAlbumSource -Album $_) -RelPath ([string]$_.RelPath)).Length })
+    foreach ($a in $order) {
+        Write-PnHeartbeat -Config $Config -Activity 'housekeep'
+        $rel  = Get-PnStageRelPath -Source (Get-PnAlbumSource -Album $a) -RelPath ([string]$a.RelPath)
+        $in   = [System.IO.Path]::Combine($Config.PnInputDir, $rel)
+        $out  = [System.IO.Path]::Combine($Config.PnOutputDir, $rel)
+        $name = [string]$a.RelPath
+        $done = New-Object System.Collections.ArrayList
+        switch ([string]$a.Status) {
+            'shipped' {
+                [void]$done.Add(@{ Path = $out; R = (Remove-PnAlbumFiles -Config $Config -Reason 'Shipped' -Path $out -Album $a -Batch $batch -Name $name) })
+                [void]$done.Add(@{ Path = $in;  R = (Remove-PnAlbumFiles -Config $Config -Reason 'Shipped' -Path $in  -Album $a -Batch $batch -Name $name) })
             }
-    }
-
-    $left = New-Object System.Collections.Generic.List[string]
-    foreach ($dir in @($Config.PnInputDir, $Config.PnOutputDir)) {
-        $all = @(Get-ChildItem -LiteralPath $dir -Force -Recurse -ErrorAction SilentlyContinue)
-        $files = @($all | Where-Object { -not $_.PSIsContainer })
-        # An empty directory that would not go is still a tree that is not empty.
-        if ($files.Count -eq 0 -and $all.Count -gt 0) { $files = $all }
-        foreach ($f in $files) { $left.Add([string]$f.FullName) }
+            'quarantined' {
+                [void]$done.Add(@{ Path = $out; R = (Remove-PnAlbumFiles -Config $Config -Reason 'SuspectOutput' -Path $out -Album $a -Batch $batch -Name $name) })
+                $entryIn = [System.IO.Path]::Combine([System.IO.Path]::Combine([System.IO.Path]::Combine($Config.FailedDir, $batch), $rel), 'input')
+                if (Test-Path -LiteralPath $entryIn) {
+                    [void]$done.Add(@{ Path = $in; R = (Remove-PnAlbumFiles -Config $Config -Reason 'Duplicate' -Path $in -KeptPath $entryIn -Album $a -Batch $batch -Name $name) })
+                }
+                else {
+                    [void]$done.Add(@{ Path = $in; R = (Remove-PnAlbumFiles -Config $Config -Reason 'Duplicate' -SourceHolds -Path $in -Album $a -Batch $batch -Name $name) })
+                }
+            }
+            'ceded' {
+                [void]$done.Add(@{ Path = $in; R = (Remove-PnAlbumFiles -Config $Config -Reason 'Duplicate' -SourceHolds -Path $in -Album $a -Batch $batch -Name $name) })
+            }
+            default { }
+        }
+        foreach ($d in $done) {
+            if ($d.R.Removed) { continue }
+            $files = @(Get-ChildItem -LiteralPath $d.Path -File -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+            if ($files.Count -eq 0) { $files = @($d.Path) }
+            foreach ($f in $files) { $left.Add([string]$f) }
+        }
     }
     return ,$left.ToArray()
+}
+
+function Remove-PnEmptyStagingDirs {
+    <# Every EMPTY folder under both staging trees, deepest first. Never the roots. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+    foreach ($root in @([string]$Config.PnInputDir, [string]$Config.PnOutputDir)) {
+        if (-not [System.IO.Directory]::Exists($root)) { continue }
+        $dirs = @(Get-ChildItem -LiteralPath $root -Directory -Recurse -Force -ErrorAction SilentlyContinue |
+                  Sort-Object -Descending -Property { $_.FullName.Length })
+        foreach ($d in $dirs) {
+            try { [System.IO.Directory]::Delete($d.FullName, $false) } catch { }   # safety-allow: empty folders only; a non-recursive delete refuses one that is not
+        }
+    }
+}
+
+function Get-PnStagingLeftover {
+    <# Everything still under both staging trees apart from the batch marker: files, or folders when no file is left. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $marker = [System.IO.Path]::GetFullPath((Get-PnStagingMarkerPath -Config $Config))
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($root in @([string]$Config.PnInputDir, [string]$Config.PnOutputDir)) {
+        if (-not [System.IO.Directory]::Exists($root)) { continue }
+        $all = @(Get-ChildItem -LiteralPath $root -Force -Recurse -ErrorAction SilentlyContinue |
+                 Where-Object { -not $_.FullName.Equals($marker, [StringComparison]::OrdinalIgnoreCase) })
+        $files = @($all | Where-Object { -not $_.PSIsContainer })
+        if ($files.Count -eq 0) { $files = $all }
+        foreach ($f in $files) { $out.Add([string]$f.FullName) }
+    }
+    return ,$out.ToArray()
 }
 
 function Move-PnAlbumToFailed {
