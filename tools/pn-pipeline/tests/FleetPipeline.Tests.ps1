@@ -123,7 +123,7 @@ Describe 'A two-source batch reaches the destination' {
 
     It 'empties both staging trees' {
         # Housekeep must reach into the source-scoped subdirectories too, or the next
-        # batch's Stage quarantines the lot as orphaned output.
+        # batch's gate stops on it as files no batch owns.
         $null = Invoke-FleetCycle -Config $script:Cfg
         @(Get-ChildItem -LiteralPath $script:Cfg.PnInputDir  -Recurse -Force).Count | Should -Be 0
         @(Get-ChildItem -LiteralPath $script:Cfg.PnOutputDir -Recurse -Force).Count | Should -Be 0

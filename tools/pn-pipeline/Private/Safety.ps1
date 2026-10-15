@@ -180,8 +180,9 @@ function Invoke-PnSafetyCheck {
         THE GATE. Before Assemble and before every phase. $null means go; a 'safety' result
         means hold, and the caller records it (Set-PnSafetyStop) and exits.
 
-        THE BRAKE HAS HYSTERESIS: while a 'brake:' stop is in force it holds until every
-        volume has floor + 5 GB free; otherwise it holds below the floor.
+          1. the disk brake. While a 'brake:' stop is in force it holds until every volume has
+             floor + 5 GB free; otherwise it holds below the floor.
+          2. the staging trees (rule 2): nothing the active batch does not own.
 
         A check that passes clears a stop the gate itself raised (brake:, strays:,
         manifest-missing:), which is what sends "Cleared, resuming".
@@ -200,6 +201,11 @@ function Invoke-PnSafetyCheck {
     $brakeOn = if ($braking) { -not $b.Released } else { $b.Below }
     if ($b.Enabled -and $brakeOn) {
         return (New-PnSafetyResult -Key "brake:$($b.Volume)" -Message (Format-PnBrakeMessage -State $b) -Manifest $Manifest)
+    }
+
+    $o = Get-PnOwnershipStop -Config $Config -Manifest $Manifest
+    if ($null -ne $o) {
+        return (New-PnSafetyResult -Key $o.Key -Message $o.Message -Manifest $Manifest)
     }
 
     $null = Clear-PnSafetyStop -Config $Config -Prefix $script:PnGateKeyPrefixes -Batch $batch

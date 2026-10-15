@@ -146,39 +146,6 @@ Describe 'Pipeline phases' {
         Test-Path (Join-Path $script:completed 'Artist') | Should -BeTrue
     }
 
-    It 'refuses to stage when the output folder is dirty and quarantines the orphan' {
-        'junk' | Set-Content (Join-Path $script:cfg.PnOutputDir 'stray_pn.mp3')
-        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
-            param($c)
-            Mock Invoke-RestMethod { }
-            $t = New-PnTransfer -Config $c -Kind 'Local'
-            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
-            Invoke-PnStagePhase -Config $c -Manifest $a.Manifest
-        }
-        $r.Success | Should -BeTrue      # recovered, not fatal
-        (Get-ChildItem $script:cfg.PnOutputDir -File).Count | Should -Be 0
-        (Get-ChildItem $script:cfg.FailedDir -Recurse -Filter 'stray_pn.mp3').Count | Should -Be 1
-    }
-
-    It 'names the album directories an orphan holds, since nothing else ever will' {
-        # orphaned-output-* has no album identity and the next sweep deletes it. Before
-        # 2.49.1 neither log line said what was inside, so nothing did once it was gone.
-        $d = Join-Path $script:cfg.PnOutputDir 'Old Artist\Old Album'
-        New-Item -ItemType Directory -Path $d -Force | Out-Null
-        'junk' | Set-Content (Join-Path $d '01_pn.mp3')
-        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
-            param($c)
-            Mock Invoke-RestMethod { }
-            $t = New-PnTransfer -Config $c -Kind 'Local'
-            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
-            Invoke-PnStagePhase -Config $c -Manifest $a.Manifest | Out-Null
-        }
-        $lines = @(Get-ChildItem $script:cfg.LogDir -Filter 'pipeline-*.log' |
-                   ForEach-Object { Get-Content -LiteralPath $_.FullName } |
-                   Where-Object { $_ -match 'orphaned output moved to' })
-        $lines[-1] | Should -Match ([regex]::Escape("it holds 'Old Artist\Old Album'"))
-    }
-
     It 'collects complete albums and leaves their artwork behind' {
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)

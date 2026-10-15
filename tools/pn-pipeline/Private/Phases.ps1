@@ -912,24 +912,10 @@ function Invoke-PnStagePhase {
         [Parameter(Mandatory)][object]$Manifest
     )
 
-    $stray = @(Get-ChildItem -LiteralPath $Config.PnOutputDir -Force -ErrorAction SilentlyContinue)
-    if ($stray.Count -gt 0) {
-        # A previous batch died before Housekeep. Never merge it into this one.
-        $dest = [System.IO.Path]::Combine($Config.FailedDir, ("orphaned-output-{0}" -f (Get-Date).ToString('yyyyMMdd-HHmmss')))
-        New-Item -ItemType Directory -Path $dest -Force | Out-Null
-        foreach ($item in $stray) {
-            Write-PnHeartbeat -Config $Config -Activity 'stage'
-            Move-Item -LiteralPath $item.FullName -Destination ([System.IO.Path]::Combine($dest, $item.Name)) -Force
-        }
-        # Naming what it held matters because the directory has no album identity and the
-        # next condemned sweep deletes it; after that, this line is all that says what was
-        # in it.
-        $held = Get-PnOrphanedAlbumList -Path $dest
-        $what = if ($held) { "; it holds $held" } else { '' }
-        Add-PnPendingAlert -Config $Config -Message "Orphaned output quarantined to $dest$what"
-        Write-PnLog -Config $Config -Level 'WARN' -Event 'stage' -Batch $Manifest.BatchId `
-            -Message "orphaned output moved to $dest$what"
-    }
+    # NO STRAY IS MOVED HERE ANY MORE (2.53.0). This used to move a non-empty outbox to
+    # failed\orphaned-output-*, which on 2026-10-14 was a lost batch's only masters, and the
+    # condemned sweep then deleted them. The gate before this phase (Invoke-PnSafetyCheck)
+    # stops on anything the batch does not own, and names it.
 
     # SAY IT NOW, not after an hour of Platinum Notes on an album that cannot finish.
     #
