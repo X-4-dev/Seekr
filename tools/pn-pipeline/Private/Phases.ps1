@@ -1143,6 +1143,26 @@ function Invoke-PnProcessPhase {
         return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message $result.Reason)
     }
 
+    # THE BRAKE MARKS THE BATCH (2.53.0, spec 3.3 step 6): Collect charges no album of it.
+    # Read from the record as well as the result, because a watcher killed mid-pause leaves
+    # only the record.
+    if (-not ($Manifest.PSObject.Properties['BrakeFired'] -and [bool]$Manifest.BrakeFired) -and
+        (Test-PnBatchBrakeFired -Config $Config -Manifest $Manifest)) {
+        Add-PnManifestProperty -Manifest $Manifest -Name 'BrakeFired' -Value $true
+        Save-PnManifest -Config $Config -Manifest $Manifest
+    }
+    if ([string]$result.Reason -eq 'brake-killed') {
+        return (New-PnSafetyResult -Manifest $Manifest -Key "brake:$($result.Volume)" -Message (
+            "The disk brake fired on $($result.Volume) during batch $($Manifest.BatchId) and Platinum Notes would not pause, " +
+            "so it was closed. Nothing was moved or charged. The batch is handed over again once there is space; Platinum " +
+            "Notes skips what it already mastered."))
+    }
+    if ([string]$result.Reason -eq 'brake-resume-failed') {
+        return (New-PnSafetyResult -Manifest $Manifest -Key "brake-resume:$($Manifest.BatchId)" -Message (
+            "Space recovered on $($result.Volume), but the START click that resumes Platinum Notes failed three times. " +
+            "Platinum Notes is still paused with the batch's queue. Check the console session, then pn-control start."))
+    }
+
     # RULE 4 (2.53.0): PLATINUM NOTES WROTE OUTPUTS NOBODY HANDED IT. Either files no batch
     # owns reached the inbox, or an album holds a format PN reads that the pipeline does not
     # count as audio. PN is closed: left running it would master every stray onto the disk

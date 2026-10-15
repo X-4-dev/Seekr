@@ -16,6 +16,12 @@
         the set stable; an output whose key is not expected returns 'unexpected' at once.
         A count reached 1371 on a lost batch's strays on 2026-10-14 and called it complete.
         -ExpectedCount remains for callers that cannot name the outputs.
+
+        THE DISK BRAKE (2.53.0, spec 3.3). With -Brake, every poll asks Check. Below the floor
+        PN is paused (Invoke-PnBrakePause) and the wait goes on PAUSED: it heartbeats, keeps the
+        stop's hourly reminder going (Hold), and its stall and ceiling clocks stop -- a pause is
+        not a stall and does not spend PnBatchCeilingHours. At floor + 5 GB it clicks START
+        again (Release). Every output already present completes the batch even while paused.
     #>
     [CmdletBinding()]
     param(
@@ -30,7 +36,14 @@
         # look exactly like a hung watcher to anything watching the heartbeat.
         [scriptblock]$OnPoll,
         [string[]]$ExpectedKeys = $null,
-        [string]$OutputRoot = ''
+        [string]$OutputRoot = '',
+        # @{ Check; Click; Kill; Record; Hold; Release; Log }, all plain scriptblocks or
+        # closures that call nothing module-private. $null: no brake.
+        [hashtable]$Brake = $null,
+        # The brake paused PN before this watcher started (ProcessBatch decides).
+        [switch]$StartPaused,
+        # After a pause click, a NEW output name within this window means PN did not pause.
+        [int]$BrakeVerifySeconds = 120
     )
     if ($null -eq $ExpectedKeys -and $ExpectedCount -lt 0) { throw 'Wait-PnOutput needs -ExpectedKeys or -ExpectedCount.' }
     $expected   = $null
@@ -47,6 +60,10 @@
     $lastProgress  = $start
     $lastSignature = ''
     $stableSince   = $null
+    $paused        = [bool]$StartPaused
+    $pausedSince   = $null
+    if ($paused) { $pausedSince = $start }
+    $resumeFails   = 0
 
     $polls = 0
     while ($true) {
@@ -94,6 +111,49 @@
             $allPresent = ($files.Count -ge $ExpectedCount)
         }
 
+        if ($null -ne $Brake) {
+            $bs = & $Brake.Check
+            if (-not $paused -and [bool]$bs.Below) {
+                $how = Invoke-PnBrakePause -Brake $Brake -State $bs -ListFiles $ListFiles -GetNow $GetNow `
+                           -OnPoll $OnPoll -VerifySeconds $BrakeVerifySeconds
+                if ($how -eq 'killed') {
+                    return [PSCustomObject]@{ Completed = $false; Reason = 'brake-killed'; Volume = [string]$bs.Volume }
+                }
+                $paused      = $true
+                $pausedSince = & $GetNow
+                continue
+            }
+            if ($paused -and [bool]$bs.Released) {
+                $clicked = $true
+                try { & $Brake.Click }
+                catch {
+                    $clicked = $false
+                    $resumeFails++
+                    & $Brake.Log 'WARN' ("the resume click failed ($resumeFails of 3): $($_.Exception.Message); " +
+                                         'the brake stays on and the next poll tries again')
+                    if ($resumeFails -ge 3) {
+                        return [PSCustomObject]@{ Completed = $false; Reason = 'brake-resume-failed'; Volume = [string]$bs.Volume }
+                    }
+                }
+                if ($clicked) {
+                    $resumed = & $GetNow
+                    # THE CLOCKS PICK UP WHERE THEY STOPPED: the pause is taken out of both.
+                    $start        = $start + ($resumed - $pausedSince)
+                    $lastProgress = $resumed
+                    $stableSince  = $null
+                    $paused       = $false
+                    $pausedSince  = $null
+                    $resumeFails  = 0
+                    & $Brake.Record $false $bs
+                    & $Brake.Release
+                    & $Brake.Log 'INFO' ("space recovered ({0} has {1:n1}GB free): clicked START; Platinum Notes resumes its queue" -f
+                                         $bs.Volume, ([double]$bs.FreeBytes / 1GB))
+                    continue
+                }
+            }
+            elseif ($paused) { & $Brake.Hold $bs }
+        }
+
         if ($allPresent) {
             if ($SettleSeconds -le 0) {
                 return [PSCustomObject]@{ Completed = $true; Reason = 'complete' }
@@ -104,14 +164,80 @@
             # Every file is present but at least one is still growing. That is not a
             # stall, so fall through to the ceiling check only.
         }
-        elseif (($now - $lastProgress).TotalSeconds -ge $StallTimeoutSeconds) {
+        elseif (-not $paused -and ($now - $lastProgress).TotalSeconds -ge $StallTimeoutSeconds) {
             return [PSCustomObject]@{ Completed = $false; Reason = 'stalled' }
         }
 
+        # PAUSED BY THE BRAKE: no stall and no ceiling while it holds Platinum Notes.
+        if ($paused) { continue }
         if (($now - $start).TotalMinutes -ge $CeilingMinutes) {
             return [PSCustomObject]@{ Completed = $false; Reason = 'ceiling' }
         }
     }
+}
+
+function Invoke-PnBrakePause {
+    <#
+        Pauses Platinum Notes for the disk brake and proves it paused (spec 3.3 steps 1-3).
+
+        START IS A TOGGLE: a click that pauses a running PN would RESUME a paused one, so a
+        second click is made only on evidence the first did not take.
+
+        THE EVIDENCE IS A NEW OUTPUT NAME, NOT GROWTH. A paused PN finishes the track in
+        flight, so a file still growing is expected; a name that did not exist at the click
+        means PN went on to the next track.
+
+        A click that throws twice, or two clicks PN ignores, and PN is CLOSED: protecting the
+        disk outranks keeping its queue. The batch is handed over again once there is space,
+        and PN skips every track whose output exists.
+
+        Returns 'paused' or 'killed'.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Brake,
+        [Parameter(Mandatory)][object]$State,
+        [Parameter(Mandatory)][scriptblock]$ListFiles,
+        [Parameter(Mandatory)][scriptblock]$GetNow,
+        [scriptblock]$OnPoll,
+        [int]$VerifySeconds = 120
+    )
+    # RECORDED FIRST: a watcher killed between the click and the record would restart into
+    # a paused PN it knew nothing about, and hand the batch over on top of it.
+    & $Brake.Record $true $State
+    & $Brake.Hold $State
+    & $Brake.Log 'WARN' ("disk brake: {0} has {1:n1}GB free; clicking START to pause Platinum Notes with its queue intact" -f
+                         $State.Volume, ([double]$State.FreeBytes / 1GB))
+    $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($f in @(& $ListFiles)) { [void]$names.Add([string]$f.Name) }
+
+    # $pauseClick, not $attempt: Wait-PnProcessingStarted's loop is `foreach ($attempt in 1..2)`
+    # too, and a mutation anchor must match exactly one line in this file.
+    foreach ($pauseClick in 1..2) {
+        try { & $Brake.Click }
+        catch {
+            & $Brake.Log 'WARN' "pause click $pauseClick of 2 failed: $($_.Exception.Message)"
+            continue
+        }
+        $t0    = & $GetNow
+        $moved = ''
+        while (-not $moved -and ((& $GetNow) - $t0).TotalSeconds -lt $VerifySeconds) {
+            if ($OnPoll) { try { & $OnPoll } catch { } }
+            foreach ($f in @(& $ListFiles)) {
+                if (-not $names.Contains([string]$f.Name)) { $moved = [string]$f.Name; break }
+            }
+        }
+        if (-not $moved) {
+            & $Brake.Log 'INFO' "Platinum Notes paused: no new output for ${VerifySeconds}s after pause click $pauseClick"
+            return 'paused'
+        }
+        & $Brake.Log 'WARN' "Platinum Notes started '$moved' after pause click $pauseClick, so it did not pause"
+        foreach ($f in @(& $ListFiles)) { [void]$names.Add([string]$f.Name) }
+    }
+    & $Brake.Log 'ERROR' ('Platinum Notes would not pause; closing it. Protecting the disk outranks keeping its queue: ' +
+                         'the batch is handed over again once space recovers, and PN skips what it already mastered')
+    $null = & $Brake.Kill
+    return 'killed'
 }
 
 function ConvertTo-PnOutputKey {
@@ -493,63 +619,120 @@ function New-PnRealWorker {
         # Notes has run against this staging tree before.
         $preExisting = [int](& $countOut)
 
-        try {
-            # BEFORE THE LAUNCH DECISION, not after: a Platinum Notes left running from an
-            # earlier batch will not enqueue a path it has already been given, and the
-            # pipeline stages to deterministic paths. See Reset-PnApplicationQueue for the
-            # four batches that measured it. Vetoed by fresh output, and never fatal.
-            Reset-PnApplicationQueue -Config $this.Config | Out-Null
-            Start-PnApplication -Config $this.Config
+        # RESTARTED WHILE THE BRAKE HELD PLATINUM NOTES PAUSED (2.53.0, spec 3.3 step 7). PN is
+        # paused with this batch's queue in it: restarting it (Reset-PnApplicationQueue) would
+        # lose the queue, and handing over again would enqueue on top of it. Wait paused instead.
+        # A PN that is gone has no queue left to keep, so that is an ordinary handover.
+        $resumePaused = $false
+        if (-not [string]::IsNullOrWhiteSpace($BatchId)) {
+            $rec = Get-PnBrakeRecord -Config $this.Config
+            if ($null -ne $rec -and [bool]$rec.Paused -and [string]$rec.BatchId -eq $BatchId) {
+                if ((Get-PnApplicationState).State -ne 'absent') {
+                    $resumePaused = $true
+                    Write-PnLog -Config $this.Config -Level 'INFO' -Event 'process' -Batch $BatchId -Message (
+                        'the disk brake paused Platinum Notes before this watcher started: waiting for space, without restarting it or handing over again')
+                }
+                else {
+                    Set-PnBrakeRecord -Config $this.Config -BatchId $BatchId -Paused $false -Volume ([string]$rec.Volume) -FreeBytes ([long]$rec.FreeBytes)
+                    Write-PnLog -Config $this.Config -Level 'WARN' -Event 'process' -Batch $BatchId -Message (
+                        'the disk brake had paused Platinum Notes, but it is no longer running: handing the batch over again')
+                }
+            }
+        }
 
-            # ADD FOLDER on the staging ROOT, not the individual files: this is what
-            # gives PN an input tree to mirror. AudioPaths is still the expected-count
-            # source, because it is the manifest's view of what should come back.
-            Invoke-PnAddFolder -Path $InputRoot -Config $this.Config
-            Start-Sleep -Seconds 2
+        if (-not $resumePaused) {
+            try {
+                # BEFORE THE LAUNCH DECISION, not after: a Platinum Notes left running from an
+                # earlier batch will not enqueue a path it has already been given, and the
+                # pipeline stages to deterministic paths. See Reset-PnApplicationQueue for the
+                # four batches that measured it. Vetoed by fresh output, and never fatal.
+                Reset-PnApplicationQueue -Config $this.Config | Out-Null
+                Start-PnApplication -Config $this.Config
+
+                # ADD FOLDER on the staging ROOT, not the individual files: this is what
+                # gives PN an input tree to mirror. AudioPaths is still the expected-count
+                # source, because it is the manifest's view of what should come back.
+                Invoke-PnAddFolder -Path $InputRoot -Config $this.Config
+                Start-Sleep -Seconds 2
+                Invoke-PnStartButton -Config $this.Config
+            }
+            catch {
+                # Nothing was enqueued: the handover itself failed.
+                return [PSCustomObject]@{ Success = $false; Started = $false; Reason = "pn control failed: $($_.Exception.Message)" }
+            }
+
+            # A plain scriptblock resolves $cfgForClick up the call stack, as $cfgForBeat does below.
+            $cfgForClick = $this.Config
+            $started = Wait-PnProcessingStarted -CountOutputs $countOut -FirstOutputTimeoutSeconds 180 -Retry {
+                Invoke-PnStartButton -Config $cfgForClick
+            }
+            if (-not $started.Started -and $preExisting -eq 0) {
+                # Nothing at all appeared, twice. That is a control failure, not a batch of
+                # bad albums, so it must not be allowed to quarantine the whole batch.
+                return [PSCustomObject]@{ Success = $false; Started = $false; Reason = 'processing never started' }
+            }
+
+            # ON A RESUME, THE GATE'S NEGATIVE IS NOT EVIDENCE, and treating it as evidence is
+            # what locked the pipeline on 2026-09-06.
+            #
+            # The gate's signal is "the recursive count of outputs went UP". Platinum Notes
+            # skips a track whose output is already on disk, so a batch that crashed at 2307
+            # of 2485 produces no NEW file for the 2307 -- and the gate reported "processing
+            # never started" about a Platinum Notes that was running, responding and healthy.
+            # The phase then held the batch at 'staged' and re-drove PN from scratch every
+            # five minutes, for ever.
+            #
+            # The gate still RUNS on a resume: its -Retry re-clicks START, which is the whole
+            # reason it exists and is worth keeping. Only its negative stops being fatal.
+            # Wait-PnOutput is the right instrument from here -- it watches the output set for
+            # CHANGE rather than for growth from zero, so it reports 'stalled' within
+            # StallTimeoutSeconds if Platinum Notes really is doing nothing, and Collect then
+            # ships what completed and quarantines the rest. That is the same landing the
+            # ordinary mid-batch crash already had.
+            # Write-PnLog, not Write-Warning: the watcher runs -WindowStyle Hidden with no
+            # redirection, so a warning stream goes to a stderr nothing reads. This is the
+            # line that explains why a resumed batch behaves differently from a fresh one,
+            # and it must survive to the log.
+            if (-not $started.Started) {
+                Write-PnLog -Config $this.Config -Level 'WARN' -Event 'process' `
+                    -Message ("no new output within the start window, but $preExisting output(s) from an " +
+                              "earlier attempt are already present: this is a resume, so waiting on the " +
+                              "output set rather than giving up")
+            }
+        }
+
+        # THE DISK BRAKE (2.53.0, spec 3.3). PLAIN scriptblocks, resolving $cfgForBrake and
+        # $batchForBrake up the call stack -- never .GetNewClosure(), which would hide every
+        # module-private function they call (the warning on $cfgForBeat below).
+        $cfgForBrake   = $this.Config
+        $batchForBrake = $BatchId
+        $brake = $null
+        if (-not [string]::IsNullOrWhiteSpace($BatchId) -and (Get-PnDiskBrakeFloorBytes -Config $this.Config) -gt 0) {
+            $brake = @{
+                Check   = { Get-PnBrakeState -Config $cfgForBrake }
+                Click   = { Invoke-PnStartButton -Config $cfgForBrake }
+                Kill    = { Stop-PnApplicationNow -Config $cfgForBrake -BatchId $batchForBrake -Why 'the disk brake could not pause it' }
+                Record  = { param($Paused, $State)
+                            Set-PnBrakeRecord -Config $cfgForBrake -BatchId $batchForBrake -Paused ([bool]$Paused) `
+                                -Volume ([string]$State.Volume) -FreeBytes ([long]$State.FreeBytes) }
+                Hold    = { param($State)
+                            $null = Set-PnSafetyStop -Config $cfgForBrake -Key "brake:$($State.Volume)" -Batch $batchForBrake -Quiet `
+                                        -Message ('Platinum Notes is paused mid-batch. ' + (Format-PnBrakeMessage -State $State))
+                            Send-PnCoalescedAlerts -Config $cfgForBrake }
+                Release = { $null = Clear-PnSafetyStop -Config $cfgForBrake -Prefix @('brake:') -Batch $batchForBrake
+                            Send-PnCoalescedAlerts -Config $cfgForBrake }
+                Log     = { param($Level, $Message)
+                            Write-PnLog -Config $cfgForBrake -Level $Level -Event 'brake' -Batch $batchForBrake -Message $Message }
+            }
+        }
+        elseif ($resumePaused) {
+            # Paused by a brake that has since been turned off (DiskBrakeGB = 0): nothing will
+            # ever release it, so resume it now.
             Invoke-PnStartButton -Config $this.Config
-        }
-        catch {
-            # Nothing was enqueued: the handover itself failed.
-            return [PSCustomObject]@{ Success = $false; Started = $false; Reason = "pn control failed: $($_.Exception.Message)" }
-        }
-
-        # A plain scriptblock resolves $cfgForClick up the call stack, as $cfgForBeat does below.
-        $cfgForClick = $this.Config
-        $started = Wait-PnProcessingStarted -CountOutputs $countOut -FirstOutputTimeoutSeconds 180 -Retry {
-            Invoke-PnStartButton -Config $cfgForClick
-        }
-        if (-not $started.Started -and $preExisting -eq 0) {
-            # Nothing at all appeared, twice. That is a control failure, not a batch of
-            # bad albums, so it must not be allowed to quarantine the whole batch.
-            return [PSCustomObject]@{ Success = $false; Started = $false; Reason = 'processing never started' }
-        }
-
-        # ON A RESUME, THE GATE'S NEGATIVE IS NOT EVIDENCE, and treating it as evidence is
-        # what locked the pipeline on 2026-09-06.
-        #
-        # The gate's signal is "the recursive count of outputs went UP". Platinum Notes
-        # skips a track whose output is already on disk, so a batch that crashed at 2307
-        # of 2485 produces no NEW file for the 2307 -- and the gate reported "processing
-        # never started" about a Platinum Notes that was running, responding and healthy.
-        # The phase then held the batch at 'staged' and re-drove PN from scratch every
-        # five minutes, for ever.
-        #
-        # The gate still RUNS on a resume: its -Retry re-clicks START, which is the whole
-        # reason it exists and is worth keeping. Only its negative stops being fatal.
-        # Wait-PnOutput is the right instrument from here -- it watches the output set for
-        # CHANGE rather than for growth from zero, so it reports 'stalled' within
-        # StallTimeoutSeconds if Platinum Notes really is doing nothing, and Collect then
-        # ships what completed and quarantines the rest. That is the same landing the
-        # ordinary mid-batch crash already had.
-        # Write-PnLog, not Write-Warning: the watcher runs -WindowStyle Hidden with no
-        # redirection, so a warning stream goes to a stderr nothing reads. This is the
-        # line that explains why a resumed batch behaves differently from a fresh one,
-        # and it must survive to the log.
-        if (-not $started.Started) {
-            Write-PnLog -Config $this.Config -Level 'WARN' -Event 'process' `
-                -Message ("no new output within the start window, but $preExisting output(s) from an " +
-                          "earlier attempt are already present: this is a resume, so waiting on the " +
-                          "output set rather than giving up")
+            Set-PnBrakeRecord -Config $this.Config -BatchId $BatchId -Paused $false
+            Write-PnLog -Config $this.Config -Level 'WARN' -Event 'process' -Batch $BatchId -Message (
+                'Platinum Notes was paused by the disk brake, which is now off: clicked START to resume it')
+            $resumePaused = $false
         }
 
         # A PLAIN scriptblock for -OnPoll, NOT .GetNewClosure(), and this is not a style
@@ -573,6 +756,8 @@ function New-PnRealWorker {
             -CeilingMinutes      ([int]$this.Config.PnBatchCeilingHours * 60) `
             -GetNow              { Get-Date } `
             -OnPoll              { Write-PnHeartbeat -Config $cfgForBeat -Activity 'process' } `
+            -Brake               $brake `
+            -StartPaused:$resumePaused `
             -ListFiles           {
                 Start-Sleep -Seconds 5
                 # Recursive: PN mirrors the input tree, so outputs sit under <relpath>.
@@ -582,6 +767,9 @@ function New-PnRealWorker {
         if ($result.Reason -eq 'unexpected') {
             return [PSCustomObject]@{ Success = $false; Started = $true; Reason = 'unexpected outputs'
                                       Unexpected = @($result.Unexpected); UnexpectedCount = [int]$result.UnexpectedCount }
+        }
+        if ($result.Reason -eq 'brake-killed' -or $result.Reason -eq 'brake-resume-failed') {
+            return [PSCustomObject]@{ Success = $false; Started = $true; Reason = [string]$result.Reason; Volume = [string]$result.Volume }
         }
 
         if ($result.Completed) {

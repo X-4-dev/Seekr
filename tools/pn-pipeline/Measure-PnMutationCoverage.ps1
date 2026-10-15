@@ -1258,8 +1258,8 @@ $mutations = @(
     # The defect these watch destroyed two healthy albums and then spent 1 h 46 min on a
     # handover ladder, across four measured real batches. See tests\PnQueueReset.Tests.ps1.
     @{ F=$PWK; N='queue: the handover does not reset a queue that already holds these paths'
-       From='            Reset-PnApplicationQueue -Config $this.Config | Out-Null'
-       To  ='            $null = $this.Config'; Tests=$tQueue }
+       From='                Reset-PnApplicationQueue -Config $this.Config | Out-Null'
+       To  ='                $null = $this.Config'; Tests=$tQueue }
     @{ F=$PWK; N='queue: the reset kills a Platinum Notes that is still writing output'
        From='    if (Test-PnOutputActivity -Config $Config -WithinSeconds $window -Now (Get-Date)) {'
        To  ='    if ($false) {'; Tests=$tQueue }
