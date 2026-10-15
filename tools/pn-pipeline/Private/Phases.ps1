@@ -1,7 +1,9 @@
 function New-PnPhaseResult {
     param(
         [Parameter(Mandatory)][bool]$Success,
-        [Parameter(Mandatory)][ValidateSet('ok','idle','transient','terminal','systemic')][string]$Outcome,
+        # 'safety' (2.53.0): the gate held the batch. Handled like 'systemic' -- the watcher
+        # exits -- but the gate's own stop state does the alerting. See Private/Safety.ps1.
+        [Parameter(Mandatory)][ValidateSet('ok','idle','transient','terminal','systemic','safety')][string]$Outcome,
         [Parameter(Mandatory)][string]$Message,
         [object]$Manifest = $null,
         # WHY, as a stable key the watcher compares between ticks. The Message can carry

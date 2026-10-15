@@ -166,6 +166,17 @@ function Invoke-PnBatchCycle {
             # five times is not recovering, and looping on it forever would be the silent
             # stall this fix exists to remove, only slower. Exhaustion returns 'systemic',
             # the one outcome the watcher's loop actually stops on -- loudly, with an alert.
+
+            # A SAFETY STOP IS NOT A FAULT (2.53.0). The gate threw it on purpose -- a delete
+            # whose precondition failed, the disk brake before a copy -- and nothing was
+            # touched. It is not counted and never abandons the batch: the watcher exits, and
+            # every restart asks the gate again.
+            $safety = ConvertFrom-PnSafetyError -ErrorRecord $_
+            if ($null -ne $safety) {
+                $null = Set-PnSafetyStop -Config $Config -Key $safety.Key -Message $safety.Message -Batch $Manifest.BatchId
+                return [PSCustomObject]@{ Success = $false; Outcome = 'safety'; Message = $safety.Message }
+            }
+
             $where = ''
             if ($_.InvocationInfo -and $_.InvocationInfo.ScriptName) {
                 $where = " at $([System.IO.Path]::GetFileName($_.InvocationInfo.ScriptName)):$($_.InvocationInfo.ScriptLineNumber)"
@@ -219,6 +230,10 @@ function Invoke-PnBatchCycle {
             # -- an empty output tree, an unknown phase -- and the batch is very likely
             # fine once the environment is. Abandoning on it would throw away good work
             # for an outage.
+            if ($r.Outcome -eq 'safety') {
+                $null = Set-PnSafetyStop -Config $Config -Key ([string]$r.Key) -Message $r.Message -Batch $Manifest.BatchId
+                return [PSCustomObject]@{ Success = $false; Outcome = 'safety'; Message = $r.Message }
+            }
             if ($r.Outcome -eq 'terminal') {
                 Set-PnManifestAbandoned -Config $Config -Manifest $Manifest -Reason $r.Message
                 # No backticks in this string: a backtick is PowerShell's escape character
@@ -233,6 +248,9 @@ function Invoke-PnBatchCycle {
 
         # The phase came back on its own terms, so any fault it survived earlier is spent.
         Clear-PnAttempt -Config $Config -Key "$($Manifest.BatchId)|$activity" -Kind 'fault'
+        # A stop raised INSIDE a phase (count:, delete:, brake-short:, brake-resume:) is over
+        # once a phase completes on its own terms. The gate clears its own keys itself.
+        $null = Clear-PnSafetyStop -Config $Config -Prefix $script:PnPhaseKeyPrefixes -Batch $Manifest.BatchId
     }
 
     return [PSCustomObject]@{ Success = $true; Outcome = 'ok'; Message = "batch $($Manifest.BatchId) complete" }
@@ -532,6 +550,14 @@ function Start-PnPipeline {
                     # ZERO when its Pull ends -- a commit moves each slot out of the claim, and the
                     # claim directory goes with the Pull's cleanup -- so while it processes and
                     # ships, this box says plain "nothing to assemble". Claims-only, by choice.
+
+                    # HELD BY THE GATE (2.53.0): strays, a lost batch's files, the disk brake.
+                    # Exit; the watchdog restarts the watcher and the gate decides again then.
+                    if ($a.Outcome -eq 'safety') {
+                        $null = Set-PnSafetyStop -Config $Config -Key ([string]$a.Key) -Message $a.Message
+                        Send-PnCoalescedAlerts -Config $Config
+                        break
+                    }
                     if ($a.Outcome -eq 'idle') {
                         $idleKey = [string]$a.Key
                         if ($lastAssemble -ne 'idle' -or $idleKey -ne $lastIdleKey -or $idleKey.StartsWith('claimed:')) {
@@ -592,6 +618,13 @@ function Start-PnPipeline {
             if (-not $r.Success -and $r.Outcome -eq 'drained') {
                 Write-PnLog -Config $Config -Level 'INFO' -Event 'drain' -Batch $manifest.BatchId `
                     -Message "drained, stopping - $($r.Message); it resumes from there on the next start"
+                Send-PnCoalescedAlerts -Config $Config
+                break
+            }
+
+            # HELD, NOT FAILED (2.53.0). Invoke-PnBatchCycle has recorded the stop and queued
+            # its one alert; the systemic alert below would be a second, every restart.
+            if (-not $r.Success -and $r.Outcome -eq 'safety') {
                 Send-PnCoalescedAlerts -Config $Config
                 break
             }
