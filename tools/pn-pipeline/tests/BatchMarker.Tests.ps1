@@ -89,6 +89,20 @@ Describe 'Save-PnManifest and the marker' {
         (Get-Content -Raw -LiteralPath (Get-MarkerPath $c)) | Should -Match '"BatchId":\s*"LOST"'
     }
 
+    It 'replaces the marker of a batch that is done or abandoned, never one whose manifest is gone' {
+        $c = New-MarkerConfig
+        $r = InModuleScope PnPipeline -Parameters @{ c = $c } {
+            param($c)
+            $old = [PSCustomObject]@{ BatchId = 'OLD'; Phase = 'staged'; CreatedUtc = [datetime]::UtcNow.ToString('o'); Albums = @(); SourceDown = @()
+                                      Abandoned = $true; AbandonedReason = 'x'; Staged = $true }
+            Save-PnManifest -Config $c -Manifest $old          # writes OLD's marker
+            $m = [PSCustomObject]@{ BatchId = 'B1'; Phase = 'staged'; CreatedUtc = [datetime]::UtcNow.ToString('o'); Albums = @(); SourceDown = @(); Staged = $true }
+            Save-PnManifest -Config $c -Manifest $m
+            (Read-PnStagingMarker -Config $c).BatchId
+        }
+        $r | Should -Be 'B1' -Because 'an abandoned batch''s marker protects nothing'
+    }
+
     It 'keeps Staged, BrakeFired and BrakeRedoneUtc across a save' {
         $c = New-MarkerConfig
         $r = InModuleScope PnPipeline -Parameters @{ c = $c; m = (New-MarkerManifest -Phase 'processed') } {

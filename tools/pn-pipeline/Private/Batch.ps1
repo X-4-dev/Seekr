@@ -932,8 +932,33 @@ function Save-PnStagingMarker {
         $hit = [regex]::Match([string]$head, '"BatchId"\s*:\s*"([^"]*)"')
         if ($hit.Success) { $existing = $hit.Groups[1].Value } else { return }
     }
+    # A STALE MARKER IS NOT EVIDENCE. One naming a batch whose manifest is still in Root and
+    # that is done or abandoned records nothing lost: the gate let this batch stage, so none
+    # of that batch's files are left (an abandoned batch's folders moved out, as its stop
+    # tells the operator). Kept, it would deny this batch -- and every one after it -- a
+    # marker of its own, so a lost Root could never be adopted back.
+    if ($null -ne $existing -and $existing -ne [string]$Manifest.BatchId -and (Test-PnStaleStagingMarker -Config $Config -BatchId $existing)) {
+        $existing = $null
+    }
     if ($null -ne $existing -and $existing -ne [string]$Manifest.BatchId) { return }
     Write-PnFileAtomic -Path $path -Content $Content
+}
+
+function Test-PnStaleStagingMarker {
+    <#
+        True when the batch a marker names still has its manifest and is done or abandoned:
+        that marker protects nothing. Anything else -- no manifest (a LOST batch), a live
+        one, or a manifest that cannot be read -- is not stale.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$BatchId
+    )
+    $other = $null
+    try { $other = Get-PnManifest -Config $Config -BatchId $BatchId } catch { return $false }
+    if ($null -eq $other) { return $false }
+    return ([bool]$other.Abandoned -or [string]$other.Phase -eq 'done')
 }
 
 function ConvertFrom-PnManifestTime {

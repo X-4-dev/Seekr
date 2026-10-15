@@ -119,6 +119,19 @@ Describe 'Invoke-PnHousekeepPhase' {
         @(Get-ChildItem -LiteralPath (Join-Path $c.FailedDir 'B1\A\Short\input') -File).Count | Should -Be 2 -Because 'the kept copy is untouched'
     }
 
+    It 'does not stop on the marker''s own atomic-write temporary, and clears it' {
+        $c = New-HoConfig
+        $m = New-HoBatch -Config $c
+        Set-Content -LiteralPath (Join-Path $c.PnInputDir '.pn-batch.json.tmp') -Value '{ "BatchId": "B1"'
+        $r = InModuleScope PnPipeline -Parameters @{ c = $c; m = $m } {
+            param($c, $m)
+            Mock Invoke-RestMethod { }
+            Invoke-PnHousekeepPhase -Config $c -Manifest $m
+        }
+        $r.Success | Should -BeTrue
+        @(Get-ChildItem -LiteralPath $c.PnInputDir -Recurse -Force).Count | Should -Be 0
+    }
+
     It 'deletes the batch''s own albums, leaves a stray exactly as it was, and stops' {
         $c = New-HoConfig
         $m = New-HoBatch -Config $c

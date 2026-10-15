@@ -596,6 +596,20 @@ Describe 'The retry transfer' {
         $r.Left | Should -Be 0
     }
 
+    It 'lets a refused delete through RemoveRemoteAlbums as a safety stop, never a quiet $false' {
+        # Nothing is staged under _src_retry, so the Duplicate check refuses: read as $false,
+        # Pull would offer the entry again and the album would be mastered twice.
+        New-QEntry -Config $script:cfg -StageRel '_src_stack1\Artist\Album' | Out-Null
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $err = $null
+            try { $null = (New-PnRetryTransfer -Config $c).RemoveRemoteAlbums([string[]]@('Artist\Album')) } catch { $err = $_ }
+            ConvertFrom-PnSafetyError -ErrorRecord $err
+        }
+        $r.Key | Should -Be 'delete:Duplicate'
+        Test-Path -LiteralPath (Join-Path $script:cfg.FailedDir 'B1\_src_stack1\Artist\Album\input\01.flac') | Should -BeTrue
+    }
+
     It 'reports an album it no longer holds as already gone' {
         # Pull reads a missing verdict as NOT deleted, which costs a redundant cycle; the
         # opposite loses the album. Here the entry is genuinely absent, and saying so is

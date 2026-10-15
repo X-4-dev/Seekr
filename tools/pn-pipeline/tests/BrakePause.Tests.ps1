@@ -136,6 +136,47 @@ Describe 'Wait-PnOutput with the brake' {
         $s.Released  | Should -Be 0
     }
 
+    It 'reads the in-flight temporary finishing as the same track, not a new one, and pauses with one click' {
+        # START is a toggle: a second click here would RESUME the PN the first one paused.
+        $s = New-FakePn
+        [void]$s.Files.Add([PSCustomObject]@{ Name = '02_pn.mp3.tmp'; Length = 3; FullName = 'C:\pnx\out\a\02_pn.mp3.tmp' })
+        $s.OnTick = {
+            param($s)
+            if ($s.N -eq 2) { $s.Disk = 'low' }
+            if ($s.N -eq 4) {
+                $tmp = @($s.Files | Where-Object Name -eq '02_pn.mp3.tmp')[0]
+                $s.Files.Remove($tmp)
+                [void]$s.Files.Add([PSCustomObject]@{ Name = '02_pn.mp3'; Length = 5; FullName = 'C:\pnx\out\a\02_pn.mp3' })
+            }
+        }
+        $r = InModuleScope PnPipeline -Parameters @{ s = $s } {
+            param($s)
+            Wait-PnOutput -ExpectedKeys @('a\01_pn', 'a\02_pn') -OutputRoot 'C:\pnx\out' -StallTimeoutSeconds 60 -CeilingMinutes 60 `
+                -SettleSeconds 10 -BrakeVerifySeconds 30 -Brake $s.Brake -GetNow $s.GetNow -ListFiles $s.List
+        }
+        $r.Completed | Should -BeTrue -Because 'every output is there, so the batch completes while paused'
+        $s.Clicks    | Should -Be 1
+        $s.Killed    | Should -BeFalse
+    }
+
+    It 'sees the same file name in another album as a new output: PN did not pause' {
+        $s = New-FakePn
+        $s.OnTick = {
+            param($s)
+            if ($s.N -eq 2) { $s.Disk = 'low' }
+            if ($s.N -ge 3) { [void]$s.Files.Add([PSCustomObject]@{ Name = '01_pn.mp3'; Length = 5; FullName = "C:\pnx\out\x$($s.N)\01_pn.mp3" }) }
+            if ($s.N -eq 60) { $s.Disk = 'ok' }   # bounds the run if the pause is (wrongly) believed
+        }
+        $r = InModuleScope PnPipeline -Parameters @{ s = $s } {
+            param($s)
+            Wait-PnOutput -ExpectedCount 1000 -StallTimeoutSeconds 60 -CeilingMinutes 5 -SettleSeconds 10 -BrakeVerifySeconds 30 `
+                -Brake $s.Brake -GetNow $s.GetNow -ListFiles $s.List
+        }
+        $r.Reason | Should -Be 'brake-killed'
+        $s.Clicks | Should -Be 2
+        $s.Killed | Should -BeTrue
+    }
+
     It '-StartPaused waits for space without clicking first' {
         $s = New-FakePn
         $s.Disk = 'low'

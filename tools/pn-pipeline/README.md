@@ -572,7 +572,6 @@ budget** says how many tracks (files) to process, however many batches that take
 - The capped target is visible in Assemble's `enumerating ... - target N track(s)` line.
   Daily repetition is a scheduled `start -Tracks N`, not something the watcher does itself.
 
-```markdown
 ### Safety stops (2.53.0)
 
 The watcher exits, holding the batch exactly where it is, when the gate cannot vouch for the
@@ -584,6 +583,7 @@ itself when the cause clears. `pn-control status` shows it as `HELD`.
 | `strays:<folder>` | files in `PnInputDir`/`PnOutputDir` the active batch does not own | move them out, `pn-control start` |
 | `manifest-missing:<batch>` | the batch marker names a batch with no manifest (Root lost) | `pn-pipeline.ps1 adopt` |
 | `brake:<volume>` | under `DiskBrakeGB` free | free space; it resumes at `DiskBrakeGB` + 5 GB |
+| `room:<volume>` | a Pull chunk or a copy into `failed\` would leave the volume under `DiskBrakeGB` | free space; it clears when the phase completes |
 | `count:<batch>` | PN wrote outputs the batch did not hand it, or Housekeep met a pending album | read the message; move the named files out |
 | `delete:<reason>` | a delete failed its own check | a bug: keep the log, report it |
 | `brake-short:<batch>` | the brake fired again after the automatic redo | free space, `retry -Batch` |

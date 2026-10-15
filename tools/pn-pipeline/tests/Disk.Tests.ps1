@@ -19,6 +19,16 @@ Describe 'Test-PnDiskHeadroom' {
         $r | Should -BeFalse   # needs 38GB, has 37GB
     }
 
+    It 'reserves the disk brake floor when it is larger than DiskMarginGB' {
+        # A batch that ends Process under DiskBrakeGB is paused by its own brake and waits for
+        # space its own staged files hold: it never finishes without an operator.
+        $r = InModuleScope PnPipeline {
+            Mock Get-PnFreeBytes { return [long](40GB) }
+            Test-PnDiskHeadroom -Config @{ Root = 'D:\p'; DiskMarginGB = 2; DiskBrakeGB = 5 } -Bytes ([long](18GB))
+        }
+        $r | Should -BeFalse   # needs 18*2 + max(2, 5) = 41GB, has 40GB
+    }
+
     It 'allows a zero-byte batch regardless of margin' {
         $r = InModuleScope PnPipeline {
             Mock Get-PnFreeBytes { return [long](3GB) }

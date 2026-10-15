@@ -572,12 +572,6 @@ function Invoke-PnPullPhase {
         $chunk = @($chunk)
         Write-PnHeartbeat -Config $Config -Activity 'pull'
 
-        # THE DISK BRAKE, before a chunk lands (2.53.0). Throws a safety stop; the chunks
-        # already committed were saved at the end of their own pass through this loop.
-        $chunkNeed = [long](@($chunk | ForEach-Object { [long]$_.Bytes }) | Measure-Object -Sum).Sum
-        Assert-PnBrakeRoom -Config $Config -Bytes $chunkNeed -Path $Config.PnInputDir `
-            -What "pulling the next chunk ($(@($chunk).Count) album(s))"
-
         $sittingOut = @($chunk | Where-Object { $stackDown.ContainsKey([string](Get-PnAlbumSource -Album $_)) })
         if ($sittingOut.Count -gt 0) {
             $chunk = @($chunk | Where-Object { -not $stackDown.ContainsKey([string](Get-PnAlbumSource -Album $_)) })
@@ -585,6 +579,17 @@ function Invoke-PnPullPhase {
                          ' stopped answering'
         }
         if ($chunk.Count -eq 0) { continue }
+
+        # THE DISK BRAKE, before a chunk lands (2.53.0). Throws a safety stop; the chunks
+        # already committed were saved at the end of their own pass through this loop.
+        # Sized on what this chunk will actually WRITE: not a source sitting out the pass,
+        # and not a trusted copy already staged (resume), which a whole-chunk sum refused
+        # on a disk the batch itself had filled.
+        $chunkNeed = [long](@($chunk | Where-Object {
+                         -not $isLocalComplete[(Get-PnAlbumIdentity -Source (Get-PnAlbumSource -Album $_) -RelPath $_.RelPath)] } |
+                         ForEach-Object { [long]$_.Bytes }) | Measure-Object -Sum).Sum
+        Assert-PnBrakeRoom -Config $Config -Bytes $chunkNeed -Path $Config.PnInputDir `
+            -What "pulling the next chunk ($(@($chunk).Count) album(s))"
         # Failures are COLLECTED and judged after the chunk, per source (spec A). An album is
         # charged only for an answer about itself, or for silence from a source that still
         # answers its claim touch. 2026-09-30: a broken claim route was charged to 63 albums
@@ -1491,7 +1496,10 @@ function Invoke-PnCollectPhase {
     $brakeFired = Test-PnBatchBrakeFired -Config $Config -Manifest $Manifest
     if (-not $brakeFired -and $null -ne $pnFailures -and $pnFailures.PSObject.Properties['DiskFullLastUtc'] -and
         $null -ne $pnFailures.DiskFullLastUtc) {
-        $redoneAt = ConvertFrom-PnManifestTime -Text ([string]$Manifest.BrakeRedoneUtc)
+        # A [datetime] is converted, never [string]'d: the ConvertFrom-Json date trap that
+        # Save-PnManifest guards against when it writes this field.
+        $redoneAt = $(if ($Manifest.BrakeRedoneUtc -is [datetime]) { ([datetime]$Manifest.BrakeRedoneUtc).ToUniversalTime() }
+                      else { ConvertFrom-PnManifestTime -Text ([string]$Manifest.BrakeRedoneUtc) })
         if ($null -eq $redoneAt -or ([datetime]$pnFailures.DiskFullLastUtc) -gt $redoneAt) {
             $brakeFired = $true
             Add-PnManifestProperty -Manifest $Manifest -Name 'BrakeFired' -Value $true
@@ -2192,6 +2200,9 @@ function Invoke-PnHousekeepPhase {
         Remove-Item -LiteralPath $markerPath -Force -ErrorAction Stop   # safety-allow: the batch marker, after the trees were verified empty
         Write-PnLog -Config $Config -Level 'INFO' -Event 'housekeep' -Batch $Manifest.BatchId -Message 'removed the batch marker'
     }
+    if (Test-Path -LiteralPath "$markerPath.tmp") {
+        Remove-Item -LiteralPath "$markerPath.tmp" -Force -ErrorAction SilentlyContinue   # safety-allow: the batch marker's atomic-write temporary
+    }
 
     # A retired batch must not leave a progress file behind, or `watch` shows a stale bar
     # from the batch before while the next one is still assembling.
@@ -2286,11 +2297,15 @@ function Get-PnStagingLeftover {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
     $marker = [System.IO.Path]::GetFullPath((Get-PnStagingMarkerPath -Config $Config))
+    # And its atomic-write temporary, which a watcher killed mid-save leaves behind: it is the
+    # pipeline's own file, not something no album owns.
+    $markerTmp = "$marker.tmp"
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($root in @([string]$Config.PnInputDir, [string]$Config.PnOutputDir)) {
         if (-not [System.IO.Directory]::Exists($root)) { continue }
         $all = @(Get-ChildItem -LiteralPath $root -Force -Recurse -ErrorAction SilentlyContinue |
-                 Where-Object { -not $_.FullName.Equals($marker, [StringComparison]::OrdinalIgnoreCase) })
+                 Where-Object { -not $_.FullName.Equals($marker, [StringComparison]::OrdinalIgnoreCase) -and
+                                -not $_.FullName.Equals($markerTmp, [StringComparison]::OrdinalIgnoreCase) })
         $files = @($all | Where-Object { -not $_.PSIsContainer })
         if ($files.Count -eq 0) { $files = $all }
         foreach ($f in $files) { $out.Add([string]$f.FullName) }
@@ -2373,8 +2388,24 @@ function Move-PnAlbumToFailed {
         if ($savedOutputs) {
             # A DUPLICATE of the copy just saved (2.53.0). One that will not delete stays: the
             # album is quarantined, so Ship skips it, and Housekeep clears it as suspect output.
-            $null = Remove-PnAlbumFiles -Config $Config -Reason 'Duplicate' -Path $outSrc -KeptPath $outDst `
-                        -Batch $Manifest.BatchId -Name $RelPath
+            #
+            # ONE THE COPY NO LONGER MATCHES STAYS TOO, and is not a safety stop. An album is
+            # quarantined here precisely because Platinum Notes may still be WRITING an output
+            # (Collect's still-open case): it shares read, so the copy lands, the file grows,
+            # and the duplicate check then -- rightly -- refuses. Thrown, that refusal aborted
+            # this quarantine after both halves were copied but before its counter, verdict
+            # and status, and stopped the pipeline as "a bug". Leaving the output deletes
+            # nothing, which is the check's whole point.
+            $keepWhy = Get-PnAlbumDeleteRefusal -Config $Config -Reason 'Duplicate' -Path $outSrc -KeptPath $outDst
+            if ($keepWhy) {
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'quarantine' -Batch $Manifest.BatchId -Album $RelPath -Message (
+                    "left the mastered output in $outSrc ($keepWhy); the album is quarantined, so nothing ships it, " +
+                    "and Housekeep clears it as suspect output")
+            }
+            else {
+                $null = Remove-PnAlbumFiles -Config $Config -Reason 'Duplicate' -Path $outSrc -KeptPath $outDst `
+                            -Batch $Manifest.BatchId -Name $RelPath
+            }
         }
     }
 

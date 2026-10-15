@@ -251,6 +251,9 @@ tail until it does.
 So when they share a volume, `BatchMaxGB` should be no more than
 `(free − DiskMarginGB) / (1 + OutputSizeRatio)`.
 
+`DiskMarginGB` there means the larger of `DiskMarginGB` and `DiskBrakeGB` (2.53.0): a batch
+sized to end below the brake floor would be paused by its own brake and never finish.
+
 **`OutputSizeRatio` defaults to 1.0**, which reserves a full second copy. Measured from
 real Platinum Notes output, MP3 320:
 
@@ -1081,7 +1084,6 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
-```markdown
 **Upgrading to 2.53.0 (the safety gate).** One step to do first, once:
 
 1. `.\pn-control.ps1 stop`, and wait for it.

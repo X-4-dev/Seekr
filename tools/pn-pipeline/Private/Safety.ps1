@@ -17,7 +17,7 @@ $script:PnSafetyReminderMinutes = 60
 # Keys the gate itself evaluates on every check, and clears when the check passes.
 $script:PnGateKeyPrefixes  = @('brake:', 'strays:', 'manifest-missing:')
 # Keys set inside a phase. Cleared when a phase next completes, in Invoke-PnBatchCycle.
-$script:PnPhaseKeyPrefixes = @('count:', 'delete:', 'brake-short:', 'brake-resume:')
+$script:PnPhaseKeyPrefixes = @('count:', 'delete:', 'brake-short:', 'brake-resume:', 'room:')
 
 function Get-PnSafetyStopPath {
     [CmdletBinding()]
@@ -186,6 +186,11 @@ function Invoke-PnSafetyCheck {
 
         A check that passes clears a stop the gate itself raised (brake:, strays:,
         manifest-missing:), which is what sends "Cleared, resuming".
+
+        HOUSEKEEP IS NOT BRAKED. A batch at 'shipped' runs Housekeep next, which copies,
+        moves and charges nothing -- it only deletes, and it is what frees the batch's ~100GB.
+        Holding it below the floor could only keep the disk full for ever. Its ownership check
+        still applies, and a brake stop in force is left for the next braked check to judge.
     #>
     [CmdletBinding()]
     param(
@@ -194,12 +199,13 @@ function Invoke-PnSafetyCheck {
     )
     $batch = ''
     if ($null -ne $Manifest) { $batch = [string]$Manifest.BatchId }
+    $deleting = ($null -ne $Manifest -and [string]$Manifest.Phase -eq 'shipped')
 
     $held    = Get-PnSafetyStop -Config $Config
     $braking = ($null -ne $held -and ([string]$held.Key).StartsWith('brake:', [StringComparison]::Ordinal))
     $b       = Get-PnBrakeState -Config $Config
     $brakeOn = if ($braking) { -not $b.Released } else { $b.Below }
-    if ($b.Enabled -and $brakeOn) {
+    if ($b.Enabled -and $brakeOn -and -not $deleting) {
         return (New-PnSafetyResult -Key "brake:$($b.Volume)" -Message (Format-PnBrakeMessage -State $b) -Manifest $Manifest)
     }
 
@@ -208,6 +214,8 @@ function Invoke-PnSafetyCheck {
         return (New-PnSafetyResult -Key $o.Key -Message $o.Message -Manifest $Manifest)
     }
 
-    $null = Clear-PnSafetyStop -Config $Config -Prefix $script:PnGateKeyPrefixes -Batch $batch
+    $clear = $script:PnGateKeyPrefixes
+    if ($deleting -and $b.Enabled -and $brakeOn) { $clear = @($clear | Where-Object { $_ -ne 'brake:' }) }
+    $null = Clear-PnSafetyStop -Config $Config -Prefix $clear -Batch $batch
     return $null
 }

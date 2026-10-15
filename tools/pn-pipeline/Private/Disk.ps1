@@ -101,7 +101,11 @@ function Test-PnDiskHeadroom {
         [Parameter(Mandatory)][long]$Bytes
     )
 
-    $margin = [long]$Config['DiskMarginGB'] * 1GB
+    # THE BRAKE FLOOR IS RESERVED TOO (2.53.0), when it is the larger. A batch sized to end
+    # Process between DiskMarginGB and DiskBrakeGB free is paused by its own brake, which then
+    # waits for floor + 5 GB that only the batch's own staged files could give back: it never
+    # finishes without an operator.
+    $margin = [math]::Max([long]$Config['DiskMarginGB'] * 1GB, [long](Get-PnDiskBrakeFloorBytes -Config $Config))
     $ratio  = Get-PnOutputSizeRatio -Config $Config
 
     # One entry per volume, holding the bytes that will land on it. INPUT IS CHARGED 1x

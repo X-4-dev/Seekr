@@ -866,7 +866,11 @@ function New-PnRetryTransfer {
             if ([string]::IsNullOrWhiteSpace($r)) { continue }
             if (-not (Test-PnSafeRelPath -RelPath $r)) { $out[$r] = $false; continue }
             $v = $false
-            try { $v = $this.RemoveRemoteAlbum($r) } catch { $v = $false }
+            # A REFUSED DELETE IS NOT A FAILED ONE (2.53.0). RemoveRemoteAlbum goes through
+            # Remove-PnAlbumFiles, and a PN-SAFETY refusal must stop the pipeline -- read as
+            # $false it became "could not delete it from the source" and the entry was offered
+            # again, so the album was mastered and shipped twice.
+            try { $v = $this.RemoveRemoteAlbum($r) } catch { if (Test-PnSafetyError -ErrorRecord $_) { throw }; $v = $false }
             $out[$r] = $v
         }
         return $out

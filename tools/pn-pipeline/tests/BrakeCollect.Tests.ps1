@@ -109,6 +109,19 @@ Describe 'Invoke-PnCollectPhase in a batch the brake fired in' {
         @($m.Albums | Where-Object Status -eq 'quarantined').Count | Should -Be 2
     }
 
+    It 'reads a BrakeRedoneUtc that arrived as a [datetime] in its own zone, not as a zoneless string' {
+        # ConvertFrom-Json on PowerShell 7 hands back a UTC-kind [datetime]; [string] of it drops
+        # the kind, the text is read as LOCAL, and the redo moves by the UTC offset -- so on a
+        # box east of UTC an older disk-full event counted again. (Unseen on a UTC box.)
+        $c = New-CollectConfig
+        $m = New-CollectBatch -Config $c -BrakeFired $false
+        $redone = [datetime]::UtcNow.AddMinutes(-30)
+        $m.BrakeRedoneUtc = $redone
+        $r = Invoke-Collect -Config $c -Manifest $m -DiskFullUtc $redone.AddMinutes(-20)
+        $r.Success | Should -BeTrue
+        $m.Phase   | Should -Be 'collected' -Because 'the disk-full event is from before the redo'
+    }
+
     It 'only clears the record when nothing came back short' {
         $c = New-CollectConfig
         $m = New-CollectBatch -Config $c

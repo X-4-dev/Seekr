@@ -131,6 +131,22 @@ Describe 'Invoke-PnSafetyCheck and the brake' {
     }
 }
 
+Describe 'Housekeep and the brake' {
+    It 'lets Housekeep run below the floor -- it only deletes -- and leaves the brake stop in force' {
+        $c = New-BrakeConfig -DiskBrakeGB 5
+        $m = [PSCustomObject]@{ BatchId = 'B1'; Phase = 'shipped'; CreatedUtc = [datetime]::UtcNow.ToString('o'); Albums = @(); SourceDown = @() }
+        $r = InModuleScope PnPipeline -Parameters @{ c = $c; m = $m } {
+            param($c, $m)
+            Mock Invoke-RestMethod { }
+            Mock Get-PnFreeBytes { [long](1GB) }
+            $null = Set-PnSafetyStop -Config $c -Key "brake:$((Get-PnBrakeState -Config $c).Volume)" -Message 'low'
+            [PSCustomObject]@{ Gate = (Invoke-PnSafetyCheck -Config $c -Manifest $m); Left = (Get-PnSafetyStop -Config $c) }
+        }
+        $r.Gate     | Should -BeNullOrEmpty -Because 'Housekeep is what frees the space'
+        $r.Left.Key | Should -Match '^brake:' -Because 'the disk is still low; the next braked check judges it'
+    }
+}
+
 Describe 'Invoke-PnAssemblePhase and the brake' {
     It 'holds before claim maintenance runs' {
         $c = New-BrakeConfig
@@ -168,6 +184,29 @@ Describe 'Pull and the brake' {
         # Assemble moved the album into its claim slot (.pn-*); the source still holds it.
         @(Get-ChildItem -LiteralPath $c.LocalCompletedRoot -Recurse -File -Filter '01.flac').Count | Should -Be 1
     }
+
+    It 'sizes a chunk on what it will write: an album already staged whole costs nothing' {
+        # On a resume the batch itself fills the disk; a whole-chunk sum refused a pass that
+        # writes nothing.
+        $c = New-BrakeConfig
+        $r = InModuleScope PnPipeline -Parameters @{ c = $c } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            Mock Get-PnFreeBytes { [long](20GB) }
+            Mock Get-PnClaimingTransfer { $null }
+            $dir = Get-PnSourceStagePath -InputDir $c.PnInputDir -Source 'default' -RelPath 'Artist\Album'
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $dir '01.flac') -Value 'xxxxxxxxxx' -NoNewline
+            $m = [PSCustomObject]@{ BatchId = 'B1'; Phase = 'assembled'; CreatedUtc = [datetime]::UtcNow.ToString('o'); SourceDown = @()
+                Albums = @([PSCustomObject]@{ RelPath = 'Artist\Album'; Source = 'default'; Status = 'pending'; TrackCount = 1
+                                              Bytes = [long](50GB); Committed = $false }) }
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $err = $null
+            try { Invoke-PnPullPhase -Config $c -Transfer $t -Manifest $m | Out-Null } catch { $err = $_ }
+            ConvertFrom-PnSafetyError -ErrorRecord $err
+        }
+        $r | Should -BeNullOrEmpty -Because '20GB free less a 5GB floor holds a pass that writes 0 bytes'
+    }
 }
 
 Describe 'Move-PnAlbumToFailed and the brake' {
@@ -176,6 +215,26 @@ Describe 'Move-PnAlbumToFailed and the brake' {
         Add-Album -Root $script:c.PnInputDir -RelPath 'A\B' -Bytes 100
         $script:m = [PSCustomObject]@{ BatchId = 'B1'; Phase = 'processed'; CreatedUtc = [datetime]::UtcNow.ToString('o'); SourceDown = @()
             Albums = @([PSCustomObject]@{ RelPath = 'A\B'; Source = 'default'; Status = 'pending'; TrackCount = 1; Bytes = 100; Committed = $true }) }
+    }
+
+    It 'completes the quarantine, leaving the outbox copy, when that copy no longer matches the saved one' {
+        # PN may still be writing the output (Collect's still-open case): the copy lands, the
+        # file grows, and the duplicate check refuses. That is not a safety stop.
+        Add-Album -Root $script:c.PnOutputDir -RelPath 'A\B' -Bytes 50
+        Rename-Item -LiteralPath (Join-Path $script:c.PnOutputDir 'A\B\01.flac') -NewName '01_pn.mp3'
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:c; m = $script:m } {
+            param($c, $m)
+            Mock Invoke-RestMethod { }
+            Mock Get-PnFreeBytes { [long](100GB) }
+            Mock Get-PnAlbumDeleteRefusal { "the kept copy lacks 1 audio file(s) this one holds, first '01_pn.mp3'" } -ParameterFilter { $Reason -eq 'Duplicate' }
+            $err = $null
+            try { Move-PnAlbumToFailed -Config $c -Manifest $m -RelPath 'A\B' -Source 'default' -Reason 'x' } catch { $err = $_ }
+            $err
+        }
+        $r | Should -BeNullOrEmpty
+        $script:m.Albums[0].Status | Should -Be 'quarantined'
+        Test-Path -LiteralPath (Join-Path $script:c.PnOutputDir 'A\B\01_pn.mp3') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $script:c.FailedDir 'B1\A\B\input\01.flac') | Should -BeTrue
     }
 
     It 'copies nothing into failed\ when the volume is under the floor' {
@@ -202,8 +261,26 @@ Describe 'Move-PnAlbumToFailed and the brake' {
             try { Move-PnAlbumToFailed -Config $c -Manifest $m -RelPath 'A\B' -Source 'default' -Reason 'x' } catch { $err = $_ }
             ConvertFrom-PnSafetyError -ErrorRecord $err
         }
-        $r.Key     | Should -Be "brake:$($script:vol)"
+        $r.Key     | Should -Be "room:$($script:vol)"
         $r.Message | Should -Match 'not started'
+    }
+
+    It 'keeps a copy refused for size in force past the gate: it clears when the phase completes, not at floor + 5' {
+        # 10GB to copy, 12GB free, floor 5. Under the brake's key the gate cleared it at every
+        # restart ("Cleared, resuming") and the copy threw it again: two alerts per watchdog cycle.
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:c; m = $script:m } {
+            param($c, $m)
+            Mock Invoke-RestMethod { }
+            Mock Get-PnFreeBytes { [long](12GB) }
+            $err = $null
+            try { Assert-PnBrakeRoom -Config $c -Bytes ([long](10GB)) -Path $c.FailedDir -What 'the copy' } catch { $err = $_ }
+            $s = ConvertFrom-PnSafetyError -ErrorRecord $err
+            $null = Set-PnSafetyStop -Config $c -Key $s.Key -Message $s.Message -Batch 'B1'
+            $gate = Invoke-PnSafetyCheck -Config $c -Manifest $m
+            [PSCustomObject]@{ Gate = $gate; Held = (Get-PnSafetyStop -Config $c) }
+        }
+        $r.Gate     | Should -BeNullOrEmpty -Because 'the brake itself is not on: 12GB is above the floor'
+        $r.Held.Key | Should -Be "room:$($script:vol)"
     }
 }
 

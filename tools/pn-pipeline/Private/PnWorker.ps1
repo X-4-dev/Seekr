@@ -189,9 +189,15 @@ function Invoke-PnBrakePause {
         START IS A TOGGLE: a click that pauses a running PN would RESUME a paused one, so a
         second click is made only on evidence the first did not take.
 
-        THE EVIDENCE IS A NEW OUTPUT NAME, NOT GROWTH. A paused PN finishes the track in
-        flight, so a file still growing is expected; a name that did not exist at the click
-        means PN went on to the next track.
+        THE EVIDENCE IS A NEW OUTPUT, NOT GROWTH. A file still growing after the click is
+        tolerated (MEASURED 2026-10-15 on PN 10.5: the pause FREEZES the track in flight at
+        "Processing 1" and finishes it after the resume click; it does not run it to the end
+        first -- but a build that did would pass this check too); an output that did not exist at the click means
+        PN went on to the next track. COMPARED BY OUTPUT KEY OF THE FULL PATH, never by bare
+        name: the in-flight track's '01_pn.mp3.tmp' becoming '01_pn.mp3' is the same track
+        finishing (a bare-name test read it as "did not pause", and the second click RESUMED
+        the PN the first had paused), and '01_pn.mp3' in another album's folder is a new
+        track (a bare-name test missed it and believed a running PN paused).
 
         A click that throws twice, or two clicks PN ignores, and PN is CLOSED: protecting the
         disk outranks keeping its queue. The batch is handed over again once there is space,
@@ -215,7 +221,7 @@ function Invoke-PnBrakePause {
     & $Brake.Log 'WARN' ("disk brake: {0} has {1:n1}GB free; clicking START to pause Platinum Notes with its queue intact" -f
                          $State.Volume, ([double]$State.FreeBytes / 1GB))
     $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($f in @(& $ListFiles)) { [void]$names.Add([string]$f.Name) }
+    foreach ($f in @(& $ListFiles)) { [void]$names.Add((Get-PnBrakeOutputId -File $f)) }
 
     # $pauseClick, not $attempt: Wait-PnProcessingStarted's loop is `foreach ($attempt in 1..2)`
     # too, and a mutation anchor must match exactly one line in this file.
@@ -230,7 +236,7 @@ function Invoke-PnBrakePause {
         while (-not $moved -and ((& $GetNow) - $t0).TotalSeconds -lt $VerifySeconds) {
             if ($OnPoll) { try { & $OnPoll } catch { } }
             foreach ($f in @(& $ListFiles)) {
-                if (-not $names.Contains([string]$f.Name)) { $moved = [string]$f.Name; break }
+                if (-not $names.Contains((Get-PnBrakeOutputId -File $f))) { $moved = [string]$f.Name; break }
             }
         }
         if (-not $moved) {
@@ -238,12 +244,25 @@ function Invoke-PnBrakePause {
             return 'paused'
         }
         & $Brake.Log 'WARN' "Platinum Notes started '$moved' after pause click $pauseClick, so it did not pause"
-        foreach ($f in @(& $ListFiles)) { [void]$names.Add([string]$f.Name) }
+        foreach ($f in @(& $ListFiles)) { [void]$names.Add((Get-PnBrakeOutputId -File $f)) }
     }
     & $Brake.Log 'ERROR' ('Platinum Notes would not pause; closing it. Protecting the disk outranks keeping its queue: ' +
                          'the batch is handed over again once space recovers, and PN skips what it already mastered')
     $null = & $Brake.Kill
     return 'killed'
+}
+
+function Get-PnBrakeOutputId {
+    <#
+        One output's identity for Invoke-PnBrakePause: the output key of its FULL path, so a
+        track's temporary and its finished file are one output, and the same file name in two
+        album folders is two. Falls back to the bare name for a listing without FullName.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$File)
+    $p = [string]$File.FullName
+    if ([string]::IsNullOrEmpty($p)) { $p = [string]$File.Name }
+    return (ConvertTo-PnOutputKey -RelativePath $p)
 }
 
 function ConvertTo-PnOutputKey {
@@ -285,7 +304,18 @@ function Get-PnExpectedOutputKey {
         [Parameter(Mandatory)][string]$InputRoot,
         [Parameter(Mandatory)][string]$Path
     )
-    $rel  = Get-PnRelativePath -Root $InputRoot -Path $Path
+    return (ConvertTo-PnExpectedOutputKey -RelativePath (Get-PnRelativePath -Root $InputRoot -Path $Path))
+}
+
+function ConvertTo-PnExpectedOutputKey {
+    <#
+        Get-PnExpectedOutputKey's string work, from a path ALREADY RELATIVE to the input
+        root. ProcessBatch resolves the root once and calls this per file: going through
+        Get-PnRelativePath costs a Get-Item per file, thousands per handover.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$RelativePath)
+    $rel  = $RelativePath
     $dir  = [System.IO.Path]::GetDirectoryName($rel)
     $name = [System.IO.Path]::GetFileName($rel)
     $ext  = Get-PnNameExtension -Name $name
@@ -613,17 +643,28 @@ function New-PnRealWorker {
             return [PSCustomObject]@{ Success = $false; Started = $false; Reason = 'no audio files' }
         }
 
-        # RULE 4 (2.53.0): the outputs this handover may produce, by name.
-        $expectedKeys = @($AudioPaths | ForEach-Object { Get-PnExpectedOutputKey -InputRoot $InputRoot -Path $_ })
+        # RULE 4 (2.53.0): the outputs this handover may produce, by name. The input root is
+        # resolved ONCE, as Wait-PnOutput resolves the output root: Get-PnExpectedOutputKey
+        # resolves it per file, a Get-Item each -- thousands per handover on a full batch.
+        $inPrefix     = (Resolve-PnDirectoryPath -Path $InputRoot) + '\'
+        $expectedKeys = @(foreach ($p in $AudioPaths) {
+            $full = [System.IO.Path]::GetFullPath([string]$p)
+            if (-not $full.StartsWith($inPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw "'$p' is not under '$InputRoot'." }
+            ConvertTo-PnExpectedOutputKey -RelativePath $full.Substring($inPrefix.Length)
+        })
         # ADD FOLDER masters the WHOLE inbox, so every audio file in it now may come back as an
         # output: an album Stage quarantined for MAX_PATH keeps its input here until Housekeep,
         # and PN masters the tracks of it that fit. The gate has just checked that the batch
         # owns everything in the inbox, so these are allowed -- but only the handed-over ones
         # are required. A file that reaches the inbox after this point is still a stray.
         $audioExts   = Get-PnAudioExtension
-        $allowedKeys = @(Get-ChildItem -LiteralPath $InputRoot -File -Recurse -Force -ErrorAction SilentlyContinue |
-                         Where-Object { $audioExts -contains $_.Extension.ToLowerInvariant() } |
-                         ForEach-Object { Get-PnExpectedOutputKey -InputRoot $InputRoot -Path $_.FullName })
+        $allowedKeys = @(foreach ($f in @(Get-ChildItem -LiteralPath $InputRoot -File -Recurse -Force -ErrorAction SilentlyContinue |
+                                          Where-Object { $audioExts -contains $_.Extension.ToLowerInvariant() })) {
+            $full = [string]$f.FullName
+            if ($full.StartsWith($inPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                ConvertTo-PnExpectedOutputKey -RelativePath $full.Substring($inPrefix.Length)
+            }
+        })
 
         $outRoot  = $OutputRoot
         $countOut = { @(Get-ChildItem -LiteralPath $outRoot -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue).Count }.GetNewClosure()

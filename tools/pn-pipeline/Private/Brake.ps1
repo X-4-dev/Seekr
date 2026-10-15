@@ -174,8 +174,12 @@ function Assert-PnBrakeRoom {
     if (-not $vol) { return }
     $free = [long]0
     try { $free = [long](Get-PnFreeBytes -Path "$vol\") } catch { $free = [long]0 }
+    # 'room:', NOT 'brake:'. The gate clears a brake: stop once every volume reaches floor + 5,
+    # and this copy may still not fit there -- so each watchdog restart sent "Cleared, resuming"
+    # and the copy then threw it again. A room: stop is a phase stop: it holds, quietly, until
+    # the phase that refused completes.
     if ($Bytes -gt ($free - $st.FloorBytes)) {
-        throw (New-PnSafetyException -Key "brake:$vol" -Message (
+        throw (New-PnSafetyException -Key "room:$vol" -Message (
             ("{0} needs {1:n2}GB on {2}, which has {3:n2}GB free and keeps DiskBrakeGB ({4:n0}GB) in reserve: " +
              "not started. Nothing was copied or charged; the batch carries on once there is room.") -f
             $What, ([double]$Bytes / 1GB), $vol, ([double]$free / 1GB), ([double]$st.FloorBytes / 1GB)))
