@@ -985,6 +985,43 @@ def test_deezer_search_is_validated(fa, monkeypatch):
     assert [c.url for c in source.get(_album(), None, None)] == ["right"]
 
 
+@pytest.mark.parametrize("session", ["fastsources", "bare"])
+def test_deezer_is_asked_in_english(fa, monkeypatch, session):
+    # Deezer names its Various Artists entity (id 5080) in the caller's
+    # language unless asked otherwise: "Verschiedene Interpreten" from a German
+    # IP, which then fails the artist check against beets' "Various Artists".
+    from beets import logging
+
+    asked = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.headers.get("Accept-Language"))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    if session == "fastsources":
+        deezer = SimpleNamespace(requests=_load("fastsources").DeezerRequests(40))
+    else:
+        deezer = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "beetsplug.deezer", deezer)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/search/album"
+        fa._deezer_get(logging.getLogger("beets"), url, params={"q": "x"})
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert asked == ["en"]
+
+
 def test_mbsearch_finds_the_release_group_for_an_album_without_one(fa):
     source = _instance(fa, _custom(fa, mb_root="http://mb/ws/2")["mbsearch"])
     asked = []

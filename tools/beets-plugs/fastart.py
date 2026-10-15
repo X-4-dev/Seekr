@@ -703,17 +703,22 @@ def fix_amazon(source):
 
 
 DEEZER_API = "https://api.deezer.com"
+DEEZER_HEADERS = {"Accept-Language": "en"}
 ITUNES_LOOKUP = "https://itunes.apple.com/lookup"
 
 
 def _deezer_get(log, url, params=None):
     """A Deezer API call: through fastsources' paced, quota-aware session when it
-    is installed (shared with the lookups' budget), else a kept-alive request."""
+    is installed (shared with the lookups' budget), else a kept-alive request.
+
+    Always in English: Deezer names its Various Artists entity in the caller's
+    language ("Verschiedene Interpreten" from a German IP), and rank_deezer
+    compares that name with beets' "Various Artists"."""
     module = sys.modules.get("beetsplug.deezer")
     shim = getattr(module, "requests", None)
     if shim is not None and hasattr(shim, "limit"):  # fastsources' DeezerRequests
-        return shim.get(url, params=params, timeout=10)
-    return logged_get(log, url, params=params)
+        return shim.get(url, params=params, headers=DEEZER_HEADERS, timeout=10)
+    return logged_get(log, url, params=params, headers=DEEZER_HEADERS)
 
 
 def _barcode(album):
