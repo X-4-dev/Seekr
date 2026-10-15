@@ -202,7 +202,7 @@ Describe 'A stall is classified by whether Platinum Notes survived it' {
             Mock Get-PnApplicationState   { [PSCustomObject]@{ State = 'absent'; Process = $null } }
 
             $w = New-PnWorker -Config $c -Kind 'Real'
-            $w.ProcessBatch($c.PnInputDir, $c.PnOutputDir, [string[]]@('x.flac'))
+            $w.ProcessBatch($c.PnInputDir, $c.PnOutputDir, [string[]]@((Join-Path $c.PnInputDir 'x.flac')))
         }
         $r.Started | Should -BeTrue
         $r.AppLost | Should -BeTrue
@@ -222,7 +222,7 @@ Describe 'A stall is classified by whether Platinum Notes survived it' {
             Mock Get-PnApplicationState   { [PSCustomObject]@{ State = 'healthy'; Process = $null } }
 
             $w = New-PnWorker -Config $c -Kind 'Real'
-            $w.ProcessBatch($c.PnInputDir, $c.PnOutputDir, [string[]]@('x.flac'))
+            $w.ProcessBatch($c.PnInputDir, $c.PnOutputDir, [string[]]@((Join-Path $c.PnInputDir 'x.flac')))
         }
         $r.Started | Should -BeTrue
         $r.Reason  | Should -Be 'stalled'

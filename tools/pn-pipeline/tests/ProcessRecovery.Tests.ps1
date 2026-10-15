@@ -470,7 +470,7 @@ Describe 'The real worker started-gate on a resumed batch' {
             Mock Wait-PnOutput            { [PSCustomObject]@{ Completed = $true; Reason = 'complete' } }
 
             $w = New-PnWorker -Config $c -Kind 'Real'
-            $w.ProcessBatch($c.PnInputDir, $c.PnOutputDir, [string[]]@('x.flac'))
+            $w.ProcessBatch($c.PnInputDir, $c.PnOutputDir, [string[]]@((Join-Path $c.PnInputDir 'x.flac')))
         }
         $r.Started | Should -BeFalse
         $r.Reason  | Should -Be 'processing never started'
@@ -500,7 +500,7 @@ Describe 'The real worker started-gate on a resumed batch' {
             Mock Get-PnApplicationState   { [PSCustomObject]@{ State = 'healthy'; Process = $null } }
 
             $w = New-PnWorker -Config $c -Kind 'Real'
-            $w.ProcessBatch($c.PnInputDir, $c.PnOutputDir, [string[]]@('x.flac'))
+            $w.ProcessBatch($c.PnInputDir, $c.PnOutputDir, [string[]]@((Join-Path $c.PnInputDir 'x.flac')))
         }
         # Started = true is the load-bearing half: it is what stops Invoke-PnProcessPhase
         # holding the batch, and what lets Collect ship the 92.8% that was already done.
@@ -528,7 +528,7 @@ Describe 'The real worker started-gate on a resumed batch' {
             Mock Get-PnApplicationState   { [PSCustomObject]@{ State = 'absent'; Process = $null } }
 
             $w = New-PnWorker -Config $c -Kind 'Real'
-            $w.ProcessBatch($c.PnInputDir, $c.PnOutputDir, [string[]]@('x.flac'))
+            $w.ProcessBatch($c.PnInputDir, $c.PnOutputDir, [string[]]@((Join-Path $c.PnInputDir 'x.flac')))
         }
         $r.Started | Should -BeTrue
         $r.AppLost | Should -BeTrue

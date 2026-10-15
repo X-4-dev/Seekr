@@ -1108,7 +1108,7 @@ function Invoke-PnProcessPhase {
     while ($true) {
         $handoverAttempts++
         $started = Get-Date
-        try { $result = $Worker.ProcessBatch($Config.PnInputDir, $Config.PnOutputDir, [string[]]@($paths)) }
+        try { $result = $Worker.ProcessBatch($Config.PnInputDir, $Config.PnOutputDir, [string[]]@($paths), [string]$Manifest.BatchId) }
         catch {
             return (New-PnPhaseResult -Success $false -Outcome 'systemic' -Message "PN worker failed: $($_.Exception.Message)")
         }
@@ -1141,6 +1141,21 @@ function Invoke-PnProcessPhase {
             -Message ("a drain was requested after $handoverAttempts handover attempt(s); the batch is " +
                       "held at 'staged' and resumes there on the next start")
         return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message $result.Reason)
+    }
+
+    # RULE 4 (2.53.0): PLATINUM NOTES WROTE OUTPUTS NOBODY HANDED IT. Either files no batch
+    # owns reached the inbox, or an album holds a format PN reads that the pipeline does not
+    # count as audio. PN is closed: left running it would master every stray onto the disk
+    # with no watcher and no brake -- the 10-14 shape. Nothing is moved or charged.
+    if ($result.PSObject.Properties['Unexpected'] -and @($result.Unexpected).Count -gt 0) {
+        $firstOut = [string]@($result.Unexpected)[0]
+        $null = Stop-PnApplicationNow -Config $Config -BatchId $Manifest.BatchId -Why (
+            "it is mastering files batch $($Manifest.BatchId) did not hand it, first '$firstOut'")
+        return (New-PnSafetyResult -Manifest $Manifest -Key "count:$($Manifest.BatchId)" -Message (
+            "Platinum Notes wrote $([int]$result.UnexpectedCount) output(s) batch $($Manifest.BatchId) did not hand it, " +
+            "first '$firstOut' under $($Config.PnOutputDir). Either files no batch owns are in $($Config.PnInputDir), or an " +
+            "album holds a format Platinum Notes reads that the pipeline does not count as audio. Platinum Notes was " +
+            "closed; nothing was moved or charged. Move those files out, then pn-control start: the batch resumes at Process."))
     }
 
     # The worker separates "processing never began" from "processing began and did not

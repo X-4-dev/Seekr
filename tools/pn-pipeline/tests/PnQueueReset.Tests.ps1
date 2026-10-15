@@ -152,7 +152,7 @@ Describe 'Reset-PnApplicationQueue' {
             Mock Wait-PnOutput            { [PSCustomObject]@{ Completed = $true; Reason = 'complete' } }
 
             $w = New-PnWorker -Config $c -Kind 'Real'
-            $w.ProcessBatch($c.PnInputDir, $c.PnOutputDir, [string[]]@('x.flac')) | Out-Null
+            $w.ProcessBatch($c.PnInputDir, $c.PnOutputDir, [string[]]@((Join-Path $c.PnInputDir 'x.flac'))) | Out-Null
             [PSCustomObject]@{ Killed = $script:killed; Order = ($script:order -join ',') }
         }
         $r.Killed | Should -Be 777 -Because 'the handover must clear the queue it is about to be deduplicated against'

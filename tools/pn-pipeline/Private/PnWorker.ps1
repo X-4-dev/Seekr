@@ -10,10 +10,16 @@
         cleanly, passed size-for-size verification against its own truncated source,
         shipped, and been deleted by Housekeep. So completion requires the output set to
         stop changing for a settle window.
+
+        RULE 4 (2.53.0): BY NAME, NOT BY COUNT. -ExpectedKeys names every output the
+        handover can produce (Get-PnExpectedOutputKey). Completion is every key present and
+        the set stable; an output whose key is not expected returns 'unexpected' at once.
+        A count reached 1371 on a lost batch's strays on 2026-10-14 and called it complete.
+        -ExpectedCount remains for callers that cannot name the outputs.
     #>
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)][int]$ExpectedCount,
+        [int]$ExpectedCount = -1,
         [Parameter(Mandatory)][int]$StallTimeoutSeconds,
         [Parameter(Mandatory)][int]$CeilingMinutes,
         [Parameter(Mandatory)][scriptblock]$ListFiles,
@@ -22,8 +28,20 @@
         # Called once per poll. The process phase is silent for as long as
         # PnBatchCeilingHours allows, so without this a healthy Platinum Notes run would
         # look exactly like a hung watcher to anything watching the heartbeat.
-        [scriptblock]$OnPoll
+        [scriptblock]$OnPoll,
+        [string[]]$ExpectedKeys = $null,
+        [string]$OutputRoot = ''
     )
+    if ($null -eq $ExpectedKeys -and $ExpectedCount -lt 0) { throw 'Wait-PnOutput needs -ExpectedKeys or -ExpectedCount.' }
+    $expected   = $null
+    $rootPrefix = ''
+    if ($null -ne $ExpectedKeys) {
+        $expected = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($k in $ExpectedKeys) { [void]$expected.Add([string]$k) }
+        # Resolved ONCE: a poll lists every output, and resolving the root per file would
+        # cost a Get-Item each -- thousands a poll on a full batch.
+        $rootPrefix = (Resolve-PnDirectoryPath -Path $OutputRoot) + '\'
+    }
 
     $start         = & $GetNow
     $lastProgress  = $start
@@ -33,20 +51,8 @@
     $polls = 0
     while ($true) {
         if ($OnPoll) {
-            # The FIRST call is unguarded, every later one is not, and the asymmetry is the
-            # point.
-            #
-            # Swallowing every failure is what hid the defect this callback was added for:
-            # the heartbeat scriptblock was a closure that could not see the module's own
-            # private Write-PnHeartbeat, so it threw CommandNotFoundException on every poll,
-            # the catch ate it, and the process phase simply never beat -- which would have
-            # had the watchdog kill a healthy watcher half an hour into every batch.
-            #
-            # A structural fault like that fails on the first call and every call after it.
-            # A transient one -- a state file mid-replace, a directory briefly locked -- does
-            # not, and Write-PnHeartbeat swallows those internally anyway. So letting the
-            # first call speak turns a silent catastrophe into a loud startup failure, and
-            # guarding the rest keeps reporting from ever sinking a batch that is working.
+            # The FIRST call is unguarded, every later one is not: a structurally broken
+            # callback fails loudly at startup, a transient one never sinks a working batch.
             $polls++
             if ($polls -eq 1) { & $OnPoll }
             else { try { & $OnPoll } catch { } }
@@ -66,7 +72,29 @@
             $stableSince = $now
         }
 
-        if ($files.Count -ge $ExpectedCount) {
+        $allPresent = $false
+        if ($null -ne $expected) {
+            $seen  = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $stray = New-Object System.Collections.ArrayList
+            foreach ($f in $files) {
+                $full = [string]$f.FullName
+                if (-not $full.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) { [void]$stray.Add($full); continue }
+                $rel = $full.Substring($rootPrefix.Length)
+                $key = ConvertTo-PnOutputKey -RelativePath $rel
+                if ($expected.Contains($key)) { [void]$seen.Add($key) }
+                else { [void]$stray.Add($rel) }
+            }
+            if ($stray.Count -gt 0) {
+                return [PSCustomObject]@{ Completed = $false; Reason = 'unexpected'
+                                          Unexpected = @($stray | Select-Object -First 5); UnexpectedCount = $stray.Count }
+            }
+            $allPresent = ($seen.Count -ge $expected.Count)
+        }
+        else {
+            $allPresent = ($files.Count -ge $ExpectedCount)
+        }
+
+        if ($allPresent) {
             if ($SettleSeconds -le 0) {
                 return [PSCustomObject]@{ Completed = $true; Reason = 'complete' }
             }
@@ -84,6 +112,56 @@
             return [PSCustomObject]@{ Completed = $false; Reason = 'ceiling' }
         }
     }
+}
+
+function ConvertTo-PnOutputKey {
+    <#
+        An output's identity (2.53.0, rule 4), from its path relative to the output root: up
+        to and including the LAST '_pn' of its name, lower-cased. 'A\B\01_pn.mp3',
+        'A\B\01_pn.flac' and PN's own 'A\B\01_pn.mp3.tmp' are one key: the extension PN writes
+        is not the pipeline's to predict, and its temporary is not an unexpected output.
+        Pure string work: Wait-PnOutput calls it for every output on every poll.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$RelativePath)
+    $cut  = $RelativePath.LastIndexOf('\')
+    $dir  = ''
+    $name = $RelativePath
+    if ($cut -ge 0) { $dir = $RelativePath.Substring(0, $cut + 1); $name = $RelativePath.Substring($cut + 1) }
+    $i = $name.LastIndexOf('_pn', [StringComparison]::OrdinalIgnoreCase)
+    if ($i -ge 0) { $name = $name.Substring(0, $i + 3) }
+    return ($dir + $name).ToLowerInvariant()
+}
+
+function Get-PnOutputKey {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$Path
+    )
+    return (ConvertTo-PnOutputKey -RelativePath (Get-PnRelativePath -Root $Root -Path $Path))
+}
+
+function Get-PnExpectedOutputKey {
+    <#
+        The key PN's output for one INPUT will have. PN mirrors the input tree and writes
+        '<name>_pn<ext>' -- Get-PnProspectiveOutputLength's naming, extension by
+        Get-PnNameExtension.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$InputRoot,
+        [Parameter(Mandatory)][string]$Path
+    )
+    $rel  = Get-PnRelativePath -Root $InputRoot -Path $Path
+    $dir  = [System.IO.Path]::GetDirectoryName($rel)
+    $name = [System.IO.Path]::GetFileName($rel)
+    $ext  = Get-PnNameExtension -Name $name
+    $base = $name
+    if ($ext) { $base = $name.Substring(0, $name.Length - $ext.Length) }
+    $stem = "${base}_pn"
+    if ([string]::IsNullOrEmpty($dir)) { return $stem.ToLowerInvariant() }
+    return ([System.IO.Path]::Combine($dir, $stem)).ToLowerInvariant()
 }
 
 function Test-PnFileReady {
@@ -397,11 +475,14 @@ function New-PnRealWorker {
     $obj = [PSCustomObject]@{ Config = $Config }
 
     $obj | Add-Member -MemberType ScriptMethod -Name ProcessBatch -Value {
-        param([string]$InputRoot, [string]$OutputRoot, [string[]]$AudioPaths)
+        param([string]$InputRoot, [string]$OutputRoot, [string[]]$AudioPaths, [string]$BatchId = '')
 
         if ($AudioPaths.Count -eq 0) {
             return [PSCustomObject]@{ Success = $false; Started = $false; Reason = 'no audio files' }
         }
+
+        # RULE 4 (2.53.0): the outputs this handover may produce, by name.
+        $expectedKeys = @($AudioPaths | ForEach-Object { Get-PnExpectedOutputKey -InputRoot $InputRoot -Path $_ })
 
         $outRoot  = $OutputRoot
         $countOut = { @(Get-ChildItem -LiteralPath $outRoot -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue).Count }.GetNewClosure()
@@ -486,7 +567,8 @@ function New-PnRealWorker {
         # is what makes this work.
         $cfgForBeat = $this.Config
         $result = Wait-PnOutput `
-            -ExpectedCount       $AudioPaths.Count `
+            -ExpectedKeys        $expectedKeys `
+            -OutputRoot          $outRoot `
             -StallTimeoutSeconds ([int]$this.Config.StallTimeoutSeconds) `
             -CeilingMinutes      ([int]$this.Config.PnBatchCeilingHours * 60) `
             -GetNow              { Get-Date } `
@@ -496,6 +578,11 @@ function New-PnRealWorker {
                 # Recursive: PN mirrors the input tree, so outputs sit under <relpath>.
                 return @(Get-ChildItem -LiteralPath $outRoot -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue)
             }.GetNewClosure()
+
+        if ($result.Reason -eq 'unexpected') {
+            return [PSCustomObject]@{ Success = $false; Started = $true; Reason = 'unexpected outputs'
+                                      Unexpected = @($result.Unexpected); UnexpectedCount = [int]$result.UnexpectedCount }
+        }
 
         if ($result.Completed) {
             return [PSCustomObject]@{ Success = $true; Started = $true; Reason = 'complete' }
