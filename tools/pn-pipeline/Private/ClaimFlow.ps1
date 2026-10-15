@@ -957,7 +957,6 @@ function Invoke-PnPullDelete {
             try { $r = $t.RemoveRemoteAlbums([string[]]$toDelete) }
             catch {
                 if (Test-PnSafetyError -ErrorRecord $_) { throw }
-```
                 Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId `
                     -Message "batch delete failed on '$srcName', falling back to one at a time: $($_.Exception.Message)"
                 $r = @{}
