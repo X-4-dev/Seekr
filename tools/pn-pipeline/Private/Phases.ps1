@@ -2242,8 +2242,9 @@ function Remove-PnBatchStaging {
                 [void]$done.Add(@{ Path = $in;  R = (Remove-PnAlbumFiles -Config $Config -Reason 'Shipped' -Path $in  -Album $a -Batch $batch -Name $name) })
             }
             'quarantined' {
-                [void]$done.Add(@{ Path = $out; R = (Remove-PnAlbumFiles -Config $Config -Reason 'SuspectOutput' -Path $out -Album $a -Batch $batch -Name $name) })
                 $entryIn = [System.IO.Path]::Combine([System.IO.Path]::Combine([System.IO.Path]::Combine($Config.FailedDir, $batch), $rel), 'input')
+                # The failed\ input is the kept copy when the inbox one is short (retry -Batch).
+                [void]$done.Add(@{ Path = $out; R = (Remove-PnAlbumFiles -Config $Config -Reason 'SuspectOutput' -Path $out -Album $a -KeptPath $entryIn -Batch $batch -Name $name) })
                 if (Test-Path -LiteralPath $entryIn) {
                     [void]$done.Add(@{ Path = $in; R = (Remove-PnAlbumFiles -Config $Config -Reason 'Duplicate' -Path $in -KeptPath $entryIn -Album $a -Batch $batch -Name $name) })
                 }

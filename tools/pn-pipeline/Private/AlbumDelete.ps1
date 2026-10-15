@@ -150,8 +150,24 @@ function Get-PnAlbumDeleteRefusal {
             if (-not (Test-PnSamePath -A $own[1] -B $Path)) { return "it is not that album's output folder" }
             $have = @(Get-ChildItem -LiteralPath $own[0] -File -ErrorAction SilentlyContinue |
                       Where-Object { $exts -contains $_.Extension.ToLowerInvariant() }).Count
-            if ($have -lt [int]$Album.TrackCount) {
+            if ($have -ge [int]$Album.TrackCount) { return '' }
+            # OR A WHOLE INPUT KEPT IN failed\. `retry -Batch` leaves an album quarantined when
+            # its staged copy is short, and ADD FOLDER masters that copy anyway; its failed\
+            # entry still holds the whole input, so the output is derived from a copy that
+            # survives. Only a path under FailedDir counts: the inbox is what is being judged.
+            if ([string]::IsNullOrWhiteSpace($KeptPath)) {
                 return "its input in the inbox has $have of $($Album.TrackCount) track(s), so this output may be the only copy left"
+            }
+            $failedRoot = [System.IO.Path]::GetFullPath([string]$Config['FailedDir']).TrimEnd('\', '/')
+            $keptFull   = [System.IO.Path]::GetFullPath($KeptPath).TrimEnd('\', '/')
+            if (-not $keptFull.StartsWith($failedRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                return "its input in the inbox has $have of $($Album.TrackCount) track(s), and the kept copy '$KeptPath' is not in FailedDir"
+            }
+            $kept = @(Get-ChildItem -LiteralPath $KeptPath -File -ErrorAction SilentlyContinue |
+                      Where-Object { $exts -contains $_.Extension.ToLowerInvariant() }).Count
+            if ($kept -lt [int]$Album.TrackCount) {
+                return ("its input in the inbox has $have of $($Album.TrackCount) track(s) and its failed\ copy has " +
+                        "$kept of $($Album.TrackCount) track(s), so this output may be the only copy left")
             }
             return ''
         }

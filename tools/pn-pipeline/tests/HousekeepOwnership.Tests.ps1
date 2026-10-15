@@ -102,6 +102,23 @@ Describe 'Invoke-PnHousekeepPhase' {
         (Get-Log -Config $c) -join "`n" | Should -Match ([regex]::Escape("A\Held' (SuspectOutput)"))
     }
 
+    It 'clears an album retry -Batch left quarantined with a short inbox copy that PN mastered' {
+        $c = New-HoConfig
+        Add-File (Join-Path $c.PnInputDir 'A\Short\01.flac')
+        Add-File (Join-Path $c.PnOutputDir 'A\Short\01_pn.mp3')
+        Add-File (Join-Path $c.FailedDir 'B1\A\Short\input\01.flac'); Add-File (Join-Path $c.FailedDir 'B1\A\Short\input\02.flac')
+        $m = New-HoManifest -Albums @((New-HoAlbum 'A\Short' 'quarantined' -TrackCount 2))
+        $r = InModuleScope PnPipeline -Parameters @{ c = $c; m = $m } {
+            param($c, $m)
+            Mock Invoke-RestMethod { }
+            Invoke-PnHousekeepPhase -Config $c -Manifest $m
+        }
+        $r.Success | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $c.PnOutputDir 'A\Short') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $c.PnInputDir 'A\Short') | Should -BeFalse
+        @(Get-ChildItem -LiteralPath (Join-Path $c.FailedDir 'B1\A\Short\input') -File).Count | Should -Be 2 -Because 'the kept copy is untouched'
+    }
+
     It 'deletes the batch''s own albums, leaves a stray exactly as it was, and stops' {
         $c = New-HoConfig
         $m = New-HoBatch -Config $c

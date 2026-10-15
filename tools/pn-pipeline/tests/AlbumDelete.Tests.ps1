@@ -197,6 +197,44 @@ Describe 'Remove-PnAlbumFiles -Reason SuspectOutput' {
         $r = Invoke-Delete -Config $c -Arguments @{ Reason = 'SuspectOutput'; Path = (Join-Path $c.PnOutputDir 'A\B'); Album = (New-DelAlbum -Status 'quarantined' -TrackCount 2) }
         $r.Safety.Message | Should -Match 'has 1 of 2 track'
     }
+
+    It 'deletes it when the inbox input is short but a whole input is kept in failed\' {
+        # retry -Batch leaves an album quarantined when its staged copy is short; ADD FOLDER
+        # masters that copy anyway. Its failed\ entry still holds the whole input, which is
+        # the copy that matters, so the derived output is not the only copy of anything.
+        $c = New-DelConfig
+        Add-File (Join-Path $c.PnInputDir 'A\B\01.flac')
+        Add-File (Join-Path $c.PnOutputDir 'A\B\01_pn.mp3')
+        Add-File (Join-Path $c.FailedDir 'B1\A\B\input\01.flac'); Add-File (Join-Path $c.FailedDir 'B1\A\B\input\02.flac')
+        $r = Invoke-Delete -Config $c -Arguments @{ Reason = 'SuspectOutput'; Path = (Join-Path $c.PnOutputDir 'A\B')
+                                                    Album = (New-DelAlbum -Status 'quarantined' -TrackCount 2)
+                                                    KeptPath = (Join-Path $c.FailedDir 'B1\A\B\input') }
+        $r.Result.Removed | Should -BeTrue
+    }
+
+    It 'refuses when the failed\ input is short too' {
+        $c = New-DelConfig
+        Add-File (Join-Path $c.PnInputDir 'A\B\01.flac')
+        Add-File (Join-Path $c.PnOutputDir 'A\B\01_pn.mp3')
+        Add-File (Join-Path $c.FailedDir 'B1\A\B\input\01.flac')
+        $r = Invoke-Delete -Config $c -Arguments @{ Reason = 'SuspectOutput'; Path = (Join-Path $c.PnOutputDir 'A\B')
+                                                    Album = (New-DelAlbum -Status 'quarantined' -TrackCount 2)
+                                                    KeptPath = (Join-Path $c.FailedDir 'B1\A\B\input') }
+        $r.Safety.Message | Should -Match 'failed\\ copy has 1 of 2 track'
+        Test-Path -LiteralPath (Join-Path $c.PnOutputDir 'A\B\01_pn.mp3') | Should -BeTrue
+    }
+
+    It 'does not accept a kept input outside failed\' {
+        $c = New-DelConfig
+        Add-File (Join-Path $c.PnInputDir 'A\B\01.flac')
+        Add-File (Join-Path $c.PnOutputDir 'A\B\01_pn.mp3')
+        Add-File (Join-Path $c.PnInputDir 'Other\01.flac'); Add-File (Join-Path $c.PnInputDir 'Other\02.flac')
+        $r = Invoke-Delete -Config $c -Arguments @{ Reason = 'SuspectOutput'; Path = (Join-Path $c.PnOutputDir 'A\B')
+                                                    Album = (New-DelAlbum -Status 'quarantined' -TrackCount 2)
+                                                    KeptPath = (Join-Path $c.PnInputDir 'Other') }
+        $r.Safety.Key | Should -Be 'delete:SuspectOutput'
+        Test-Path -LiteralPath (Join-Path $c.PnOutputDir 'A\B\01_pn.mp3') | Should -BeTrue
+    }
 }
 
 Describe 'Remove-PnAlbumFiles -Reason Condemned' {

@@ -2,11 +2,11 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **381 mutations across 36 files** at 2.53.0, heaviest first --
+        SCOPE, kept honest: **382 mutations across 36 files** at 2.53.0, heaviest first --
         Phases 36, Transfer 35, Quarantine 33, Start-PnPipeline 24, ClaimFlow 24, Budget 22,
         PnWorker 23, Batch 17, Atomic 13, Disk 13, Fleet 12, StatusVerdict 11,
         Reconnect-PnConsole 10, Claims 9, Invoke-PnCommand 9, State 8, Config 8, PnErrors 8,
-        AlbumDelete 7, ConfigReload 6, Albums 6, Logging 6, ClaimsLocal 5, WatcherProcess 5,
+        AlbumDelete 8, ConfigReload 6, Albums 6, Logging 6, ClaimsLocal 5, WatcherProcess 5,
         pn-control 5, AssembleState 4, Safety 4, ClaimsRemote 3, Ownership 3, PnTemp 3,
         PnUi 2, Brake 2, Verify 2, drive-pn-live 1, Progress 1, Register-PnReconnectTask 1.
 
@@ -1327,7 +1327,8 @@ $mutations = @(
     @{ F=$AD; N='rule 1: Duplicate deletes a copy the kept one lacks'; From='            if ($gap.Count -gt 0) {'; To='            if ($false) {'; Tests=$tDelete }
     @{ F=$AD; N='rule 1: SourceHolds deletes a committed album'; From='                if ([bool]$Album.Committed) {'; To='                if ($false) {'; Tests=$tDelete }
     @{ F=$AD; N='rule 1: a retry album''s only copy is deleted'; From='                    if ($null -eq $entry) {'; To='                    if ($false) {'; Tests=@($tDelete + $tHouse) }
-    @{ F=$AD; N='rule 1: SuspectOutput deletes the only mastered copy'; From='            if ($have -lt [int]$Album.TrackCount) {'; To='            if ($false) {'; Tests=$tDelete }
+    @{ F=$AD; N='rule 1: SuspectOutput deletes the only mastered copy'; From='            if ($have -ge [int]$Album.TrackCount) { return '''' }'; To='            if ($true) { return '''' }'; Tests=$tDelete }
+    @{ F=$AD; N='rule 1: SuspectOutput trusts a short failed\ copy'; From='            if ($kept -lt [int]$Album.TrackCount) {'; To='            if ($false) {'; Tests=$tDelete }
     @{ F=$AD; N='rule 1: deletes without its record'; From='    catch { return [PSCustomObject]@{ Removed = $false; Error = ''log'' } }'; To='    catch { }'; Tests=$tDelete }
     @{ F=$P;  N='housekeep: a pending album is deleted with the rest'; From='    if ($pending.Count -gt 0) {'; To='    if ($false) {'; Tests=$tHouse }
     @{ F=$BT; N='marker: written at Assemble'; From='    if ($phase -eq ''assembled'' -and -not [bool]$Manifest.Staged) { return }'; To='    $null = $phase'; Tests=$tMarker }
