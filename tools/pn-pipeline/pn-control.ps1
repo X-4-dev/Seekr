@@ -750,6 +750,11 @@ switch ($Action) {
     'start' {
         if ($Now -or $Wait -or $NoWait -or $Phase) { Write-Warning '-Now, -Phase, -Wait and -NoWait apply to stop only; ignored.' }
 
+        # THE STAGING TREES FIRST (2.53.0, spec 3.7). A redeploy that lost Root leaves staged
+        # files no batch owns; a watcher started over them would only stop again on the gate.
+        $startGate = & $script:pnModule { param($p) Test-PnStartAllowed -Config (Get-PnConfig -Path $p) } $configPath
+        if (-not $startGate.Allowed) { throw "Not starting: $($startGate.Message)" }
+
         # THE BUDGET, before anything else is touched. -Batches or -Tracks sets it.
         #
         # Without either, a SPENT budget is CLEARED and start carries on: "run N batches,

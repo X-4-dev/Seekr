@@ -572,6 +572,28 @@ budget** says how many tracks (files) to process, however many batches that take
 - The capped target is visible in Assemble's `enumerating ... - target N track(s)` line.
   Daily repetition is a scheduled `start -Tracks N`, not something the watcher does itself.
 
+```markdown
+### Safety stops (2.53.0)
+
+The watcher exits, holding the batch exactly where it is, when the gate cannot vouch for the
+staging trees, the disk or a delete. It alerts once (hourly while it lasts) and resumes by
+itself when the cause clears. `pn-control status` shows it as `HELD`.
+
+| Key | Means | Do |
+|---|---|---|
+| `strays:<folder>` | files in `PnInputDir`/`PnOutputDir` the active batch does not own | move them out, `pn-control start` |
+| `manifest-missing:<batch>` | the batch marker names a batch with no manifest (Root lost) | `pn-pipeline.ps1 adopt` |
+| `brake:<volume>` | under `DiskBrakeGB` free | free space; it resumes at `DiskBrakeGB` + 5 GB |
+| `count:<batch>` | PN wrote outputs the batch did not hand it, or Housekeep met a pending album | read the message; move the named files out |
+| `delete:<reason>` | a delete failed its own check | a bug: keep the log, report it |
+| `brake-short:<batch>` | the brake fired again after the automatic redo | free space, `retry -Batch` |
+| `brake-resume:<batch>` | the resume click failed three times | check the console session, `pn-control start` |
+
+`.\diagnose-strays.ps1` (read-only) lists what in the staging trees the active batch owns
+and what it does not. `.\pn-pipeline.ps1 adopt` restores a lost manifest from
+`PnInputDir\.pn-batch.json`; it refuses when there is no marker, when the batch already has a
+manifest, or while another batch is active.
+
 ## First run
 
 Run it against mocks before pointing it at the real servers:
@@ -802,6 +824,8 @@ Two habits the suite depends on, worth keeping when adding tests:
 - Album names are full of `[` and `]`. Anything that takes a path must use `-LiteralPath`,
   and a wildcard copy (`Copy-Item -Path <dir>\*`) matches nothing for those names — use
   `Copy-PnDirectoryFile`.
+
+The watcher-level tests load configs through `Get-PnConfig`, whose `DiskBrakeGB` default is 5, so the suite needs at least 10 GB free on the TestDrive volume.
 
 ## Troubleshooting
 

@@ -53,6 +53,12 @@ function Get-PnConfig {
         }
     }
 
+    # ROOT OUTSIDE THE CODE FOLDER (2.53.0): see Assert-PnRootOutsideCode. After the quote
+    # check, so a quoted Root is named as that, and before anything is derived from it.
+    if (-not [string]::IsNullOrWhiteSpace([string]$script:PnModuleRoot)) {
+        Assert-PnRootOutsideCode -Root ([string]$raw['Root']) -CodeRoot $script:PnModuleRoot
+    }
+
     $defaults = @{
         SshPort              = 22
         SshProtocol          = 'Sftp'
@@ -739,4 +745,54 @@ function Get-PnLongPathProblem {
             "and fail, which stops the watcher mid-batch. From an elevated PowerShell: " +
             "Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name " +
             "LongPathsEnabled -Value 1, then start the watcher again (reboot if it still refuses).")
+}
+
+function Resolve-PnLongPath {
+    <#
+        A path as the filesystem knows it: full, LONG (no 8.3 names), no trailing separator,
+        and a junction or symlink on its deepest existing part followed to its target. A part
+        that does not exist yet is kept as written below the part that does.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    $tail = New-Object System.Collections.Generic.List[string]
+    $cur  = $full
+    while (-not [string]::IsNullOrEmpty($cur) -and -not (Test-Path -LiteralPath $cur)) {
+        $tail.Insert(0, [System.IO.Path]::GetFileName($cur))
+        $cur = [System.IO.Path]::GetDirectoryName($cur)
+    }
+    if ([string]::IsNullOrEmpty($cur)) { return $full }
+    $item = Get-Item -LiteralPath $cur -Force
+    $base = $item.FullName.TrimEnd('\', '/')
+    if ($item.PSObject.Properties['LinkType'] -and @('Junction', 'SymbolicLink') -contains [string]$item.LinkType -and
+        @($item.Target).Count -gt 0) {
+        $target = [string]@($item.Target)[0]
+        if (-not [System.IO.Path]::IsPathRooted($target)) {
+            $target = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($base), $target)
+        }
+        $base = Resolve-PnLongPath -Path $target
+    }
+    foreach ($t in $tail) { $base = [System.IO.Path]::Combine($base, $t) }
+    return $base
+}
+
+function Assert-PnRootOutsideCode {
+    <#
+        ROOT MUST NOT BE INSIDE THE CODE FOLDER (2.53.0, spec 3.7). On the production box Root
+        was Desktop\pn-pipeline\logs, and DEPLOY.md's upgrade -- replace the code folder --
+        deleted every manifest with it, leaving a staged batch of 737 albums owned by nothing.
+        Compared after resolving 8.3 names, a trailing separator and a junction on Root itself.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$CodeRoot
+    )
+    $r = Resolve-PnLongPath -Path $Root
+    $c = Resolve-PnLongPath -Path $CodeRoot
+    if ($r.Equals($c, [StringComparison]::OrdinalIgnoreCase) -or $r.StartsWith($c + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw ("Root '$Root' is inside the code folder '$CodeRoot', so replacing the code to upgrade would delete " +
+               "every manifest. Move Root to its own folder (for example C:\pn\state), set Root in config.psd1, then start again.")
+    }
 }

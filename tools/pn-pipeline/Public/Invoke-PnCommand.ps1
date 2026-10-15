@@ -453,6 +453,8 @@ function Invoke-PnCommand {
             # The last Assemble's conclusion, for the same reason: both views say why a box
             # with no batch is idle, and they must say the same thing.
             $asm = Read-PnAssembleState -Config $Config
+            # THE SAFETY STOP IN FORCE (2.53.0), so status and watch say why nothing moves.
+            $safety = Get-PnSafetyStop -Config $Config
 
             # Albums cooling off after a give-up, and the sources the batch in flight has
             # found down (spec G). Local reads only: status runs every 2s under `watch`.
@@ -477,6 +479,9 @@ function Invoke-PnCommand {
                 AssembleKey        = $(if ($asm) { [string]$asm.Key } else { '' })
                 AssembleMessage    = $(if ($asm) { [string]$asm.Message } else { '' })
                 AssembleCheckedUtc = $(if ($asm) { [string]$asm.CheckedUtc } else { '' })
+                SafetyKey          = $(if ($safety) { [string]$safety.Key } else { '' })
+                SafetySince        = $(if ($safety) { [string]$safety.Since } else { '' })
+                SafetyMessage      = $(if ($safety) { [string]$safety.Message } else { '' })
                 BudgetActive     = $budget.Active
                 BudgetUnit       = $budget.Unit
                 BudgetGranted    = $budget.Granted

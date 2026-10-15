@@ -299,3 +299,20 @@ Describe 'Severity drives the renderer, and nothing else does' {
         }
     }
 }
+
+Describe 'the HELD verdict (2.53.0)' {
+    It 'says a safety stop holds the pipeline, before the headline, as a warning' {
+        $v = InModuleScope PnPipeline {
+            $st = [PSCustomObject]@{
+                Enabled = $true; Draining = $false; DrainMode = 'batch'; BatchId = 'B1'; Phase = 'staged'
+                Albums = 1; Tracks = 1; Quarantined = 0; BudgetActive = $false; BudgetRemaining = 0; BudgetAllotted = 0
+                AssembleOutcome = ''; AssembleKey = ''; AssembleMessage = ''; AssembleCheckedUtc = ''
+                SafetyKey = 'brake:C:'; SafetySince = '2026-10-14T10:00:00.0000000Z'; SafetyMessage = 'C: is low'
+            }
+            @(Get-PnStatusVerdict -Status $st -WatcherCount 0 -Now (Get-Date))
+        }
+        $v[0].Kind     | Should -Be 'HELD'
+        $v[0].Severity | Should -Be 'warn'
+        $v[0].Message  | Should -Match "HELD - safety stop 'brake:C:' since .*: C: is low"
+    }
+}

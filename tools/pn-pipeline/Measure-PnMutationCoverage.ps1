@@ -2,13 +2,13 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **338 mutations across 31 files** at 2.48.0, heaviest first --
-        Transfer 35, Quarantine 32, Phases 30, ClaimFlow 23, Start-PnPipeline 21,
-        Budget 19, Atomic 13, PnWorker 17, Disk 13, Batch 15, Fleet 12,
-        Reconnect-PnConsole 10, StatusVerdict 10, Claims 9, Invoke-PnCommand 8, Config 7,
-        State 8, Albums 6, Logging 6, ConfigReload 6, PnErrors 7, WatcherProcess 5,
-        ClaimsLocal 5, pn-control 5, PnTemp 3, AssembleState 4, ClaimsRemote 3, Verify 2,
-        Progress 1, Register-PnReconnectTask 1, drive-pn-live 1.
+        SCOPE, kept honest: **380 mutations across 36 files** at 2.53.0, heaviest first --
+        Phases 36, Transfer 35, Quarantine 33, Start-PnPipeline 24, ClaimFlow 24, Budget 22,
+        PnWorker 22, Batch 17, Atomic 13, Disk 13, Fleet 12, StatusVerdict 11,
+        Reconnect-PnConsole 10, Claims 9, Invoke-PnCommand 9, State 8, Config 8, PnErrors 8,
+        AlbumDelete 7, ConfigReload 6, Albums 6, Logging 6, ClaimsLocal 5, WatcherProcess 5,
+        pn-control 5, AssembleState 4, Safety 4, ClaimsRemote 3, Ownership 3, PnTemp 3,
+        PnUi 2, Brake 2, Verify 2, drive-pn-live 1, Progress 1, Register-PnReconnectTask 1.
 
         DO NOT TRUST THIS PARAGRAPH. It has been wrong four times: it began as
         disk-headroom/quarantine/condemned-sweep only, then said "213 across 18", then
@@ -145,6 +145,9 @@ $mod = $PSScriptRoot
 
 $Q = Join-Path $mod 'Private\Quarantine.ps1'
 $AD = Join-Path $mod 'Private\AlbumDelete.ps1'
+$SF = Join-Path $mod 'Private\Safety.ps1'
+$OW = Join-Path $mod 'Private\Ownership.ps1'
+$BR = Join-Path $mod 'Private\Brake.ps1'
 $T = Join-Path $mod 'Private\Transfer.ps1'
 $C = Join-Path $mod 'Private\Config.ps1'
 $P = Join-Path $mod 'Private\Phases.ps1'
@@ -257,6 +260,16 @@ $tPullWork = @(Join-Path $mod 'tests\PullWork.Tests.ps1')
 $tWatcherProc = @(Join-Path $mod 'tests\WatcherProcess.Tests.ps1')
 # Phase D: the whole verdict matrix, in-process.
 $tVerdict = @(Join-Path $mod 'tests\StatusVerdict.Tests.ps1')
+$tSafety   = @(Join-Path $mod 'tests\SafetyStop.Tests.ps1')
+$tBrake    = @(Join-Path $mod 'tests\DiskBrake.Tests.ps1')
+$tOwn      = @(Join-Path $mod 'tests\StagingOwnership.Tests.ps1')
+$tMarker   = @(Join-Path $mod 'tests\BatchMarker.Tests.ps1')
+$tDelete   = @(Join-Path $mod 'tests\AlbumDelete.Tests.ps1')
+$tHouse    = @(Join-Path $mod 'tests\HousekeepOwnership.Tests.ps1')
+$tExpected = @(Join-Path $mod 'tests\ExpectedOutputs.Tests.ps1')
+$tPause    = @(Join-Path $mod 'tests\BrakePause.Tests.ps1')
+$tCollect  = @((Join-Path $mod 'tests\BrakeCollect.Tests.ps1'), (Join-Path $mod 'tests\PnAppErrorLog.Tests.ps1'))
+$tGuard    = @(Join-Path $mod 'tests\UpgradeGuard.Tests.ps1')
 # §4f / Phase F: the operator-output seam.
 $tOperator = @(Join-Path $mod 'tests\OperatorOutput.Tests.ps1')
 # Phase E: the log line's contract, both halves. Notify is included because the daily
@@ -315,7 +328,7 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 # undone with git. Keep this list and the $orig list below in step -- an omission from
 # EITHER is silent, and from $orig it also makes every anchor in that file report 0
 # matches, which reads exactly like a mutation that cannot be expressed.
-$dirty = @(& git -C $mod status --porcelain -- $Q $AD $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP $SV $LG $AT $PWK $FL $DL $PUI 2>$null)
+$dirty = @(& git -C $mod status --porcelain -- $Q $AD $SF $OW $BR $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP $SV $LG $AT $PWK $FL $DL $PUI 2>$null)
 if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -330,7 +343,7 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $AD, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $PT, $PE, $WP, $SV, $LG, $AT, $PWK, $FL, $DL, $PUI)) {
+foreach ($f in @($Q, $AD, $SF, $OW, $BR, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $PT, $PE, $WP, $SV, $LG, $AT, $PWK, $FL, $DL, $PUI)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -1295,6 +1308,42 @@ $mutations = @(
     @{ F=$DL; N='drive: the fixture copy moves no files and still reports success'
        From='    $srcFiles = @(Get-ChildItem -LiteralPath $a.Dir -File)'
        To  ='    $srcFiles = @()'; Tests=$tDriveLive }
+
+    # ------------------------------------------------- the safety gate (2.53.0)
+    @{ F=$SF; N='gate: a repeated stop alerts on every restart'; From='        if (($nowUtc - $last).TotalMinutes -lt $script:PnSafetyReminderMinutes) {'; To='        if ($false) {'; Tests=$tSafety }
+    @{ F=$SF; N='gate: a wrapped safety error keeps the wrapper''s text'; From='    for ($i = $chain.Count - 1; $i -ge 0; $i--) {'; To='    for ($i = 0; $i -lt $chain.Count; $i++) {'; Tests=$tSafety }
+    @{ F=$SF; N='gate: the brake releases at the floor, not floor + 5'; From='    $brakeOn = if ($braking) { -not $b.Released } else { $b.Below }'; To='    $brakeOn = $b.Below'; Tests=$tBrake }
+    @{ F=$SF; N='gate: the staging trees are never checked'; From='    $o = Get-PnOwnershipStop -Config $Config -Manifest $Manifest'; To='    $o = $null'; Tests=$tOwn }
+    @{ F=$SP; N='gate: a PN-SAFETY throw is counted as a fault'; From='            if ($null -ne $safety) {'; To='            if ($false) {'; Tests=$tSafety }
+    @{ F=$SP; N='gate: no check before a phase'; From='            $gate = Invoke-PnSafetyCheck -Config $Config -Manifest $Manifest'; To='            $gate = $null'; Tests=$tBrake }
+    @{ F=$SP; N='gate: a held Assemble does not stop the watcher'; From='                    if ($a.Outcome -eq ''safety'') {'; To='                    if ($false) {'; Tests=$tSafety }
+    @{ F=$P;  N='gate: Assemble releases claims before the check'; From='    $gate = Invoke-PnSafetyCheck -Config $Config -Manifest $null'; To='    $gate = $null'; Tests=$tOwn }
+    @{ F=$BR; N='brake: never below the floor'; From='        if ($free -lt $floor)   { $st.Below = $true }'; To='        if ($false)   { $st.Below = $true }'; Tests=$tBrake }
+    @{ F=$BR; N='brake: a copy too big for the disk is started'; From='    if ($Bytes -gt ($free - $st.FloorBytes)) {'; To='    if ($false) {'; Tests=$tBrake }
+    @{ F=$OW; N='rule 2: every staged file reads as owned'; From='            if ($owned.ContainsKey("$($tree.Tag)|$($rel.ToLowerInvariant())")) { continue }'; To='            continue'; Tests=$tOwn }
+    @{ F=$OW; N='rule 2: a tree that cannot be listed reads as clean'; From='        if (@($listErr).Count -gt 0 -and -not $err) {'; To='        if ($false) {'; Tests=$tOwn }
+    @{ F=$OW; N='rule 2: a lost manifest is not named'; From='        if ($null -eq $markerManifest) {'; To='        if ($false) {'; Tests=$tOwn }
+    @{ F=$AD; N='rule 1: Shipped deletes an album that has not shipped'; From='            if ([string]$Album.Status -ne ''shipped'') {'; To='            if ($false) {'; Tests=$tDelete }
+    @{ F=$AD; N='rule 1: Duplicate deletes a copy the kept one lacks'; From='            if ($gap.Count -gt 0) {'; To='            if ($false) {'; Tests=$tDelete }
+    @{ F=$AD; N='rule 1: SourceHolds deletes a committed album'; From='                if ([bool]$Album.Committed) {'; To='                if ($false) {'; Tests=$tDelete }
+    @{ F=$AD; N='rule 1: a retry album''s only copy is deleted'; From='                    if ($null -eq $entry) {'; To='                    if ($false) {'; Tests=@($tDelete + $tHouse) }
+    @{ F=$AD; N='rule 1: SuspectOutput deletes the only mastered copy'; From='            if ($have -lt [int]$Album.TrackCount) {'; To='            if ($false) {'; Tests=$tDelete }
+    @{ F=$AD; N='rule 1: deletes without its record'; From='    catch { return [PSCustomObject]@{ Removed = $false; Error = ''log'' } }'; To='    catch { }'; Tests=$tDelete }
+    @{ F=$P;  N='housekeep: a pending album is deleted with the rest'; From='    if ($pending.Count -gt 0) {'; To='    if ($false) {'; Tests=$tHouse }
+    @{ F=$BT; N='marker: written at Assemble'; From='    if ($phase -eq ''assembled'' -and -not [bool]$Manifest.Staged) { return }'; To='    $null = $phase'; Tests=$tMarker }
+    @{ F=$BT; N='marker: another batch''s marker is overwritten'; From='    if ($null -ne $existing -and $existing -ne [string]$Manifest.BatchId) { return }'; To='    $null = $existing'; Tests=$tMarker }
+    @{ F=$I;  N='adopt: overwrites an existing manifest'; From='            if (Test-Path -LiteralPath (Get-PnManifestPath -Config $Config -BatchId $id)) {'; To='            if ($false) {'; Tests=$tMarker }
+    @{ F=$PWK; N='rule 4: outputs nobody handed over are counted'; From='            if ($stray.Count -gt 0) {'; To='            if ($false) {'; Tests=$tExpected }
+    @{ F=$P;  N='rule 4: Process ignores unexpected outputs'; From='    if ($result.PSObject.Properties[''Unexpected''] -and @($result.Unexpected).Count -gt 0) {'; To='    if ($false) {'; Tests=$tExpected }
+    @{ F=$PWK; N='brake: the pause spends the ceiling'; From='                    $start        = $start + ($resumed - $pausedSince)'; To='                    $null = $resumed'; Tests=$tPause }
+    @{ F=$PWK; N='brake: no second click before closing PN'; From='    foreach ($pauseClick in 1..2) {'; To='    foreach ($pauseClick in 1..1) {'; Tests=$tPause }
+    @{ F=$PWK; N='brake: a restart while paused starts paused anyway'; From='    $paused        = [bool]$StartPaused'; To='    $paused        = $false'; Tests=$tPause }
+    @{ F=$PWK; N='brake: a restart while paused restarts PN'; From='                if ((Get-PnApplicationState).State -ne ''absent'') {'; To='                if ($false) {'; Tests=$tPause }
+    @{ F=$P;  N='brake: Collect charges short albums'; From='    if ($brakeFired -and $short -gt 0) {'; To='    if ($false) {'; Tests=$tCollect }
+    @{ F=$P;  N='brake: the automatic redo repeats for ever'; From='        if ([string]::IsNullOrWhiteSpace([string]$Manifest.BrakeRedoneUtc)) {'; To='        if ($true) {'; Tests=$tCollect }
+    @{ F=$PE; N='brake: PN''s disk-full events are not read'; From='        if ($t -match ''0x80070070|not enough space on the disk'') {'; To='        if ($false) {'; Tests=$tCollect }
+    @{ F=$C;  N='upgrade: Root inside the code folder is allowed'; From='    if ($r.Equals($c, [StringComparison]::OrdinalIgnoreCase) -or $r.StartsWith($c + ''\'', [StringComparison]::OrdinalIgnoreCase)) {'; To='    if ($false) {'; Tests=$tGuard }
+    @{ F=$SV; N='status: a safety stop is not shown'; From='    if ($Status.PSObject.Properties[''SafetyKey''] -and -not [string]::IsNullOrWhiteSpace([string]$Status.SafetyKey)) {'; To='    if ($false) {'; Tests=$tVerdict }
 )
 
 if ($Only) {

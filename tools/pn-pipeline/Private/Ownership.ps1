@@ -194,3 +194,16 @@ function Get-PnOwnershipStop {
     }
     return [PSCustomObject]@{ Key = "strays:$($s[0])"; Message = $msg }
 }
+
+function Test-PnStartAllowed {
+    <#
+        For `pn-control start` (spec 3.7): refuse to start a watcher that could only stop on
+        the gate -- staged files no batch owns, or a batch whose manifest is gone. The disk is
+        not checked: the brake clears by itself, and a watcher waiting on it is wanted.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $stop = Get-PnOwnershipStop -Config $Config -Manifest (Get-PnActiveManifest -Config $Config)
+    if ($null -eq $stop) { return [PSCustomObject]@{ Allowed = $true; Key = ''; Message = '' } }
+    return [PSCustomObject]@{ Allowed = $false; Key = [string]$stop.Key; Message = [string]$stop.Message }
+}

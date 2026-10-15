@@ -140,6 +140,17 @@ function Get-PnStatusVerdict {
         }
     }
 
+    # ---- a safety stop (2.53.0) -----------------------------------------------------
+    # First, because it is why nothing below is moving: the watcher exits on every start
+    # until it clears, and then carries on by itself.
+    if ($Status.PSObject.Properties['SafetyKey'] -and -not [string]::IsNullOrWhiteSpace([string]$Status.SafetyKey)) {
+        $heldSince = ''
+        try { $heldSince = ' since ' + ([datetime]$Status.SafetySince).ToLocalTime().ToString('yyyy-MM-dd HH:mm') } catch { $heldSince = '' }
+        [void]$out.Add((New-PnVerdict -Kind 'HELD' -Severity 'warn' `
+            -Message ("  HELD - safety stop '{0}'{1}: {2}" -f $Status.SafetyKey, $heldSince, $Status.SafetyMessage) `
+            -Detail @('    The watcher exits on every start until this clears, then carries on by itself. Nothing is moved, copied or deleted meanwhile.')))
+    }
+
     # ---- the headline -------------------------------------------------------------
     $budgetSpent = ($Status.BudgetActive -and [int]$Status.BudgetRemaining -le 0)
     $budgetName  = Get-PnBudgetName -Unit ([string]$Status.BudgetUnit)

@@ -1044,6 +1044,12 @@ gone, check `crash.log`, then `pn-control.ps1 status`, then
 `config.psd1` is the only file in the code folder that belongs to you. All state lives under
 `Root`, so replacing the code does not touch it.
 
+**Before you replace the code folder,** check what is staged. `pn-control.ps1 status` must
+show no batch, or one held at a phase boundary, and the staging trees (`PnInputDir`,
+`PnOutputDir`) must belong to it. `.\diagnose-strays.ps1` prints both and is read-only.
+**`Root` must never be inside the code folder:** replacing the folder deletes it, and every
+manifest with it. From 2.53.0 the pipeline refuses to start when it is.
+
 ```powershell
 .\pn-control.ps1 stop              # waits until the watcher exits
 .\pn-control.ps1 status            # no watcher running
@@ -1074,6 +1080,42 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   release notes (`README.md` and the git log for `tools/pn-pipeline`) for behaviour changes
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
+
+```markdown
+**Upgrading to 2.53.0 (the safety gate).** One step to do first, once:
+
+1. `.\pn-control.ps1 stop`, and wait for it.
+2. If `Root` is inside the code folder (the old default put it at `<code>\logs`), move it out:
+   `New-Item -ItemType Directory C:\pn\state`, move everything under the old `Root` there
+   (`batches\`, `failed\`, `state\`, `logs\`), set `Root = 'C:\pn\state'` in `config.psd1`.
+   2.53.0 refuses to start with `Root` inside the code folder.
+3. Replace the code folder as below, then `.\pn-control.ps1 start`.
+
+What changes:
+
+- **Deletes happen for two reasons only.** An album's files go when it has shipped, or when it
+  failed processing and spent its retries. A redundant copy goes when another verified copy
+  exists. Every delete is checked first; a check that fails stops the pipeline with
+  `delete:<reason>`, and that is a bug to report.
+- **Files no batch owns stop the pipeline.** Audio in `PnInputDir`, or `*_pn.*` in
+  `PnOutputDir`, that the active batch does not own stops the watcher before Assemble and
+  before every phase, naming the folders. Move them out, then `pn-control start`. Nothing is
+  adopted automatically. Stage no longer moves stray output to `failed\orphaned-output-*`,
+  and the condemned sweep no longer deletes existing ones: it names them; move or delete them
+  by hand.
+- **A lost manifest can be restored.** The manifest is also written to
+  `PnInputDir\.pn-batch.json` once Pull starts. If `Root` is lost, `pn-pipeline.ps1 adopt`
+  puts it back and the batch resumes where it was.
+- **The disk brake (`DiskBrakeGB`, default 5).** Below it on any staging volume, nothing is
+  copied, moved or charged; mid-batch, Platinum Notes is paused with a START click (its queue
+  is kept) and resumed at `DiskBrakeGB` + 5 GB. Short albums in a batch the brake fired in are
+  not quarantined: the batch is mastered again, once.
+- **Process waits for each output by name.** An output PN writes that the batch did not hand
+  it stops the batch at once, and PN is closed.
+- **Stops alert once,** with an hourly reminder and a "Cleared, resuming" when they clear.
+  `pn-control status` shows the stop as `HELD`.
+- The suite needs at least 10 GB free on the TestDrive volume (the watcher tests run the
+  real brake).
 
 **Upgrading to 2.52.2.** Nothing to do, and no new keys. One fix:
 

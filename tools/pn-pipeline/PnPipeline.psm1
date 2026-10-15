@@ -7,6 +7,10 @@ foreach ($folder in @('Private', 'Public')) {
     }
 }
 
+# THE CODE FOLDER, for Get-PnConfig's Root guard (2.53.0): Root inside it is refused,
+# because replacing the code folder to upgrade deleted every manifest on 2026-10-14.
+$script:PnModuleRoot = $PSScriptRoot
+
 # How often Assemble reports progress while enumerating. Module-scoped so the tests can
 # drop it to 0 and observe the lines without waiting.
 $script:PnAssembleProgressSeconds = 30
