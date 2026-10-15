@@ -126,3 +126,29 @@ Describe 'Get-PnAppErrorLogPath finds a real install''s log' {
         }
     }
 }
+
+Describe 'Get-PnAppFailureIndex reads disk-full events' {
+    BeforeAll {
+        # A REAL event from PlatinumNotesErrorLog.xml (2026-04-02), the machine name replaced.
+        # It names no file: disk-full is about the batch, not an album.
+        $script:diskFull = '<E2ETraceEvent xmlns="http://schemas.microsoft.com/2004/06/E2ETraceEvent"><System xmlns="http://schemas.microsoft.com/2004/06/windows/eventlog/system"><EventID>0</EventID><Type>3</Type><SubType Name="Error">0</SubType><Level>2</Level><TimeCreated SystemTime="2026-04-02T06:44:41.6097431Z" /><Source Name="PlatinumNotes" /><Correlation ActivityID="{00000000-0000-0000-0000-000000000000}" /><Execution ProcessName="Platinum Notes" ProcessID="9000" ThreadID="1" /><Channel/><Computer>PNBOX</Computer></System><ApplicationData><TraceData><DataItem>Version: 10.5.395.0</DataItem><DataItem>System.Runtime.InteropServices.COMException (0x80070070): There is not enough space on the disk.&#xD;&#xA;&#xD;&#xA;   at DirectShowLib.DsError.ThrowExceptionForHR(Int32 hr)&#xD;&#xA;   at Platinum_Notes.Audio.AudioJob.ProcessDirectShowMessages()</DataItem></TraceData></ApplicationData></E2ETraceEvent>'
+    }
+
+    It 'records when the newest one in the window happened, and condemns no file for it' {
+        $r = InModuleScope PnPipeline -Parameters @{ t = $script:diskFull } {
+            param($t)
+            Get-PnAppFailureIndex -Config @{} -Text $t -Since ([datetime]::new(2026, 4, 1, 0, 0, 0, [DateTimeKind]::Utc))
+        }
+        $r.DiskFullLastUtc | Should -Be ([datetime]::new(2026, 4, 2, 6, 44, 41, [DateTimeKind]::Utc).AddTicks(6097431))
+        @($r.Files.Keys).Count | Should -Be 0
+        $r.Licensing | Should -BeFalse
+    }
+
+    It 'ignores one from before the batch started' {
+        $r = InModuleScope PnPipeline -Parameters @{ t = $script:diskFull } {
+            param($t)
+            Get-PnAppFailureIndex -Config @{} -Text $t -Since ([datetime]::new(2026, 4, 3, 0, 0, 0, [DateTimeKind]::Utc))
+        }
+        $r.DiskFullLastUtc | Should -BeNullOrEmpty
+    }
+}

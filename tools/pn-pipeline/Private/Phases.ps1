@@ -1483,6 +1483,25 @@ function Invoke-PnCollectPhase {
     }
     catch { $pnFailures = $null }
 
+    # THE DISK BRAKE CHARGES NOTHING (2.53.0, spec 3.3). A batch the brake paused -- or one
+    # Platinum Notes logged 'not enough space on the disk' in -- can come back short because
+    # the disk was full, not because the albums are bad. Treated like a licensing failure: no
+    # strike and nothing to failed\. An event from before the last automatic redo does not
+    # count again.
+    $brakeFired = Test-PnBatchBrakeFired -Config $Config -Manifest $Manifest
+    if (-not $brakeFired -and $null -ne $pnFailures -and $pnFailures.PSObject.Properties['DiskFullLastUtc'] -and
+        $null -ne $pnFailures.DiskFullLastUtc) {
+        $redoneAt = ConvertFrom-PnManifestTime -Text ([string]$Manifest.BrakeRedoneUtc)
+        if ($null -eq $redoneAt -or ([datetime]$pnFailures.DiskFullLastUtc) -gt $redoneAt) {
+            $brakeFired = $true
+            Add-PnManifestProperty -Manifest $Manifest -Name 'BrakeFired' -Value $true
+            Save-PnManifest -Config $Config -Manifest $Manifest
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'collect' -Batch $Manifest.BatchId -Message (
+                "Platinum Notes logged 'not enough space on the disk' during this batch " +
+                "($(([datetime]$pnFailures.DiskFullLastUtc).ToString('o'))): no album is charged for coming back short")
+        }
+    }
+
     # A LICENCE FAILURE IS NOT 40 BAD ALBUMS. PN refusing to process looks, album by album,
     # exactly like every album being defective -- and would quarantine the lot, spending a
     # retry on each simultaneously. Systemic instead: the batch is untouched and resumes
@@ -1500,7 +1519,7 @@ function Invoke-PnCollectPhase {
             -Message 'Platinum Notes logged a licensing failure and mastered nothing; the batch is held')
     }
 
-    if ($expected -gt 0 -and $anyOutput.Count -eq 0) {
+    if ($expected -gt 0 -and $anyOutput.Count -eq 0 -and -not $brakeFired) {
         # Not one output anywhere means PN's output folder or mirroring changed.
         return (New-PnPhaseResult -Success $false -Outcome 'systemic' `
             -Message "no outputs found under $($Config.PnOutputDir)")
@@ -1531,6 +1550,35 @@ function Invoke-PnCollectPhase {
             [void]$suspect.Add($a)
         }
     }
+    if ($brakeFired -and $short -gt 0) {
+        foreach ($s in $suspect) { $s | Add-Member -NotePropertyName RedoOutput -NotePropertyValue $true -Force }
+        Save-PnManifest -Config $Config -Manifest $Manifest
+        if ([string]::IsNullOrWhiteSpace([string]$Manifest.BrakeRedoneUtc)) {
+            # ONE AUTOMATIC REDO. The cause is known and has cleared -- the gate let this phase
+            # run, so the disk is above the brake again -- so this is not a pipeline fault.
+            # The same path `retry -Batch` takes for RedoOutput albums: their outputs go, their
+            # inputs stay, and PN masters them again.
+            $cleared = Reset-PnSuspectOutput -Config $Config -Manifest $Manifest
+            Add-PnManifestProperty -Manifest $Manifest -Name 'BrakeRedoneUtc' -Value ([datetime]::UtcNow.ToString('o'))
+            Add-PnManifestProperty -Manifest $Manifest -Name 'BrakeFired' -Value $false
+            Clear-PnBrakeRecord -Config $Config
+            Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'staged'
+            Write-PnDecision -Config $Config -Level 'WARN' -Event 'not-charged' -Batch $Manifest.BatchId `
+                -What "rewound to Process: $short album(s) came back short after the disk brake" `
+                -Cause 'the disk ran low during processing; the albums are not charged for it' `
+                -Next "Platinum Notes is handed the batch again and masters only what is missing ($cleared output folder(s) cleared first); once per batch"
+            Add-PnPendingAlert -Config $Config -Message (
+                "Batch $($Manifest.BatchId): the disk brake fired during processing and $short album(s) came back short. " +
+                "Nothing was quarantined; the batch is being mastered again (once).")
+            return (New-PnPhaseResult -Success $true -Outcome 'ok' -Manifest $Manifest -Message "brake redo: $short album(s) short")
+        }
+        return (New-PnSafetyResult -Manifest $Manifest -Key "brake-short:$($Manifest.BatchId)" -Message (
+            "Batch $($Manifest.BatchId): the disk brake fired again after the automatic redo, and $short album(s) are still " +
+            "short. Nothing was quarantined or charged; they stay in $($Config.PnInputDir) and $($Config.PnOutputDir). Free " +
+            "disk space, then pn-pipeline.ps1 retry -Batch '$($Manifest.BatchId)'"))
+    }
+    # Consumed: the batch came back whole despite the brake.
+    if ($brakeFired) { Clear-PnBrakeRecord -Config $Config }
     if (Test-PnMassQuarantine -Config $Config -Count $short -Retried $shortRetried -Total $judged) {
         # MARK THE ALBUMS WHOSE OUTPUT CANNOT BE TRUSTED. `retry -Batch` rewinds this batch to
         # Process, and Platinum Notes skips a track whose output already exists -- so a file

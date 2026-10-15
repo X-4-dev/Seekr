@@ -160,7 +160,7 @@ function Get-PnAppFailureIndex {
         [Parameter()][AllowEmptyString()][AllowNull()][string]$Text = $null
     )
 
-    $index = [PSCustomObject]@{ Files = @{}; Licensing = $false; Read = $false }
+    $index = [PSCustomObject]@{ Files = @{}; Licensing = $false; Read = $false; DiskFullLastUtc = $null }
 
     # $PSBoundParameters, NOT a $null test on $Text. A [string]-typed parameter COERCES
     # $null to the empty string -- at the default, and even when $null is passed explicitly,
@@ -206,6 +206,19 @@ function Get-PnAppFailureIndex {
             if ($when.ToUniversalTime() -lt $Since.ToUniversalTime()) { continue }
         }
 
+        # DISK FULL (2.53.0): PN's 0x80070070, 59 events in the production log. It names no
+        # FILE, so it marks no album permanent; Collect treats it as the disk brake, so no
+        # album is charged for it. The NEWEST event's time is kept, so an event from before
+        # Collect's one automatic redo does not trigger a second.
+        if ($t -match '0x80070070|not enough space on the disk') {
+            $dts = [regex]::Match($t, 'SystemTime="([^"]+)"')
+            $dw  = [datetime]::MinValue
+            if ($dts.Success -and [datetime]::TryParse($dts.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture,
+                                                       [Globalization.DateTimeStyles]::RoundtripKind, [ref]$dw)) {
+                $dw = $dw.ToUniversalTime()
+                if ($null -eq $index.DiskFullLastUtc -or $dw -gt $index.DiskFullLastUtc) { $index.DiskFullLastUtc = $dw }
+            }
+        }
         if ($t -match 'LicensingService|CheckLicense') { $index.Licensing = $true }
 
         $d = [regex]::Match($t, 'Unable to decode audio file:\s*([^&<\r\n]+)')

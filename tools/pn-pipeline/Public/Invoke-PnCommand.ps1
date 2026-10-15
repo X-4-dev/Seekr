@@ -223,6 +223,14 @@ function Invoke-PnCommand {
                 # Process phase return to pending, and a batch Collect stopped for too many
                 # short albums is rewound to Process -- PN masters only the missing tracks.
                 if (@('staged', 'processed') -contains [string]$m.Phase) {
+                    # THE BRAKE'S BOOKKEEPING STARTS AGAIN (2.53.0): an operator's rewind is a
+                    # fresh attempt with its own automatic redo, not judged on a brake already
+                    # dealt with.
+                    Add-PnManifestProperty -Manifest $m -Name 'BrakeFired' -Value $false
+                    Add-PnManifestProperty -Manifest $m -Name 'BrakeRedoneUtc' -Value ''
+                    Save-PnManifest -Config $Config -Manifest $m
+                    $brec = Get-PnBrakeRecord -Config $Config
+                    if ($null -ne $brec -and [string]$brec.BatchId -eq $Batch) { Clear-PnBrakeRecord -Config $Config }
                     $rq = Restore-PnProcessQuarantine -Config $Config -Manifest $m
                     if ($rq.Restored -gt 0 -or $rq.Skipped -gt 0) {
                         Write-PnOperatorLine ("$($rq.Restored) album(s) quarantined by the Process phase are pending again" +
