@@ -128,7 +128,12 @@
         Run from tools/pn-pipeline:
             powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; .\Measure-PnMutationCoverage.ps1"
 
-        Takes about ten minutes: every mutation runs five test files.
+        Takes about three hours: 387 mutations took 3h05m on 2026-10-16, each running its
+        own test files. Prefer .\Watch-PnMutationRun.ps1, which runs this behind four
+        preflight guards. Either way, one line per mutation is printed as it starts
+        ("[ 57/388] 09:12:40  elapsed 0h42m  eta 11:05  <name>  [<file>]"): if the newest
+        line is far older than the spacing between earlier ones, the mutation it names is
+        the one that is stuck.
 #>
 [CmdletBinding()]
 param(

@@ -765,8 +765,13 @@ No Platinum Notes, no desktop and no network required: both seams have mocks. Ex
 powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; .\Measure-PnMutationCoverage.ps1"
 ```
 
-**Prefer `Watch-PnMutationRun.ps1`**, which runs exactly that and adds what a ~90-minute
-silent job needs — progress (`-Report` from a second shell) and four preflight guards:
+A full run takes about **three hours** (387 mutations took 3h05m on 2026-10-16; the rate
+falls as it goes). The harness prints one line per mutation as it starts — count, time,
+elapsed, ETA, the mutation's name and file — so a run is never silent: if the newest line
+is far older than the spacing between earlier ones, the mutation it names is stuck.
+
+**Prefer `Watch-PnMutationRun.ps1`**, which runs exactly that and adds progress from a
+second shell (`-Report`) and four preflight guards:
 
 ```powershell
 powershell.exe -NoProfile -File .\Watch-PnMutationRun.ps1
@@ -807,7 +812,7 @@ Five real gaps, and two of them were in tests that long predate this work:
 
 It edits source files in place and restores them from their original bytes in a `finally`;
 it refuses to start if those files are dirty in git, so a crash mid-run is always
-recoverable with `git checkout -- tools/pn-pipeline`. It takes about ten minutes.
+recoverable with `git checkout -- tools/pn-pipeline`.
 
 **A mutation that does not apply is reported separately, never counted as a pass.** The
 source it was written against can move, and a silently unapplied mutation looks exactly

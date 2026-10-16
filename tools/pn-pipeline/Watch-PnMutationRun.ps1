@@ -4,25 +4,31 @@
     setups that silently produce a wrong answer.
 
 .DESCRIPTION
-    The harness is a ~90-minute job that prints nothing until it finishes. This runs it,
+    The harness is a long job: 387 mutations took 3h05m on 2026-10-16. This runs it,
     records one timestamped line per mutation, and answers "how far in, how fast, when
     will it be done" from another shell while it works.
+
+    SINCE 2026-10-16 THE HARNESS ALSO PRINTS ITS OWN PROGRESS: one plain line per mutation
+    as it starts ("[ 57/388] 09:12:40  elapsed 0h42m  eta 11:05  <name>  [<file>]") and a
+    "mutations finished" line, so a run started WITHOUT this wrapper is no longer a black
+    box. Those lines land in the harness log tee'd below. This wrapper is still the way to
+    run it: the four guards are the reason, and -Report reads its own progress file.
 
     It is a wrapper, not a second harness: every verdict still comes from
     Measure-PnMutationCoverage.ps1, unchanged. What this adds is progress, and four
     guards, all four of which come from runs that were actually lost.
 
-    WHY PROGRESS NEEDS A WRAPPER AT ALL. Per-mutation progress goes to `Write-Progress`,
-    which is a progress stream: it never lands in a redirected file, so a backgrounded run
-    is a black box for its whole duration, and everything it reports is printed at the end.
-    Handoff §14f-ii reads the WORKING TREE instead -- correct, but it spends a `git` call
-    per check and the harness runs its own `git status` at `:302`, `:314` and `:1297`.
+    WHY PROGRESS NEEDED A WRAPPER (until 2026-10-16). The harness's only per-mutation
+    progress was `Write-Progress`, which is a progress stream: it never lands in a
+    redirected file, so a backgrounded run was a black box for its whole duration.
+    Handoff §14f-ii reads the WORKING TREE instead -- the mutation under test is on disk,
+    so `git diff` names it -- correct, but it spends a `git` call per check and the
+    harness runs its own `git status` at the start and the end.
 
     Here, `Write-Progress` is shadowed by a `function global:Write-Progress`. Functions
     outrank cmdlets in command resolution and a child script inherits the global scope, so
-    the harness's own calls land in a file. Nothing in the harness is edited -- which is
-    the point, because it refuses to start on a dirty tree and adding logging to it would
-    BE the dirt.
+    the harness's own calls land in a file, which -Report reads. That still works, and
+    stays: -Report's rate and ETA come from it.
 
     THE FOUR GUARDS.
 
@@ -50,7 +56,7 @@
 
     4. The anchors are checked FIRST, read-only and in about a second. An orphaned anchor
        cannot be expressed as a mutation, so it is neither a kill nor a survivor; finding
-       that out 90 minutes in is the expensive way. This also yields the mutation TOTAL,
+       that out hours in is the expensive way. This also yields the mutation TOTAL,
        so the count is never hardcoded here and cannot rot as the list grows.
 
     AND ONE THING IT CLEANS UP AFTER. Sources are restored in a `finally`, which a process
@@ -79,7 +85,8 @@
 
 .EXAMPLE
     .\Watch-PnMutationRun.ps1
-    The full sweep, ~90 minutes. Needs a clean tree.
+    The full sweep, about three hours (387 mutations took 3h05m on 2026-10-16). Needs a
+    clean tree.
 
 .EXAMPLE
     .\Watch-PnMutationRun.ps1 -Report
@@ -230,7 +237,7 @@ if (-not $m.Success) {
     $anchorOut | ForEach-Object { Write-Host "  $_" }
     throw ("Refusing to run: not every anchor matches exactly once. An orphaned anchor cannot be " +
            "expressed as a mutation, so it is neither a kill nor a survivor -- and finding that out " +
-           "90 minutes in is the expensive way. Fix the anchors first (see handoff section 15b).")
+           "hours in is the expensive way. Fix the anchors first (see handoff section 15b).")
 }
 $total = [int]$m.Groups[1].Value
 Write-Ok "all $total anchors match exactly once"
@@ -258,7 +265,7 @@ function global:Write-Progress {
 Write-Head "Running $total mutation(s)"
 Write-Note "progress: .\Watch-PnMutationRun.ps1 -Report"
 Write-Note "log:      $LogPath"
-if (-not $Only) { Write-Note 'expect about 90 minutes; the rate falls as it goes' }
+if (-not $Only) { Write-Note 'expect about three hours (3h05m for 387 on 2026-10-16); the rate falls as it goes' }
 
 $runArgs = @{}
 if ($Only) { $runArgs['Only'] = $Only }
