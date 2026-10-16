@@ -186,7 +186,7 @@ means stop.
 > **Read the skipped count, not just the failures.** 60 tests run the real claim and ship
 > shell commands through Git Bash, and skip without it — leaving `Failed: 0` on a run that
 > never touched the production claim seam. A `WARNING: Git Bash not found` line means
-> install Git for Windows and run this again. Current expected total is **1,050 passed**.
+> install Git for Windows and run this again. Current expected total is **1,678 passed** (2.53.1, 2026-10-16).
 
 ## Step 4 — Install and configure Platinum Notes 10
 

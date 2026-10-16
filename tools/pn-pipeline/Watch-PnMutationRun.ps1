@@ -47,9 +47,10 @@
        `:143` and `PnPipeline.psm1:1`'s are module/script scope and are in force during
        the successful kills, so neither is the hazard. Only the session's is.
 
-    2. Git Bash must be on PATH, or 60 tests silently SKIP and every mutation on the claim
+    2. Git Bash must be found, or 60 tests silently SKIP and every mutation on the claim
        and ship shell seams goes unkilled for a reason that has nothing to do with the
-       code. DEPLOY.md's prerequisites still do not mention Git.
+       code. Found the way the tests find it (Get-PnTestBash), and only GIT Bash counts:
+       until 2026-10-16 any bash.exe on PATH passed, including WSL's System32\bash.exe. DEPLOY.md's prerequisites still do not mention Git.
 
     3. Windows PowerShell 5.1, not pwsh 7 -- four child-process tests fail under 7 for
        launcher reasons unrelated to the code, which would read as kills.
@@ -210,19 +211,19 @@ if ($PSVersionTable.PSEdition -eq 'Core') {
 Write-Ok "Windows PowerShell $($PSVersionTable.PSVersion)"
 
 # 2. Git Bash, or 60 tests vanish and take the claim/ship seam coverage with them.
-if (-not (Get-Command bash.exe -ErrorAction SilentlyContinue)) {
-    $gitBash = 'C:\Program Files\Git\bin'
-    if (Test-Path -LiteralPath (Join-Path $gitBash 'bash.exe')) {
-        $env:PATH = $gitBash + ';' + $env:PATH
-        Write-Note "added '$gitBash' to PATH for this run"
-    }
+# Asks the SAME function the tests use, so the guard and the tests cannot disagree. It used
+# to accept any bash.exe on PATH -- on a box with WSL, C:\Windows\System32\bash.exe, which
+# is not Git Bash -- so with Git missing the guard passed. The tests find bash themselves;
+# PATH is not touched.
+. (Join-Path $PSScriptRoot 'tests\ClaimTestHelpers.ps1')
+$testBash = Get-PnTestBash
+if ($null -eq $testBash) {
+    throw ("Refusing to run: Git Bash not found (any other bash.exe, such as WSL's, does not count). " +
+           "60 tests would SKIP rather than fail -- the only behavioural coverage of the production " +
+           "claim and ship seams -- and every mutation watching them would go unkilled for a reason " +
+           "that is not about the code. Install Git for Windows.")
 }
-if (-not (Get-Command bash.exe -ErrorAction SilentlyContinue)) {
-    throw ("Refusing to run: bash.exe is not on PATH. 60 tests would SKIP rather than fail -- the " +
-           "only behavioural coverage of the production claim and ship seams -- and every mutation " +
-           "watching them would go unkilled for a reason that is not about the code. Install Git for Windows.")
-}
-Write-Ok 'Git Bash is on PATH'
+Write-Ok "Git Bash: $testBash"
 
 # 4. Anchors, read-only, ~1s, and it gives us the total without hardcoding it.
 $anchorArgs = @{ CheckAnchors = $true }

@@ -14,13 +14,31 @@ function Get-PnTestBash {
         inventory parser's "tolerant is not silent", which this codebase has already paid
         for once. The warning below is the whole fix; PATH is searched too, so a
         non-default Git install stops counting as absent.
+
+        ONLY GIT BASH COUNTS (2026-10-16). Any bash.exe on PATH used to be accepted, and on
+        a box with WSL the first one is C:\Windows\System32\bash.exe -- WSL's launcher, a
+        Linux shell that cannot read the /c/... paths these tests hand it. With Git
+        missing, the tests would have run against it rather than skip, and
+        Watch-PnMutationRun.ps1's guard (which asks this same function) would have passed.
+        A candidate is accepted only inside a Git for Windows tree (Test-PnGitBashPath).
+        Git's own location on PATH is searched as well, for an install outside Program Files.
     #>
     $candidates = @('C:\Program Files\Git\bin\bash.exe', 'C:\Program Files\Git\usr\bin\bash.exe')
     $onPath = (Get-Command bash.exe -ErrorAction SilentlyContinue | Select-Object -First 1)
     if ($onPath) { $candidates += [string]$onPath.Source }
+    $git = (Get-Command git.exe -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if ($git) {
+        # <root>\cmd\git.exe, <root>\bin\git.exe or <root>\mingw64\bin\git.exe: bash is
+        # <root>\bin\bash.exe, one or two levels up.
+        $d = Split-Path -Parent ([string]$git.Source)
+        foreach ($up in 1..2) {
+            $d = Split-Path -Parent $d
+            if ($d) { $candidates += (Join-Path $d 'bin\bash.exe') }
+        }
+    }
 
     foreach ($p in $candidates) {
-        if (-not [string]::IsNullOrWhiteSpace($p) -and (Test-Path -LiteralPath $p)) { return $p }
+        if (Test-PnGitBashPath -Path $p) { return $p }
     }
 
     # Once per process, however many files ask.
@@ -32,6 +50,24 @@ function Get-PnTestBash {
                        'treating this run as an acceptance gate. Checked: ' + ($candidates -join '; '))
     }
     return $null
+}
+
+function Test-PnGitBashPath {
+    <#
+        True when $Path is a bash.exe inside a Git for Windows tree: <root>\bin\bash.exe or
+        <root>\usr\bin\bash.exe, where <root> holds cmd\git.exe. Decided from the layout,
+        never by running it -- running System32\bash.exe starts WSL.
+    #>
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    if ((Split-Path -Leaf $Path) -ne 'bash.exe') { return $false }
+    $bin = Split-Path -Parent $Path
+    if ((Split-Path -Leaf $bin) -ne 'bin') { return $false }
+    $root = Split-Path -Parent $bin
+    if ((Split-Path -Leaf $root) -eq 'usr') { $root = Split-Path -Parent $root }
+    if ([string]::IsNullOrWhiteSpace($root)) { return $false }
+    return (Test-Path -LiteralPath (Join-Path $root 'cmd\git.exe') -PathType Leaf)
 }
 
 function ConvertTo-PnMsysPath {

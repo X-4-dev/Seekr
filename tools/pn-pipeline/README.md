@@ -736,7 +736,7 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
 ```
 
 No Platinum Notes, no desktop and no network required: both seams have mocks. Expect
-**1,050 passed, 0 failed — and 0 skipped**.
+**1,678 passed, 0 failed — and 0 skipped** (2.53.1, 2026-10-16; about 13 minutes).
 
 > **`Skipped` is the number to read, not just `Failed`.** 60 tests across six files run the
 > real claim and ship shell commands through **Git Bash**, and they are the only
