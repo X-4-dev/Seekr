@@ -305,7 +305,8 @@
     # quarantine 4-6 (silence tracks, short rips), so keep it above that. A whole batch of
     # more than two albums failing at once also stops, whatever this says. Since 2.52.2,
     # albums Collect finds short that came through the retry source (they already failed
-    # once) are not counted against this. Reloads live.
+    # once) are not counted against this; since 2.53.1, not against the whole-batch rule
+    # either, so a batch made only of retries quarantines as usual. Reloads live.
     # MaxBatchQuarantines  = 10
 
     # How long a failed\ entry may wait for its retry before Housekeep deletes it anyway

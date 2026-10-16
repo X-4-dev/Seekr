@@ -72,8 +72,17 @@ function Test-PnMassQuarantine {
         10 read as an outage, and every watchdog restart re-judged the same 11 for hours.
         An album that already failed on its own is evidence about the album, and the number
         of them is bounded by the previous batch's own limit -- so they would otherwise
-        carry one batch's quarantines into the next batch's count. The whole-batch rule
-        still counts them: a PN that masters nothing is an outage whoever's albums it had.
+        carry one batch's quarantines into the next batch's count.
+
+        NOR AGAINST THE WHOLE-BATCH RULE (operator, 2026-10-16, 2.53.1). Overnight on 10-16
+        both pipelines drained their sources, and the next batch on each was nothing but the
+        6 and 7 albums the batch before had quarantined. Platinum Notes refused the same
+        tracks again, so every album came back short -- "a whole batch" -- and Collect
+        stopped as an outage, re-judging the same albums every watchdog restart until
+        morning. A batch of known failures failing is the expected result, not an outage.
+        So the whole-batch rule is over the albums NOT from the retry source: every one of
+        them short, and more than PnWholeBatchFloor of them. A PN that masters nothing at
+        all is still stopped, by Collect's "no outputs found" check before this is asked.
     #>
     [CmdletBinding()]
     param(
@@ -89,10 +98,14 @@ function Test-PnMassQuarantine {
         # unless the batch is only one or two albums: "A single album should be deleted as
         # before, but it shouldn't be applied to the entire batch" (operator, 2026-10-07).
         # 0 (not given) leaves only the MaxBatchQuarantines test.
-        [int]$Total = 0
+        [int]$Total = 0,
+        # How many of $Total came from the retry source, short or not. Only Collect passes
+        # it, with -Retried; the whole-batch rule is over the rest.
+        [int]$RetriedTotal = 0
     )
     if (($Count - $Retried) -gt (Get-PnMaxBatchQuarantines -Config $Config)) { return $true }
-    return ($Total -gt $script:PnWholeBatchFloor -and $Count -ge $Total)
+    $fresh = $Total - $RetriedTotal
+    return ($fresh -gt $script:PnWholeBatchFloor -and ($Count - $Retried) -ge $fresh)
 }
 
 function New-PnMassQuarantineStop {
@@ -111,13 +124,18 @@ function New-PnMassQuarantineStop {
         [Parameter(Mandatory)][string]$Where,
         # A Platinum Notes outage: stopped whatever the count, so the line says that rather
         # than quoting a limit the batch may be under.
-        [switch]$Outage
+        [switch]$Outage,
+        # The -Retried given to Test-PnMassQuarantine, so the line names the rule that fired.
+        [int]$Retried = 0
     )
     $max = Get-PnMaxBatchQuarantines -Config $Config
+    # Until 2.53.1 every non-outage stop quoted the limit, even a whole batch of 6 under it.
     $rule = if ($Outage) {
         'A Platinum Notes outage is never charged to the albums'
-    } else {
+    } elseif (($Count - $Retried) -gt $max) {
         "More than MaxBatchQuarantines ($max) from one batch is treated as a fault in the pipeline"
+    } else {
+        "A whole batch of more than $($script:PnWholeBatchFloor) album(s) failing is treated as a fault in the pipeline"
     }
     $msg = ("pipeline failure, not $Count bad album(s): $What. $rule, so nothing was quarantined, " +
             "copied or deleted; the albums stay $Where and the pipeline stops. Fix the cause, then " +

@@ -1539,17 +1539,19 @@ function Invoke-PnCollectPhase {
     # the inbox and the outbox, with the pipeline stopped. Quarantining them one by one as
     # they were found would have copied hundreds into failed\ before the count was known.
     # The listing is kept and reused by the loop below, so each album's outputs are read once.
-    # Short albums that came through the retry source are counted apart: they do not count
-    # toward MaxBatchQuarantines (see Test-PnMassQuarantine).
+    # Albums that came through the retry source are counted apart: they count toward neither
+    # MaxBatchQuarantines nor the whole-batch rule (see Test-PnMassQuarantine).
     $short = 0
     $shortRetried = 0
     $judged = 0
+    $judgedRetried = 0
     $foundBy = @{}
     $suspect = New-Object System.Collections.ArrayList
     foreach ($a in @($Manifest.Albums)) {
         if ($a.Status -ne 'pending') { continue }
         $judged++
         $albSrc = Get-PnAlbumSource -Album $a
+        if ($albSrc -eq $script:PnRetrySource) { $judgedRetried++ }
         $outDir = Get-PnSourceStagePath -InputDir $Config.PnOutputDir -Source $albSrc -RelPath $a.RelPath
         $foundBy[$outDir] = @(Get-ChildItem -LiteralPath $outDir -File -Filter '*_pn.*' -ErrorAction SilentlyContinue)
         if ($foundBy[$outDir].Count -lt $a.TrackCount -or $stillOpen.ContainsKey($outDir)) {
@@ -1587,7 +1589,8 @@ function Invoke-PnCollectPhase {
     }
     # Consumed: the batch came back whole despite the brake.
     if ($brakeFired) { Clear-PnBrakeRecord -Config $Config }
-    if (Test-PnMassQuarantine -Config $Config -Count $short -Retried $shortRetried -Total $judged) {
+    if (Test-PnMassQuarantine -Config $Config -Count $short -Retried $shortRetried -Total $judged `
+            -RetriedTotal $judgedRetried) {
         # MARK THE ALBUMS WHOSE OUTPUT CANNOT BE TRUSTED. `retry -Batch` rewinds this batch to
         # Process, and Platinum Notes skips a track whose output already exists -- so a file
         # it still had open here (half-written) would survive the re-run, pass this count,
@@ -1599,10 +1602,10 @@ function Invoke-PnCollectPhase {
         Save-PnManifest -Config $Config -Manifest $Manifest
         $whatShort = "$short album(s) came back from Platinum Notes incomplete or still open"
         if ($shortRetried -gt 0) {
-            $whatShort += " ($shortRetried of them retried, not counted toward MaxBatchQuarantines)"
+            $whatShort += " ($shortRetried of them retried, not counted)"
         }
         return (New-PnMassQuarantineStop -Config $Config -Manifest $Manifest -Phase 'collect' -Count $short `
-            -What $whatShort `
+            -Retried $shortRetried -What $whatShort `
             -Where "in $($Config.PnInputDir) and $($Config.PnOutputDir) (retry -Batch re-drives Platinum Notes, which masters only the missing tracks)")
     }
 

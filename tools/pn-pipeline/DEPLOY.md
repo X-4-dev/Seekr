@@ -1084,6 +1084,28 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.53.1.** Nothing to do, and no new keys. One fix:
+
+- **A batch made only of retried albums no longer stops as "a whole batch".** Overnight
+  on 2026-10-16 both pipelines drained their sources. On each, the next batch
+  (`2026-10-16T043627`, `2026-10-16T051756`) was only the 6 and 7 albums that the
+  batch before had quarantined, brought back through the retry source. Platinum Notes
+  refused the same tracks again, so every album came back short. The whole-batch rule
+  still counted retried albums (2.52.2 left it that way on purpose), so Collect called
+  it an outage. Every watchdog restart then judged the same albums again and stopped
+  again, until morning. Platinum Notes was mastering fine: the "no outputs found" stop,
+  which runs before this rule, did not fire. The whole-batch rule now looks only at
+  albums *not* from the retry source: it stops when every one of those is short and
+  there are more than two of them. A batch made only of retries is quarantined as
+  usual, and each album's second strike deletes it. A Platinum Notes that masters
+  nothing at all is still stopped by the "no outputs found" check.
+- The stop message names the rule that fired. Until now every Collect and Ship stop
+  quoted "More than MaxBatchQuarantines (10)", even for a whole batch of 6. A
+  whole-batch stop now reads "A whole batch of more than 2 album(s) failing ...".
+
+  **A batch held by this before the upgrade** needs nothing extra. On the next restart
+  Collect judges it again under the new rule and quarantines its albums.
+
 **Upgrading to 2.53.0 (the safety gate).** One step to do first, once:
 
 1. `.\pn-control.ps1 stop`, and wait for it.

@@ -1123,11 +1123,23 @@ $mutations = @(
        From='    if (($Count - $Retried) -gt (Get-PnMaxBatchQuarantines -Config $Config)) { return $true }'
        To  ='    if ($Count -gt (Get-PnMaxBatchQuarantines -Config $Config)) { return $true }'; Tests=$tBatchFail }
     @{ F=$Q; N='mass stop: a whole batch failing no longer stops'
-       From='    return ($Total -gt $script:PnWholeBatchFloor -and $Count -ge $Total)'
+       From='    return ($fresh -gt $script:PnWholeBatchFloor -and ($Count - $Retried) -ge $fresh)'
        To  ='    return $false'; Tests=$tBatchFail }
     @{ F=$P; N='mass stop: Collect never counts its retried albums'
        From='            if ($albSrc -eq $script:PnRetrySource) { $shortRetried++ }'
        To  ='            '; Tests=$tBatchFail }
+
+    # ------------- the mass-quarantine stop: a batch of only retries (2026-10-16, 2.53.1)
+    # The 10-16 defect: both pipelines' retry-only batches read as "a whole batch" all night.
+    @{ F=$Q; N='mass stop: the whole-batch rule counts retried albums again'
+       From='    $fresh = $Total - $RetriedTotal'
+       To  ='    $fresh = $Total'; Tests=$tBatchFail }
+    @{ F=$P; N='mass stop: Collect never counts the retried albums it judged'
+       From='        if ($albSrc -eq $script:PnRetrySource) { $judgedRetried++ }'
+       To  ='        '; Tests=$tBatchFail }
+    @{ F=$Q; N='mass stop: a whole-batch stop quotes MaxBatchQuarantines again'
+       From='    } elseif (($Count - $Retried) -gt $max) {'
+       To  ='    } elseif ($true) {'; Tests=$tBatchFail }
 
     # ---------------------------- PnWorker.ps1: the Platinum Notes boundary (2026-09-22)
     # §11e ranks this second for "where the next defect is": the most timing-dependent

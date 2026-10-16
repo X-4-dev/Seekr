@@ -172,14 +172,34 @@ Describe 'Collect: retried albums do not count toward MaxBatchQuarantines' {
         Get-BfFailedFiles -Config $cfg | Should -BeNullOrEmpty
     }
 
-    It 'still stops when a whole batch of retried albums comes back short' {
+    # 2026-10-16, batches 2026-10-16T043627 and 2026-10-16T051756. Both pipelines drained
+    # their sources; the next batch on each was only the 6 / 7 albums the batch before had
+    # quarantined. PN refused the same tracks, every album came back short, and until 2.53.1
+    # the whole-batch rule called that an outage and stopped every restart until morning.
+    It 'quarantines a batch made only of retried albums that all come back short' {
         $cfg = New-BfConfig
-        $m = New-BfBatch -Config $cfg -BatchId 'RC3' -Count 3 -Mastered 0 -Retry 3 -Phase 'processed'
-        # One album mastered somewhere else in the outbox, so this is not the "no outputs
-        # anywhere" stop that runs before the count.
+        $m = New-BfBatch -Config $cfg -BatchId 'RC3' -Count 6 -Mastered 0 -Retry 6 -Phase 'processed'
+        # PN mastered something (the night's albums had 21 of 26 etc.), so this is not the
+        # "no outputs anywhere" stop that runs before the count.
         $other = Join-Path $cfg.PnOutputDir 'elsewhere'
         New-Item -ItemType Directory -Path $other -Force | Out-Null
         Set-Content -LiteralPath (Join-Path $other '01_pn.mp3') -Value 'b' -NoNewline
+
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg; m = $m } {
+            param($c, $m)
+            Mock Invoke-RestMethod { }
+            $res = Invoke-PnCollectPhase -Config $c -Manifest $m
+            [PSCustomObject]@{ Outcome = $res.Outcome
+                               Quarantined = @(@($m.Albums) | Where-Object { $_.Status -eq 'quarantined' }).Count }
+        }
+
+        $r.Outcome     | Should -Be 'ok'
+        $r.Quarantined | Should -Be 6
+    }
+
+    It 'still stops a retry-only batch when Platinum Notes mastered nothing at all' {
+        $cfg = New-BfConfig
+        $m = New-BfBatch -Config $cfg -BatchId 'RC5' -Count 6 -Mastered 0 -Retry 6 -Phase 'processed'
 
         $r = InModuleScope PnPipeline -Parameters @{ c = $cfg; m = $m } {
             param($c, $m)
@@ -188,6 +208,30 @@ Describe 'Collect: retried albums do not count toward MaxBatchQuarantines' {
         }
 
         $r | Should -Be 'systemic'
+        Get-BfFailedFiles -Config $cfg | Should -BeNullOrEmpty
+    }
+
+    It 'still stops when every album not retried comes back short' {
+        $cfg = New-BfConfig
+        # Albums 1-3 new, 4-6 retried, none mastered: all three new albums short. 6 short
+        # is under the limit, so this is the whole-batch rule, and the line must say so.
+        $m = New-BfBatch -Config $cfg -BatchId 'RC4' -Count 6 -Mastered 0 -Retry 3 -Phase 'processed'
+        $other = Join-Path $cfg.PnOutputDir 'elsewhere'
+        New-Item -ItemType Directory -Path $other -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $other '01_pn.mp3') -Value 'b' -NoNewline
+
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg; m = $m } {
+            param($c, $m)
+            Mock Invoke-RestMethod { }
+            $res = Invoke-PnCollectPhase -Config $c -Manifest $m
+            [PSCustomObject]@{ Outcome = $res.Outcome
+                               Log = (@(Get-ChildItem -LiteralPath $c.LogDir -Filter 'pipeline-*.log' |
+                                          ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n") }
+        }
+
+        $r.Outcome | Should -Be 'systemic'
+        $r.Log     | Should -Match 'A whole batch of more than 2 album\(s\) failing'
+        $r.Log     | Should -Not -Match 'More than MaxBatchQuarantines' -Because '6 short, 3 of them retried, is under the limit of 10'
         Get-BfFailedFiles -Config $cfg | Should -BeNullOrEmpty
     }
 }
@@ -392,21 +436,27 @@ Describe 'Test-PnMassQuarantine: more than a few, or a whole batch of more than 
         } | Should -Be $Expected
     }
 
-    # -Retried leaves the limit, never the whole-batch rule: a PN that masters nothing is
-    # an outage whoever's albums it was given.
-    It 'answers <Expected> for <Count> of <Total> with <Retried> retried' -TestCases @(
-        @{ Count = 11; Retried = 5;  Total = 551; Expected = $false }
-        @{ Count = 15; Retried = 5;  Total = 551; Expected = $false }
-        @{ Count = 16; Retried = 5;  Total = 551; Expected = $true }
-        @{ Count = 11; Retried = 0;  Total = 551; Expected = $true }
-        @{ Count = 3;  Retried = 3;  Total = 3;   Expected = $true }
-        @{ Count = 12; Retried = 12; Total = 12;  Expected = $true }
-        @{ Count = 2;  Retried = 2;  Total = 2;   Expected = $false }
+    # Retried albums (-Retried short of -RetriedTotal in the batch) count toward neither
+    # rule since 2.53.1: the whole-batch rule is over the albums not retried. A PN that
+    # masters nothing at all is Collect's "no outputs found" stop, before this is asked.
+    It 'answers <Expected> for <Count> of <Total> with <Retried> of <RetriedTotal> retried' -TestCases @(
+        @{ Count = 11; Retried = 5;  RetriedTotal = 5;  Total = 551; Expected = $false }
+        @{ Count = 15; Retried = 5;  RetriedTotal = 5;  Total = 551; Expected = $false }
+        @{ Count = 16; Retried = 5;  RetriedTotal = 5;  Total = 551; Expected = $true }
+        @{ Count = 11; Retried = 0;  RetriedTotal = 5;  Total = 551; Expected = $true }
+        @{ Count = 3;  Retried = 3;  RetriedTotal = 3;  Total = 3;   Expected = $false }
+        @{ Count = 6;  Retried = 6;  RetriedTotal = 6;  Total = 6;   Expected = $false }
+        @{ Count = 12; Retried = 12; RetriedTotal = 12; Total = 12;  Expected = $false }
+        @{ Count = 2;  Retried = 2;  RetriedTotal = 2;  Total = 2;   Expected = $false }
+        @{ Count = 6;  Retried = 3;  RetriedTotal = 3;  Total = 6;   Expected = $true }
+        @{ Count = 5;  Retried = 2;  RetriedTotal = 3;  Total = 6;   Expected = $true }
+        @{ Count = 4;  Retried = 3;  RetriedTotal = 3;  Total = 6;   Expected = $false }
+        @{ Count = 4;  Retried = 2;  RetriedTotal = 4;  Total = 6;   Expected = $false }
     ) {
-        param($Count, $Retried, $Total, $Expected)
-        InModuleScope PnPipeline -Parameters @{ n = $Count; r = $Retried; t = $Total } {
-            param($n, $r, $t)
-            Test-PnMassQuarantine -Config @{ MaxBatchQuarantines = 10 } -Count $n -Retried $r -Total $t
+        param($Count, $Retried, $RetriedTotal, $Total, $Expected)
+        InModuleScope PnPipeline -Parameters @{ n = $Count; r = $Retried; rt = $RetriedTotal; t = $Total } {
+            param($n, $r, $rt, $t)
+            Test-PnMassQuarantine -Config @{ MaxBatchQuarantines = 10 } -Count $n -Retried $r -Total $t -RetriedTotal $rt
         } | Should -Be $Expected
     }
 }
