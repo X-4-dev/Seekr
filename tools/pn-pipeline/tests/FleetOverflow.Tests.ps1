@@ -146,6 +146,28 @@ Describe 'New-PnFleetResult builds overflow sources' {
         $r = Invoke-FleetResult -Workers @((New-Row -Name 'stack1' -OvHost 'box.example.net' -OvKey ''))
         @($r.Sources | Where-Object { $_.Tier -eq 1 }).Count | Should -Be 0
     }
+    # Found by the mutation harness, 2026-10-16: the stack loop's twins of these two were
+    # watched, the overflow loop's never were.
+    It 'pins the box''s host key even when the config accepts any' {
+        # A top-level AcceptAnySshHostKey left on must not reach a host the STACK chose:
+        # that is the one connection where an unpinned key hands PN's key to a stranger.
+        $cfg = $script:Cfg.Clone()
+        $cfg['AcceptAnySshHostKey'] = $true
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg; w = @((New-Row -Name 'stack1' -OvHost 'box.example.net')) } {
+            param($c, $w) New-PnFleetResult -Config $c -Workers $w -Ok $true -FromCache $false -FailureReason ''
+        }
+        $ov = @($r.Sources | Where-Object { $_.Tier -eq 1 })[0]
+        [bool]$ov['AcceptAnySshHostKey'] | Should -BeFalse
+    }
+    It 'skips a box whose source name a stack already holds' {
+        # Two sources of one name share one staging folder, _src_<name>\.
+        $ovName = InModuleScope PnPipeline {
+            Get-PnOverflowSourceName -Key (Get-PnOverflowKey -HostKey 'ssh-ed25519 255 SHA256:BOXKEY' -Path '/home/overflow')
+        }
+        $r = Invoke-FleetResult -Workers @((New-Row -Name $ovName -OvHost 'box.example.net'))
+        @($r.Sources | Where-Object { $_.Name -eq $ovName }).Count | Should -Be 1
+        @($r.Sources | Where-Object { $_.Tier -eq 1 }).Count | Should -Be 0
+    }
 }
 
 Describe 'Only allowlisted overflow boxes are gathered from (review I4)' {

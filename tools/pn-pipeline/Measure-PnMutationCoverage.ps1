@@ -2,9 +2,9 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **382 mutations across 36 files** at 2.53.0, heaviest first --
-        Phases 36, Transfer 35, Quarantine 33, Start-PnPipeline 24, ClaimFlow 24, Budget 22,
-        PnWorker 23, Batch 17, Atomic 13, Disk 13, Fleet 12, StatusVerdict 11,
+        SCOPE, kept honest: **388 mutations across 36 files** at 2.53.1, heaviest first --
+        Phases 37, Quarantine 36, Transfer 35, Start-PnPipeline 24, ClaimFlow 24, Budget 22,
+        PnWorker 23, Batch 17, Fleet 14, Atomic 13, Disk 13, StatusVerdict 11,
         Reconnect-PnConsole 10, Claims 9, Invoke-PnCommand 9, State 8, Config 8, PnErrors 8,
         AlbumDelete 8, ConfigReload 6, Albums 6, Logging 6, ClaimsLocal 5, WatcherProcess 5,
         pn-control 5, AssembleState 4, Safety 4, ClaimsRemote 3, Ownership 3, PnTemp 3,
@@ -232,7 +232,9 @@ $tFleet = @((Join-Path $mod 'tests\Fleet.Tests.ps1'),
             (Join-Path $mod 'tests\FleetRebuild.Tests.ps1'),
             (Join-Path $mod 'tests\FleetPipeline.Tests.ps1'),
             (Join-Path $mod 'tests\MultiSource.Tests.ps1'),
-            (Join-Path $mod 'tests\Aggregate.Tests.ps1'))
+            (Join-Path $mod 'tests\Aggregate.Tests.ps1'),
+            # Added 2026-10-16: the overflow-box loop's tests were never in this set.
+            (Join-Path $mod 'tests\FleetOverflow.Tests.ps1'))
 # original run time and the unkillable-tests report built from $tests are unchanged.
 $tShell  = @((Join-Path $mod 'tests\ClaimCommands.Tests.ps1'),
              (Join-Path $mod 'tests\ClaimShell.Tests.ps1'),
@@ -394,9 +396,13 @@ $mutations = @(
     # The give-up path clears its pull counter ONLY when the album was moved off the
     # source. Unconditional clearing re-offers a permanently unpullable album in every
     # future batch, because the counter is Batch.ps1's only filter for it.
+    # RE-ANCHORED 2026-10-16: since 9397e6cf (2026-09-30) the clear lives in the MOVED
+    # branch, so the mutation now clears it in the NOT-MOVED branch as well.
     @{ F=$CF; N='the pull counter is cleared even when the album never left the source'
-       From='    if ($excludedAtSource) { Clear-PnAttempt -Config $Config -Key $pullKey }'
-       To  ='    Clear-PnAttempt -Config $Config -Key $pullKey'; Tests=$tNew }
+       From='            if ($verdict -ne ''GONE'') { Add-PnManifestProperty -Manifest $Album -Name ''ReleasePending'' -Value $true }'
+       To  ='            Clear-PnAttempt -Config $Config -Key $pullKey
+            if ($verdict -ne ''GONE'') { Add-PnManifestProperty -Manifest $Album -Name ''ReleasePending'' -Value $true }'
+       Tests=@($tNew + (Join-Path $mod 'tests\PullGiveUp.Tests.ps1')) }
 
     # ---------------------------------------------------------- PnErrors.ps1 (2.45.0)
     @{ F=$PE; N='PN error index ignores the batch window'
@@ -688,8 +694,13 @@ $mutations = @(
     @{ F=$Q; N='husk parents not removed';        From='        Remove-PnEmptyQuarantineParent -Config $Config -Path $e.Path'; To='        ' }
     @{ F=$AD; N='no-audio entry is kept';         From='    if ($Entry.TrackCount -le 0) {'; To='    if ($false) {' }
     @{ F=$Q; N='orphaned outputs never reported'; From='    $orph = Remove-PnOrphanedOutput -Config $Config -BatchId $batchId'; To='    $orph = [PSCustomObject]@{ Removed = 0; Bytes = [long]0; Failed = 0 }' }
-    @{ F=$Q; N='the condemned album keeps its counter'; From='    if ($condemned.Count -gt 0) {'; To='    if ($false) {' }
-    @{ F=$Q; N='a surviving twin does not protect the counter'; From='            if ($survivors.ContainsKey($rel.ToLowerInvariant())) { continue }'; To='            if ($false) { continue }' }
+    # 2.53.0 stopped deleting them (they once held a lost batch's only masters); this puts the
+    # old delete-on-sight back. Without it nothing pressed on "leaves orphaned-output
+    # directories in place", and the 2026-10-16 full run listed that test as unkillable.
+    @{ F=$Q; N='orphaned outputs are deleted on sight again'; From='    $out.Found = $dirs.Count'; To='    $out.Found = $dirs.Count; foreach ($od in $dirs) { Remove-Item -LiteralPath $od.FullName -Recurse -Force; $out.Removed++ }' }
+    # Re-anchored 2026-10-16: 2.49.0 (018af0c5) moved the clear into the loop, per entry.
+    @{ F=$Q; N='the condemned album keeps its counter'; From='        try { Clear-PnAttempt -Config $Config -Key (Get-PnQuarantineAttemptKey -RelPath $e.RelPath) }'; To='        try { $null = $null }' }
+    @{ F=$Q; N='a surviving twin does not protect the counter'; From='        if ($remaining[$k] -gt 0) { continue }'; To='        if ($false) { continue }' }
 
     # ------------------------------------------------------------ Transfer.ps1
     @{ F=$T; N='inventory Files is 0 not -1';     From='            Files    = -1'; To='            Files    = 0' }
@@ -783,7 +794,11 @@ $mutations = @(
     # 12 spaces, not the plan's 8: the per-root claim lock put this function's body in a try.
     @{ F=$LO; N='local commit reads CEDED as COMMITTED'; From="            else { `$res.Verdicts[`$slot] = 'CEDED' }"; To="            else { `$res.Verdicts[`$slot] = 'COMMITTED' }"; Tests=$tLocal }
     @{ F=$CF; N='refill trims round two alone';        From='        $union = $wonBytes + [long]($moreArr | Measure-Object -Property Bytes -Sum).Sum'; To='        $union = [long]($moreArr | Measure-Object -Property Bytes -Sum).Sum'; Tests=$tAssem }
-    @{ F=$CF; N='exhaustion ignores the evidence rule'; From='        if ($evidence) {'; To='        if ($true) {'; Tests=$tPull }
+    # The "evidence" rule this once watched was REMOVED by 9397e6cf (2026-09-30): an album
+    # now goes to .pn-failed only past the last step of the cool-off ladder. Re-pointed
+    # 2026-10-16 at the rule that replaced it.
+    @{ F=$CF; N='a give-up inside the ladder moves the album to .pn-failed'; From='    if ($canMove -and $g.Exhausted) {'; To='    if ($canMove) {'
+       Tests=@($tPull + (Join-Path $mod 'tests\PullGiveUp.Tests.ps1')) }
     @{ F=$P;  N='a ceded commit is treated as a failure'; From="                elseif (`$v -eq 'CEDED') {"; To='                elseif ($false) {'; Tests=$tPull }
     # Claims a batch never recorded, on stacks with no album in it.
     @{ F=$P;  N='unrecorded claims wait for the end of Pull'; From='    Invoke-PnReleaseUnrecordedClaims -Config $Config -TransferSet $TransferSet -Manifest $Manifest'; To='    $null = $null'; Tests=$tPull }
@@ -883,10 +898,20 @@ $mutations = @(
     @{ F=$P;  N='review: failed claims report idle'; From='        if ($claim.Lost -eq 0) {'; To='        if ($claim.Lost -eq 0 -and $claimCtx.Refused.Count -gt 0) {'; Tests=$tAssem }
 
     # ------------------------------------------- a failed chunk no longer ends the pass
-    @{ F=$P;  N='chunk: a failed chunk ends the pass'; From='        # 5. A STACK THAT ANSWERED NOTHING sits out the rest of this pass. Carrying on after a'; To='        if ($transient) { break }'; Tests=$tPull }
-    @{ F=$P;  N='chunk: a silent stack is never marked down'; From='            if ($why) {'; To='            if ($false) {'; Tests=$tPull }
+    # Re-anchored 2026-10-16 onto 29c7aad2's per-source judgement (step 5 of the chunk loop).
+    @{ F=$P;  N='chunk: a failed chunk ends the pass'
+       From='        Save-PnManifest -Config $Config -Manifest $Manifest
+    }
+
+    # 6. A SOURCE PAST ITS OUTAGE BUDGET IS CEDED'
+       To  ='        Save-PnManifest -Config $Config -Manifest $Manifest
+        if ($transient) { break }
+    }
+
+    # 6. A SOURCE PAST ITS OUTAGE BUDGET IS CEDED'; Tests=$tPull }
+    @{ F=$P;  N='chunk: a silent stack is never marked down'; From='            if (-not $alive -and -not $stackDown.ContainsKey($src)) {'; To='            if ($false) {'; Tests=$tPull }
     @{ F=$P;  N='chunk: a silent stack''s albums are still sent'; From='            $chunk = @($chunk | Where-Object { -not $stackDown.ContainsKey([string](Get-PnAlbumSource -Album $_)) })'; To='            $null = $null'; Tests=$tPull }
-    @{ F=$P;  N='chunk: a partly-successful chunk skips the touch'; From='            if ($stackDown.ContainsKey($downSrc)) { continue }'; To='            if ($stackDown.ContainsKey($downSrc) -or @($live | Where-Object { (Get-PnAlbumSource -Album $_) -eq $downSrc -and $pulled[(Get-PnAlbumIdentity -Source $downSrc -RelPath $_.RelPath)] }).Count -gt 0) { continue }'; Tests=$tPull }
+    @{ F=$P;  N='chunk: a partly-successful chunk skips the touch'; From='            elseif (@($mine | Where-Object { $_.Kind -eq ''unknown'' }).Count -gt 0) {'; To='            elseif (@($mine | Where-Object { $_.Kind -eq ''unknown'' }).Count -gt 0 -and -not $chunkOk.ContainsKey($src)) {'; Tests=$tPull }
 
     # ----------------------------------- staged copies, and pull counters per stack
     @{ F=$P;  N='resume: a claimed staged copy is trusted'; From='        if ($complete -and ($a.ClaimRelPath -or $null -ne (Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $claimCache))) {'; To='        if ($false) {'; Tests=$tPull }
@@ -908,7 +933,8 @@ $mutations = @(
     @{ F=$BT; N='union: an oversized unit comes in on top of a non-empty batch'; From='                   -TakeFirst $batchEmpty)'; To='                   -TakeFirst $true)'; Tests=$tOvershoot }
     @{ F=$BT; N='union: an empty batch refuses an oversized unit'; From='    $batchEmpty = ($TracksSoFar -eq 0 -and $BytesSoFar -eq 0)'; To='    $batchEmpty = $false'; Tests=$tOvershoot }
     @{ F=$BT; N='union: Select-PnBatchUnit ignores TakeFirst'; From='        if ($chosen.Count -eq 0 -and $TakeFirst) {'; To='        if ($chosen.Count -eq 0) {'; Tests=$tOvershoot }
-    @{ F=$BT; N='union: source order instead of age'; From='Sort-Object -Property OldestWrite, SourceIndex, Index))'; To='Sort-Object -Property SourceIndex, Index))'; Tests=$tOvershoot }
+    # Re-anchored 2026-10-16: 137836b4 put Tier first; age still orders within a tier.
+    @{ F=$BT; N='union: source order instead of age'; From='Sort-Object -Property Tier, OldestWrite, SourceIndex, Index))'; To='Sort-Object -Property Tier, SourceIndex, Index))'; Tests=$tOvershoot }
     @{ F=$BT; N='union: the retry source is sorted with the stacks'; From='Unit = $u; Retry = $isRetry;'; To='Unit = $u; Retry = $false;'; Tests=$tOvershoot }
     # ------------------------------ idle says who holds the claims (2.36.0)
     @{ F=$SP; N='idle: a new reason is not logged once already idle'; From='if ($lastAssemble -ne ''idle'' -or $idleKey -ne $lastIdleKey -or'; To='if ($lastAssemble -ne ''idle'' -or'; Tests=$tIdle }
@@ -1261,20 +1287,50 @@ $mutations = @(
         if ([string]::IsNullOrWhiteSpace($hostKey)) {'
        To  ='        $hostKey = [string]$w.host_key
         if ($false) {'; Tests=$tFleet }
+    # AMBIGUOUS SINCE THE OVERFLOW BOXES (2026-09-26): New-PnFleetResult builds stacks and
+    # boxes in two loops with the same three lines, so these anchors matched twice and never
+    # ran. Re-anchored 2026-10-16 on the stack loop, each with an overflow-box twin.
     @{ F=$FL; N='fleet: AcceptAnySshHostKey is inherited, which makes every rebuild throw'
-       From='            AcceptAnySshHostKey   = $false'
-       To  ='            AcceptAnySshHostKey   = $true'; Tests=$tFleet }
+       From='            AcceptAnySshHostKey   = $false
+            # A download stack.'
+       To  ='            AcceptAnySshHostKey   = $true
+            # A download stack.'; Tests=$tFleet }
+    @{ F=$FL; N='fleet: an overflow box accepts any host key'
+       From='            AcceptAnySshHostKey   = $false
+            CompletedPath         = $ovPath'
+       To  ='            AcceptAnySshHostKey   = $true
+            CompletedPath         = $ovPath'; Tests=$tFleet }
     @{ F=$FL; N='fleet: a source with no CompletedPath enumerates whatever the transfer defaults to'
        From="        if ([string]::IsNullOrWhiteSpace([string]`$source['CompletedPath'])) {"
        To  ="        if (`$false) {"; Tests=$tFleet }
     @{ F=$FL; N='fleet: a worker_name that cannot be a directory name is used regardless'
-       From='        $problem = Get-PnSourceNameProblem -Name $name -Seen $seen
+       From='        # being drained.
+        $problem = Get-PnSourceNameProblem -Name $name -Seen $seen
         if (-not [string]::IsNullOrWhiteSpace($problem)) {'
-       To  ='        $problem = Get-PnSourceNameProblem -Name $name -Seen $seen
+       To  ='        # being drained.
+        $problem = Get-PnSourceNameProblem -Name $name -Seen $seen
+        if ($false) {'; Tests=$tFleet }
+    @{ F=$FL; N='fleet: an overflow box name that collides is used regardless'
+       From='        $name = Get-PnOverflowSourceName -Key $key
+        $problem = Get-PnSourceNameProblem -Name $name -Seen $seen
+        if (-not [string]::IsNullOrWhiteSpace($problem)) {'
+       To  ='        $name = Get-PnOverflowSourceName -Key $key
+        $problem = Get-PnSourceNameProblem -Name $name -Seen $seen
         if ($false) {'; Tests=$tFleet }
     @{ F=$FL; N='fleet: the seen set is never updated, so two rows of one name both produce sources'
-       From='        $seen[$name.ToLowerInvariant()] = $true'
-       To  ='        $null = $name'; Tests=$tFleet }
+       From='        $seen[$name.ToLowerInvariant()] = $true
+        [void]$sources.Add($source)
+    }
+
+    # OVERFLOW STORAGE BOXES'
+       To  ='        $null = $name
+        [void]$sources.Add($source)
+    }
+
+    # OVERFLOW STORAGE BOXES'; Tests=$tFleet }
+    # NO TWIN for the overflow loop's own `$seen` update: it is the last writer and nothing
+    # reads $seen after it -- boxes are already deduplicated by key -- so the mutation is
+    # equivalent and no test could ever kill it.
     @{ F=$FL; N='fleet: an unparseable base_url yields a source with no host'
        From='        if ([string]::IsNullOrWhiteSpace($sshHost)) {'
        To  ='        if ($false) {'; Tests=$tFleet }
@@ -1390,11 +1446,34 @@ if ($CheckAnchors) {
 
 $killed = @{}
 $rows   = @()
+# A LINE PER MUTATION, as it starts. Write-Progress alone never reaches a redirected or
+# captured output, so a full run (389 mutations, over two hours) printed nothing until its
+# report and a hung test looked exactly like a slow one. The line names the mutation now
+# running: if the newest line is far older than its neighbours' spacing, that one is stuck.
+# The ETA takes the SLOWER of the whole-run and last-20 rates, because the rate falls as
+# the run goes on and an ETA from the cumulative average reads early all the way through.
+$runStart = Get-Date
+$recent   = New-Object System.Collections.Generic.Queue[datetime]
 try {
     $i = 0
     foreach ($m in $mutations) {
         $i++
         Write-Progress -Activity 'Mutation testing' -Status $m.N -PercentComplete (100 * $i / $mutations.Count)
+        $now  = Get-Date
+        $done = $i - 1
+        $eta  = '?'
+        if ($done -gt 0) {
+            $per = ($now - $runStart).TotalSeconds / $done
+            if ($recent.Count -gt 1) {
+                $win = ($now - $recent.Peek()).TotalSeconds / $recent.Count
+                if ($win -gt $per) { $per = $win }
+            }
+            $eta = $now.AddSeconds($per * ($mutations.Count - $done)).ToString('HH:mm')
+        }
+        $recent.Enqueue($now)
+        if ($recent.Count -gt 20) { $null = $recent.Dequeue() }
+        $el = $now - $runStart
+        Write-Host ("[{0,3}/{1}] {2}  elapsed {3}h{4:00}m  eta {5}  {6}  [{7}]" -f $i, $mutations.Count, $now.ToString('HH:mm:ss'), [int][math]::Floor($el.TotalHours), $el.Minutes, $eta, $m.N, [System.IO.Path]::GetFileName($m.F))
         $f    = $m.F
         $from = ConvertTo-PnMutationText -Text $m.From -FileText $orig[$f].Text
         $to   = ConvertTo-PnMutationText -Text $m.To   -FileText $orig[$f].Text
@@ -1434,6 +1513,8 @@ try {
 finally {
     foreach ($k in @($orig.Keys)) { [System.IO.File]::WriteAllBytes($k, $orig[$k].Bytes) }
     Write-Progress -Activity 'Mutation testing' -Completed
+    $el = (Get-Date) - $runStart
+    Write-Host ("mutations finished: {0} in {1}h{2:00}m" -f $rows.Count, [int][math]::Floor($el.TotalHours), $el.Minutes)
 }
 
 $all   = @()

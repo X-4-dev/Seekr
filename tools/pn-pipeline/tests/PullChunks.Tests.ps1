@@ -197,12 +197,17 @@ Describe 'Chunked, committed Pull' {
                 $gone = @($m.Albums | Where-Object { $_.RelPath -like 'Artist4*' })[0]
                 $gone.Source = 'removed-stack'
                 $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
-                [PSCustomObject]@{ Pull = $p; Gone = $gone; Manifest = $m }
+                [PSCustomObject]@{ Pull = $p; Gone = $gone; Manifest = $m
+                                   Down = Get-PnSourceDownSince -Manifest $m -Source 'removed-stack' }
             } finally { $set.Dispose() }
         }
         $r.Pull.Outcome | Should -Be 'ok' -Because 'design 10.3: a source removed mid-batch is skipped and the batch proceeds'
         $r.Gone.Status | Should -Be 'pending'
         @($r.Manifest.Albums | Where-Object { $_.Status -eq 'quarantined' }).Count | Should -Be 0
+        # SKIPPED, NOT DOWN. Read as an unreachable claim route, a removed source is never
+        # charged (a route failure is not), so the three lines above hold either way -- but it
+        # was recorded as an outage, logged DOWN and later ceded as though it had died.
+        $r.Down | Should -BeNullOrEmpty -Because 'a source taken out of the config is not an outage'
     }
 
     It 'cedes an album whose claim went elsewhere while it was down, and discards its local copy' {
