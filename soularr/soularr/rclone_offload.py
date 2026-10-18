@@ -175,8 +175,15 @@ def _drop_skipped_links(batch):
 # way. So a refused file is renamed HERE, on the stack, to a name the box can
 # take, and the batch is tried again at once. Only what the box refused: no
 # name is changed on a guess.
+#
+# A path past Windows' MAX_PATH -- 260 UTF-16 characters, counting the box's
+# own chroot folder in front of `path` -- comes back as the catch-all
+# SSH_FX_FAILURE instead (prod, 2026-10-18: a 249-character path). That code
+# means anything at all, so it counts as a refused NAME only when creating the
+# file failed and its SFTP path is at least LONG_PATH characters.
 _REFUSED = re.compile(r" ERROR : (.+?): (?:Failed to copy|Not deleting source as "
-                      r"copy failed): .*SSH_FX_BAD_MESSAGE")
+                      r"copy failed): (.*)\((SSH_FX_BAD_MESSAGE|SSH_FX_FAILURE)\)")
+LONG_PATH = 200
 _WINDOWS_BAD = re.compile(r'[<>:"\\|?*\x00-\x1f]')
 _WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL",
                      *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
@@ -189,9 +196,29 @@ _RENAME_ROUNDS = 3
 _HASHED = re.compile(r"[\d\s._-]*[0-9a-f]{8}")
 
 
+def _sftp_chars(rel):
+    """The length Windows sees, in UTF-16 units, of rel's path on the box."""
+    full = f"{offload.normalise_path(soularr.offload_path)}/{rel}"
+    return len(full.encode("utf-16-le")) // 2
+
+
+def _refusals(output):
+    """{batch-relative path: SSH_FX code} for what the box refused by name."""
+    found = {}
+    for m in map(_REFUSED.search, output.splitlines()):
+        if not m:
+            continue
+        rel, cause, code = m.groups()
+        if code == "SSH_FX_FAILURE" and not (
+                cause.startswith("Update Create failed") and _sftp_chars(rel) >= LONG_PATH):
+            continue
+        found[rel] = code
+    return found
+
+
 def refused_paths(output):
-    """The batch-relative paths rclone reported as SSH_FX_BAD_MESSAGE."""
-    return sorted({m.group(1) for m in map(_REFUSED.search, output.splitlines()) if m})
+    """The batch-relative paths the box refused by name (see _REFUSED)."""
+    return sorted(_refusals(output))
 
 
 def windows_safe(name):
@@ -270,7 +297,7 @@ def _rename_refused(batch, output):
     # Folders renamed for an earlier path in this round, old path -> new: the
     # other refused files under them are still renamed this round, not next.
     moved = {}
-    for rel in refused_paths(output):
+    for rel, code in sorted(_refusals(output).items()):
         parts = rel.split("/")
         cur = batch
         changed = False
@@ -301,8 +328,8 @@ def _rename_refused(batch, output):
                 renamed += 1
                 changed = True
                 moved[path] = os.path.join(cur, new)
-                logger.warning("offload: the box refused %s (SSH_FX_BAD_MESSAGE); "
-                               "renamed %r to %r", rel, part, new)
+                logger.warning("offload: the box refused %s (%s); renamed %r to %r",
+                               rel, code, part, new)
                 part = new
             cur = os.path.join(cur, part)
     return renamed

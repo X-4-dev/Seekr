@@ -1410,7 +1410,11 @@ path = /upload/downloader2
   name Windows cannot hold (`< > : " \ | ? *`, a trailing dot or space, `CON`, `NUL`, …) or a
   path too long. "Too long" is measured in UTF-8 **bytes** of the SFTP path, about 260, not in
   characters: a Japanese character is 3 bytes, so a 135-character path was refused at 263
-  bytes. Soularr then renames that file or folder on the stack and tries the batch
+  bytes. A path past Windows' own 260-character limit, which also counts the box's chroot
+  folder, comes back as the catch-all `SSH_FX_FAILURE` instead (a 249-character path was
+  refused). Because that code can mean anything, it is treated as a refused name only when
+  creating the file failed and its path on the box is at least 200 characters. Soularr then
+  renames that file or folder on the stack and tries the batch
   again at once. First the name is made Windows-safe (each bad character becomes `_`,
   trailing dots and spaces go). If it was already safe, it is cut to 40 characters plus its
   extension, and as a last resort it becomes its track number plus a short hash. A rename

@@ -28,6 +28,9 @@ class FakeRclone:
         self.refuse = refuse
         # The longest SFTP path, in UTF-8 bytes, the box will create.
         self.max_path_bytes = 10 ** 6
+        # The longest SFTP path in characters (Windows' MAX_PATH less the box's
+        # chroot folder); past it the box answers the catch-all SSH_FX_FAILURE.
+        self.max_path_chars = 10 ** 6
         self.calls = []
         self.lookups = []
         self.lookup_rc = None       # force lsjson's exit code (None: look at the box)
@@ -43,6 +46,8 @@ class FakeRclone:
         src, dest = argv[2], argv[3]
         assert dest.startswith(":sftp:")
         target = os.path.join(self.box, dest[len(":sftp:"):].lstrip("/"))
+        bad_message = 'Update Create failed: sftp: "Bad message" (SSH_FX_BAD_MESSAGE)'
+        failure = 'Update Create failed: sftp: "Failure" (SSH_FX_FAILURE)'
         refused = []
         for dirpath, _dirs, files in os.walk(src):
             for f in files:
@@ -52,7 +57,10 @@ class FakeRclone:
                 remote = dest[len(":sftp:"):] + "/" + rel.replace(os.sep, "/")
                 if ((self.refuse and any(map(self.refuse, rel.split(os.sep))))
                         or len(remote.encode("utf-8")) > self.max_path_bytes):
-                    refused.append(rel.replace(os.sep, "/"))
+                    refused.append((rel.replace(os.sep, "/"), bad_message))
+                    continue
+                if len(remote) > self.max_path_chars:
+                    refused.append((rel.replace(os.sep, "/"), failure))
                     continue
                 if self.rc and rel not in (self.partial or ()):
                     continue
@@ -62,8 +70,7 @@ class FakeRclone:
             if dirpath != src and not os.listdir(dirpath):
                 os.rmdir(dirpath)
         out = b"2026/10/18 17:10:00 INFO  : 01.mp3: Copied (new)\n" + self.stderr
-        err = 'Update Create failed: sftp: "Bad message" (SSH_FX_BAD_MESSAGE)'
-        for rel in refused:             # the lines real rclone 1.60 writes
+        for rel, err in refused:        # the lines real rclone 1.60 writes
             out += (f"2026/10/18 17:16:45 ERROR : {rel}: Failed to copy: {err}\n"
                     f"2026/10/18 17:16:45 ERROR : {rel}: Not deleting source as "
                     f"copy failed: {err}\n").encode()
@@ -424,6 +431,47 @@ def test_the_blue_hearts_medley_that_stuck_downloader2(stack):
     assert len(f"/upload/downloader2/{album}/{shortened}".encode()) <= 260
     assert _status()["state"] == "idle"
     assert not (stack.completed / rclone_offload.CLAIM_DIR).exists()
+
+
+_HKE_ALBUM = "Hong Kong Express/I Am Here, in Love............ (Exist... Exist.... Exist!!!)"
+_HKE_TRACK = ("02 Existing Aesthetic of Photon Perspiration of Mythological Chaos Beauty "
+              "Anxiety Trigger (The Evolution of Life, as Such. The Essence, That Is…).flac")
+
+
+def test_the_hong_kong_express_track_past_max_path_is_shortened(stack):
+    # Prod, 2026-10-18: 249 characters, only 251 UTF-8 bytes, nothing Windows
+    # refuses; the box answered SSH_FX_FAILURE. Windows' 260 counts the box's
+    # chroot folder too, which this stack cannot see.
+    _bad_name(stack, _HKE_ALBUM, "01 Short.flac")
+    _bad_name(stack, _HKE_ALBUM, _HKE_TRACK)
+    stack.rclone.max_path_chars = 240
+    _run()
+    shortened = _HKE_TRACK[:rclone_offload.SHORT_STEM].rstrip(" .") + ".flac"
+    assert _arrived(stack) == [f"{_HKE_ALBUM}/01 Short.flac", f"{_HKE_ALBUM}/{shortened}"]
+    assert _status()["state"] == "idle"
+
+
+def test_a_failure_on_a_short_path_renames_nothing(stack):
+    # SSH_FX_FAILURE is the catch-all: on a path this short it is not the name.
+    _bad_name(stack, "Artist A/Album 1", "01 Song.flac")
+    stack.rclone.max_path_chars = 10
+    _run()
+    assert len(stack.rclone.calls) == 1
+    assert _status()["state"] == "stuck"
+    assert any(f == "01 Song.flac" for _, _, fs in os.walk(stack.completed) for f in fs)
+
+
+def test_a_failure_writing_a_long_path_renames_nothing(stack):
+    # Only a failed CREATE says the name; a failed write or close does not.
+    out = (f"2026/10/18 17:16:45 ERROR : {_HKE_ALBUM}/{_HKE_TRACK}: Failed to copy: "
+           f'Update Close failed: sftp: "Failure" (SSH_FX_FAILURE)\n')
+    assert rclone_offload.refused_paths(out) == []
+
+
+def test_a_failure_creating_a_long_path_is_a_refusal(stack):
+    out = (f"2026/10/18 17:16:45 ERROR : {_HKE_ALBUM}/{_HKE_TRACK}: Failed to copy: "
+           f'Update Create failed: sftp: "Failure" (SSH_FX_FAILURE)\n')
+    assert rclone_offload.refused_paths(out) == [f"{_HKE_ALBUM}/{_HKE_TRACK}"]
 
 
 def test_a_name_refused_after_every_rename_is_stuck_not_a_loop(stack):
