@@ -1360,6 +1360,57 @@ neither wanted nor owned yet: **a wanted-list batch is done only when the stacks
 the overflow backlog is 0**. Load the next batch before that and the in-transit albums are
 downloaded again.
 
+### Simple offload (`[Offload] mode = rclone`)
+
+The alternative to everything above, for a box that allows **SFTP only** (a chroot with no
+shell) and that **no PN pipeline gathers from**: you process what lands there by hand.
+
+While the disk-headroom pause is set, Soularr runs **one `rclone move`** that empties
+`processed_dir` into `path` on the box, then downloads continue. `Artist/Album` on the stack
+lands as `Artist/Album` under `path`, merging into artist folders already there. rclone
+deletes each local file only after that file has arrived. Nothing is installed on the box,
+nothing is declared to Seekr, and there is no overflow backlog.
+
+```ini
+[Offload]
+mode = rclone
+enabled = true
+sftp_host = box.example.net
+sftp_port = 22
+sftp_user = uploader
+sftp_key_file = /data/offload/id_rsa
+known_hosts_file = /data/offload/known_hosts
+path = /upload/downloader2
+```
+
+- **Each stack gets its own `path`**, an absolute path as the chroot sees it.
+- `known_hosts_file` must hold every host key the box offers:
+  `ssh-keyscan -p <port> <box>` with no `-t`. The key file must be mode 600 and owned by the
+  container's user. `host_key_fingerprint`, `margin_gb`, `max_gb_per_pass` and
+  `remote_min_free_gb` are not used.
+- It refuses to run, showing `offload off: <reason>`, when a setting above is missing,
+  `disk_headroom_gb` is 0, or `processed_dir` and `download_dir` are on different devices.
+- **How it moves.** While the pause is set, every top-level entry of `processed_dir` is first
+  renamed into `processed_dir/.pn-rclone/<batch>/`. This happens under the import lock, so an
+  album being published never ends up half in, half out. rclone then moves that batch. Hidden
+  entries and symlinks are never moved.
+- **Failure or restart.** If rclone fails or the stack stops mid-move, what arrived is gone
+  locally and the rest stays in `.pn-rclone/`. Leftovers are moved first on the next run,
+  and a batch that keeps failing does not hold back the ones after it. After a failure the
+  next try is `retry_interval` after the failed move ENDED. Leftovers go even if the disk is
+  no longer short or `enabled = false`; such a run takes no new albums. With `sftp_host`
+  removed they cannot go anywhere, and the panel says `offload off: … batch(es) of albums
+  wait in …`. A file half-uploaded by an interrupted move is replaced on the next run.
+- **Overwrites.** If the box already has a file at the same path with a different size or
+  date, the stack's copy replaces it. Identical files are just removed locally. rclone
+  checks by size and date, not checksum: the box has no shell to run one.
+- **Switching modes.** Each mode ignores the other's hidden folder. Before switching from
+  `pn`, let any `offload stuck` claim in `.pn-offload/` finish. Before switching back to `pn`,
+  make sure `.pn-rclone/` is empty.
+- **Don't take files off the box while a move is running.** On the panel the stack's row
+  reads `offloading x/yGB` while it runs, and `offload stuck: <rclone's error>` after a
+  failure.
+
 ---
 
 ## Daemon Mode

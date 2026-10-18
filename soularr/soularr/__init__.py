@@ -405,6 +405,9 @@ reap_min_age = None
 # === Overflow offload (soularr/offload.py; spec 2026-09-26) ===
 # Set by config_loader from [Offload]. No sftp_host = the feature is off.
 offload_enabled = False
+# "pn" (offload.py: a PN overflow box) or "rclone" (rclone_offload.py: empty
+# processed_dir onto an SFTP-only box on a disk pause).
+offload_mode = "pn"
 offload_sftp_host = None
 offload_sftp_port = 22
 offload_sftp_user = None
@@ -654,6 +657,8 @@ from soularr import reaper  # noqa: E402,F401
 # Overflow offload. Reached as soularr.offload.x like tasks and reaper. Imported
 # after them because it takes beets_import._beets_lock for its claim rename.
 from soularr import offload  # noqa: E402,F401
+# [Offload] mode = rclone. After offload, whose status and checks it shares.
+from soularr import rclone_offload  # noqa: E402,F401
 # Audio validation. A pure module (no soularr imports), exposed as an attribute
 # so config_loader and importer call soularr.audio_check.* and tests can patch it.
 from soularr import audio_check  # noqa: E402,F401
