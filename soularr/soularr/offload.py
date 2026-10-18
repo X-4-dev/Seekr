@@ -270,15 +270,20 @@ class SshRemote:
             raise RemoteError(problem)
 
 
-def run_rclone(argv, env, popen, should_stop, sleep=None, on_tick=None):
+def run_rclone(argv, env, popen, should_stop, sleep=None, on_tick=None,
+               log_path=None, on_output=None):
     """Run one rclone command to the end. '' on success, the reason on failure,
     None when should_stop() turned true and rclone was terminated. Shared by
     SshRemote.copy and rclone_offload (mode = rclone). on_tick runs after each
-    1s poll."""
+    1s poll. With log_path, rclone's output is appended to that file as it runs
+    and kept, rather than going to a temporary one. on_output gets this run's
+    whole output once rclone has exited."""
     sleep = sleep or time.sleep
     # stderr to a FILE, not a pipe: a long copy that logs retries would fill
     # a pipe's buffer and block rclone for ever.
-    with tempfile.TemporaryFile() as errlog:
+    with (open(log_path, "a+b") if log_path else tempfile.TemporaryFile()) as errlog:
+        errlog.seek(0, os.SEEK_END)
+        start = errlog.tell()
         try:
             proc = popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=errlog)
         except OSError as exc:
@@ -295,12 +300,19 @@ def run_rclone(argv, env, popen, should_stop, sleep=None, on_tick=None):
             sleep(1)
             if on_tick is not None:
                 on_tick()
+        errlog.seek(start)
+        output = errlog.read().decode("utf-8", "replace")
+        if on_output is not None:
+            on_output(output)
         if proc.returncode == 0:
             return ""
-        errlog.seek(0)
-        tail = errlog.read().decode("utf-8", "replace").strip()[-500:]
+        # The FIRST error, not the tail: at INFO level the tail is progress
+        # lines and the retry summary, and the file that failed is at the top.
+        errors = [line.split(" ERROR : ", 1)[1] for line in output.splitlines()
+                  if " ERROR : " in line]
+        tail = errors[0][:500] if errors else output.strip()[-500:]
         hint = ""
-        if "knownhosts: key mismatch" in tail:
+        if "knownhosts: key mismatch" in output:
             # Go's ssh negotiates its OWN preferred host-key type, unlike
             # OpenSSH, so a known_hosts pinning only one type fails here
             # even when that key is right.

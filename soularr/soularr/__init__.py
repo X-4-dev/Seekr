@@ -368,6 +368,8 @@ config_file_path = None
 # Path of the always-on persistent log file (default <var_dir>/soularr.log).
 # Set in setup_file_paths; an explicit [Logging] filename can override it.
 log_file_path = None
+# rclone's own output for [Offload] mode = rclone (<var_dir>/rclone-offload.log).
+rclone_log_path = None
 failure_file_path = None
 denylist_file_path = None
 parked_imports_file_path = None

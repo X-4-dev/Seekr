@@ -1406,6 +1406,22 @@ path = /upload/downloader2
   no longer short or `enabled = false`; such a run takes no new albums. With `sftp_host`
   removed they cannot go anywhere, and the panel says `offload off: … batch(es) of albums
   wait in …`. A file half-uploaded by an interrupted move is replaced on the next run.
+- **Names the box refuses.** A Windows box (Win32-OpenSSH) answers `SSH_FX_BAD_MESSAGE` for a
+  name Windows cannot hold (`< > : " \ | ? *`, a trailing dot or space, `CON`, `NUL`, …) or a
+  path too long. "Too long" is measured in UTF-8 **bytes** of the SFTP path, about 260, not in
+  characters: a Japanese character is 3 bytes, so a 135-character path was refused at 263
+  bytes. Soularr then renames that file or folder on the stack and tries the batch
+  again at once. First the name is made Windows-safe (each bad character becomes `_`,
+  trailing dots and spaces go). If it was already safe, it is cut to 40 characters plus its
+  extension, and as a last resort it becomes its track number plus a short hash. A rename
+  never overwrites: a name already taken gets ` (2)`. Each rename is logged. Tags are not
+  touched, so the track's title is still in the file. A name refused after all three is
+  left as it is, and the stack shows `offload stuck`.
+- **rclone's log.** rclone writes each file it copies and deletes, a progress line every
+  minute, and every error to `<var_dir>/rclone-offload.log` (`/data/rclone-offload.log` in
+  the image) as it runs. Past 20 MB it is renamed to `rclone-offload.log.1` before the next
+  run. A failed run's ERROR lines are copied into Soularr's own log as `rclone: …`, and the
+  panel shows the first one.
 - **Overwrites.** If the box already has a file at the same path with a different size or
   date, the stack's copy replaces it. Identical files are just removed locally. rclone
   checks by size and date, not checksum: the box has no shell to run one.

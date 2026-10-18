@@ -1,5 +1,6 @@
 """[Offload] mode = rclone: empty processed_dir onto an SFTP-only box on a disk pause."""
 import os
+import re
 import shutil
 import threading
 import types
@@ -20,20 +21,39 @@ class FakeRclone:
     by moving SRC's contents into box/<PATH> -- unless told to fail, in which case
     only the files listed in `partial` arrive."""
 
-    def __init__(self, box, rc=0, partial=None, stderr=b""):
+    def __init__(self, box, rc=0, partial=None, stderr=b"", refuse=None):
         self.box, self.rc, self.partial, self.stderr = box, rc, partial, stderr
+        # refuse(path segment) -> True when the box cannot create that name:
+        # the file is not moved and rclone logs SSH_FX_BAD_MESSAGE for it.
+        self.refuse = refuse
+        # The longest SFTP path, in UTF-8 bytes, the box will create.
+        self.max_path_bytes = 10 ** 6
         self.calls = []
+        self.lookups = []
+        self.lookup_rc = None       # force lsjson's exit code (None: look at the box)
 
     def __call__(self, argv, env=None, stdout=None, stderr=None):
+        if argv[1] == "lsjson":                 # rclone lsjson --stat :sftp:<path>
+            path = os.path.join(self.box, argv[3][len(":sftp:"):].lstrip("/"))
+            self.lookups.append(argv[3])
+            rc = self.lookup_rc if self.lookup_rc is not None else (
+                0 if os.path.lexists(path) else 3)
+            return types.SimpleNamespace(wait=lambda timeout=None: rc)
         self.calls.append((list(argv), dict(env or {})))
         src, dest = argv[2], argv[3]
         assert dest.startswith(":sftp:")
         target = os.path.join(self.box, dest[len(":sftp:"):].lstrip("/"))
+        refused = []
         for dirpath, _dirs, files in os.walk(src):
             for f in files:
                 rel = os.path.relpath(os.path.join(dirpath, f), src)
                 if os.path.islink(os.path.join(dirpath, f)):
                     continue            # rclone without -L skips a symlink, rc 0
+                remote = dest[len(":sftp:"):] + "/" + rel.replace(os.sep, "/")
+                if ((self.refuse and any(map(self.refuse, rel.split(os.sep))))
+                        or len(remote.encode("utf-8")) > self.max_path_bytes):
+                    refused.append(rel.replace(os.sep, "/"))
+                    continue
                 if self.rc and rel not in (self.partial or ()):
                     continue
                 os.makedirs(os.path.join(target, os.path.dirname(rel)), exist_ok=True)
@@ -41,11 +61,21 @@ class FakeRclone:
         for dirpath, _dirs, _files in sorted(os.walk(src), reverse=True):
             if dirpath != src and not os.listdir(dirpath):
                 os.rmdir(dirpath)
-        if stderr is not None and self.stderr:
-            stderr.write(self.stderr)
-        return types.SimpleNamespace(poll=lambda: self.rc, returncode=self.rc,
+        out = b"2026/10/18 17:10:00 INFO  : 01.mp3: Copied (new)\n" + self.stderr
+        err = 'Update Create failed: sftp: "Bad message" (SSH_FX_BAD_MESSAGE)'
+        for rel in refused:             # the lines real rclone 1.60 writes
+            out += (f"2026/10/18 17:16:45 ERROR : {rel}: Failed to copy: {err}\n"
+                    f"2026/10/18 17:16:45 ERROR : {rel}: Not deleting source as "
+                    f"copy failed: {err}\n").encode()
+        if refused:
+            out += (b"2026/10/18 17:16:45 ERROR : Attempt 3/3 failed with 2 errors "
+                    b"and: not deleting directories as there were IO errors\n")
+        if stderr is not None:
+            stderr.write(out)
+        rc = self.rc or (1 if refused else 0)
+        return types.SimpleNamespace(poll=lambda: rc, returncode=rc,
                                      terminate=lambda: None, kill=lambda: None,
-                                     wait=lambda timeout=None: self.rc)
+                                     wait=lambda timeout=None: rc)
 
 
 @pytest.fixture
@@ -321,6 +351,220 @@ def test_leftovers_are_drained_even_after_the_pause_clears(stack, s):
     s.disk_pause_event.clear()
     assert _run(now=2000) is True
     assert (stack.box / "upload/downloader2/Artist A/Album 1/01.mp3").is_file()
+
+
+# --------------------------------------------------------------------------- #
+# Names the box refuses (SSH_FX_BAD_MESSAGE)
+# --------------------------------------------------------------------------- #
+def _windows_box(max_len=255):
+    """A Win32-OpenSSH box: refuses what Windows refuses, and names past max_len."""
+    def refuse(name):
+        return (bool(re.search(r'[<>:"\\|?*]', name)) or name != name.rstrip(" .")
+                or len(name) > max_len)
+    return refuse
+
+
+def _arrived(stack):
+    root = stack.box / "upload/downloader2"
+    return sorted(os.path.relpath(os.path.join(d, f), root).replace(os.sep, "/")
+                  for d, _, fs in os.walk(root) for f in fs)
+
+
+# Names Windows cannot hold (or silently trims on create) exist only on the
+# Linux stack: the tests that need one run on Linux (CI, the image).
+linux_names = pytest.mark.skipif(os.name == "nt", reason="needs a Linux file name")
+
+
+def _bad_name(stack, rel_dir, name):
+    d = stack.completed / rel_dir
+    d.mkdir(parents=True, exist_ok=True)
+    (d / name).write_bytes(b"x")
+    return d / name
+
+
+@linux_names
+def test_a_file_the_box_refuses_is_renamed_and_its_album_still_goes(stack, s):
+    _album(stack, "Artist A/Album 1")
+    _bad_name(stack, "Artist A/Album 1", "02 Who - What .mp3 ")
+    stack.rclone.refuse = _windows_box()
+    _run()
+    assert _arrived(stack) == ["Artist A/Album 1/01.mp3",
+                               "Artist A/Album 1/02 Who - What .mp3"]
+    assert _status()["state"] == "idle"
+    assert not (stack.completed / rclone_offload.CLAIM_DIR).exists()
+    assert len(stack.rclone.calls) == 2          # tried again at once
+    assert s.check_disk_gate() is False
+
+
+def test_a_name_too_long_for_the_box_is_shortened(stack):
+    long_name = "07 人にやさしく〜ダンス・ミックス〜" + "あ" * 50 + ".mp3"
+    _bad_name(stack, "Artist A/Album 1", long_name)
+    stack.rclone.refuse = _windows_box(max_len=60)
+    _run()
+    [arrived] = _arrived(stack)
+    stem = os.path.splitext(long_name)[0][:rclone_offload.SHORT_STEM]
+    assert arrived == f"Artist A/Album 1/{stem}.mp3"
+    assert _status()["state"] == "idle"
+
+
+def test_the_blue_hearts_medley_that_stuck_downloader2(stack):
+    # Prod, 2026-10-18: 135 characters, but 263 UTF-8 bytes as an SFTP path,
+    # and the Windows box refused it with SSH_FX_BAD_MESSAGE. The album's other
+    # tracks had already arrived; only this one was left, on every retry.
+    album = "THE BLUE HEARTS/野音 Live on ’94 6.18_19"
+    medley = ("14 メドレー：未来は僕等の手の中〜爆弾が落っこちる時〜ロクデナシ〜NO NO NO〜"
+              "風船爆弾（バンバンバン）〜ハンマー〜人にやさしく〜ダンス・.mp3")
+    _bad_name(stack, album, "13 TRAIN-TRAIN.mp3")
+    _bad_name(stack, album, medley)
+    stack.rclone.max_path_bytes = 260
+    _run()
+    # Cut to 40 characters, then the trailing space dropped (Windows refuses it).
+    shortened = "14 メドレー：未来は僕等の手の中〜爆弾が落っこちる時〜ロクデナシ〜NO NO.mp3"
+    assert _arrived(stack) == [f"{album}/13 TRAIN-TRAIN.mp3", f"{album}/{shortened}"]
+    assert len(f"/upload/downloader2/{album}/{shortened}".encode()) <= 260
+    assert _status()["state"] == "idle"
+    assert not (stack.completed / rclone_offload.CLAIM_DIR).exists()
+
+
+def test_a_name_refused_after_every_rename_is_stuck_not_a_loop(stack):
+    _bad_name(stack, "Artist A/Album 1", "01 Song.mp3")
+    stack.rclone.refuse = lambda name: name.endswith(".mp3")
+    _run()
+    st = _status()
+    assert st["state"] == "stuck"
+    assert "SSH_FX_BAD_MESSAGE" in st["detail"]
+    assert len(stack.rclone.calls) <= 1 + rclone_offload._RENAME_ROUNDS
+    # Still on the stack, under its last name.
+    left = [f for _, _, fs in os.walk(stack.completed) for f in fs]
+    assert len(left) == 1 and left[0].endswith(".mp3")
+
+
+@linux_names
+def test_a_refused_folder_is_renamed(stack):
+    _album(stack, "Artist A/Live. ")
+    stack.rclone.refuse = _windows_box()
+    _run()
+    assert _arrived(stack) == ["Artist A/Live/01.mp3"]
+
+
+@linux_names
+def test_a_rename_never_overwrites_a_file_already_there(stack):
+    _album(stack, "Artist A/Album 1")
+    _bad_name(stack, "Artist A/Album 1", "01.mp3 ")
+    stack.rclone.refuse = _windows_box()
+    _run()
+    assert _arrived(stack) == ["Artist A/Album 1/01 (2).mp3",
+                               "Artist A/Album 1/01.mp3"]
+
+
+def _batch_dir(stack, rel):
+    d = stack.completed / rclone_offload.CLAIM_DIR / "000001" / rel
+    d.mkdir(parents=True)
+    return str(stack.completed / rclone_offload.CLAIM_DIR / "000001"), str(d)
+
+
+def test_a_rename_never_takes_a_name_the_box_already_has(stack):
+    # rclone has already moved the folder's other files to the box, so a name
+    # free on the stack can still be taken there: renaming onto it would
+    # overwrite the track already moved.
+    batch, d = _batch_dir(stack, "Artist A/Album 1")
+    held = stack.box / "upload/downloader2/Artist A/Album 1"
+    held.mkdir(parents=True)
+    (held / "01.mp3").write_bytes(b"moved earlier")
+    assert rclone_offload._free_name(batch, d, "01.mp3") == "01 (2).mp3"
+    assert stack.rclone.lookups[0] == ":sftp:/upload/downloader2/Artist A/Album 1/01.mp3"
+
+
+def test_a_name_free_on_both_sides_is_kept(stack):
+    batch, d = _batch_dir(stack, "Artist A/Album 1")
+    assert rclone_offload._free_name(batch, d, "01.mp3") == "01.mp3"
+
+
+def test_when_the_box_cannot_say_the_name_is_hashed(stack):
+    batch, d = _batch_dir(stack, "Artist A/Album 1")
+    stack.rclone.lookup_rc = 1                # connection failed
+    name = rclone_offload._free_name(batch, d, "01.mp3")
+    assert re.fullmatch(r"01 [0-9a-f]{8}\.mp3", name)
+
+
+def test_other_failures_rename_nothing(stack):
+    _bad_name(stack, "Artist A/Album 1", "01 Song.mp3")
+    stack.rclone.rc = 1
+    stack.rclone.stderr = (b"2026/10/18 17:16:45 ERROR : 01 Song.mp3: Failed to "
+                           b"copy: connection reset\n")
+    _run()
+    assert len(stack.rclone.calls) == 1
+    assert any(f == "01 Song.mp3" for _, _, fs in os.walk(stack.completed) for f in fs)
+
+
+@pytest.mark.parametrize("name,safe", [
+    ("Who? What.mp3", "Who_ What.mp3"),
+    ('A "B" <C>|D*.mp3', "A _B_ _C__D_.mp3"),
+    ("Live. ", "Live"),
+    ("CON.mp3", "_CON.mp3"),
+    ("nul", "_nul"),
+    ("人にやさしく〜ダンス・.mp3", "人にやさしく〜ダンス・.mp3"),
+])
+def test_windows_safe(name, safe):
+    assert rclone_offload.windows_safe(name) == safe
+
+
+def test_refused_paths_reads_rclones_lines(stack):
+    out = ('2026/10/18 17:16:45 ERROR : Artist: Live/人にやさしく〜ダンス・.mp3: Not '
+           'deleting source as copy failed: Update Create failed: sftp: "Bad message" '
+           '(SSH_FX_BAD_MESSAGE)\n'
+           "2026/10/18 17:16:45 ERROR : Local file system at /x: not deleting "
+           "directories as there were IO errors\n")
+    assert rclone_offload.refused_paths(out) == ["Artist: Live/人にやさしく〜ダンス・.mp3"]
+
+
+# --------------------------------------------------------------------------- #
+# rclone's log
+# --------------------------------------------------------------------------- #
+def test_rclones_output_is_kept_in_its_log(stack, s):
+    _album(stack, "Artist A/Album 1")
+    _run(now=1000)
+    _album(stack, "Artist B/Album 2")
+    _run(now=2000)
+    with open(s.rclone_log_path, encoding="utf-8") as f:
+        assert f.read().count("Copied (new)") == 2       # appended, not replaced
+
+
+def test_rclone_logs_each_file_and_its_progress(stack):
+    _album(stack, "Artist A/Album 1")
+    _run()
+    argv, _env = stack.rclone.calls[0]
+    assert argv[argv.index("--log-level") + 1] == "INFO"
+    assert argv[argv.index("--stats") + 1] == "1m"
+
+
+def test_a_failed_runs_errors_go_into_soularrs_log(stack, caplog):
+    _bad_name(stack, "Artist A/Album 1", "01 Song.mp3")
+    stack.rclone.refuse = lambda name: name.endswith(".mp3")
+    with caplog.at_level("WARNING", logger="soularr"):
+        _run()
+    lines = [r.getMessage() for r in caplog.records]
+    assert any(m.startswith("rclone: ") and "SSH_FX_BAD_MESSAGE" in m for m in lines)
+    assert any("renamed" in m for m in lines)
+
+
+def test_the_panel_shows_the_first_error_not_the_retry_summary(stack):
+    _bad_name(stack, "Artist A/Album 1", "01 Song.mp3")
+    stack.rclone.refuse = lambda name: name.endswith(".mp3")
+    _run()
+    detail = _status()["detail"]
+    assert ".mp3: Failed to copy" in detail
+    assert "Attempt 3/3" not in detail
+
+
+def test_a_big_log_is_set_aside_before_a_run(stack, s, monkeypatch):
+    monkeypatch.setattr(rclone_offload, "LOG_KEEP_BYTES", 10)
+    with open(s.rclone_log_path, "w") as f:
+        f.write("x" * 100)
+    _album(stack, "Artist A/Album 1")
+    _run()
+    assert os.path.getsize(s.rclone_log_path + ".1") == 100
+    assert os.path.getsize(s.rclone_log_path) < 100
 
 
 # --------------------------------------------------------------------------- #

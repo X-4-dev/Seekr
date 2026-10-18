@@ -245,6 +245,7 @@ def setup_file_paths(args):
     # Default location of the persistent log file. An explicit [Logging] filename
     # overrides it (resolve_log_path handles relative paths against var_dir).
     soularr.log_file_path = os.path.join(args.var_dir, "soularr.log")
+    soularr.rclone_log_path = os.path.join(args.var_dir, "rclone-offload.log")
     soularr.failure_file_path = os.path.join(args.var_dir, "failure_list.txt")
     soularr.denylist_file_path = os.path.join(args.var_dir, "search_denylist.json")
     soularr.parked_imports_file_path = os.path.join(

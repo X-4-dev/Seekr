@@ -419,6 +419,7 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "status_file_path", str(tmp_path / "status.json"))
     monkeypatch.setattr(soularr, "control_file_path", str(tmp_path / "control.json"))
     monkeypatch.setattr(soularr, "disk_pause_file_path", str(tmp_path / "disk_pause.json"))
+    monkeypatch.setattr(soularr, "rclone_log_path", str(tmp_path / "rclone-offload.log"))
     monkeypatch.setattr(soularr, "force_import_file_path", str(tmp_path / "force_import.json"))
 
     # The shutdown signal is a persistent module-level Event; clear it so a daemon

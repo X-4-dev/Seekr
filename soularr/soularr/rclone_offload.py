@@ -15,8 +15,10 @@ wholly here or wholly in the batch. `.pn-` because PN never lists a top-level
 failed or interrupted move leaves the rest in its batch; batches left over are
 moved first on the next run, pause or not.
 """
+import hashlib
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
@@ -163,11 +165,149 @@ def _drop_skipped_links(batch):
                        "not follow them) and have been removed", links, batch)
 
 
+# --------------------------------------------------------------------------- #
+# Names the box refuses
+# --------------------------------------------------------------------------- #
+# The box's sftp-server answers SSH_FX_BAD_MESSAGE when it cannot create a path
+# under that name: on Windows (Win32-OpenSSH) EINVAL for a character Windows
+# refuses or a trailing dot or space, ENAMETOOLONG for a path too long. rclone
+# retries it 3 times and fails the batch, and every later run fails it the same
+# way. So a refused file is renamed HERE, on the stack, to a name the box can
+# take, and the batch is tried again at once. Only what the box refused: no
+# name is changed on a guess.
+_REFUSED = re.compile(r" ERROR : (.+?): (?:Failed to copy|Not deleting source as "
+                      r"copy failed): .*SSH_FX_BAD_MESSAGE")
+_WINDOWS_BAD = re.compile(r'[<>:"\\|?*\x00-\x1f]')
+_WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL",
+                     *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+# A refused file name with nothing Windows rejects is cut to this many
+# characters (plus its extension), for a path the box found too long.
+SHORT_STEM = 40
+# Renaming rounds per batch per run: Windows-safe, then shortened, then a
+# short hashed name. A name refused after all three is left, and is stuck.
+_RENAME_ROUNDS = 3
+_HASHED = re.compile(r"[\d\s._-]*[0-9a-f]{8}")
+
+
+def refused_paths(output):
+    """The batch-relative paths rclone reported as SSH_FX_BAD_MESSAGE."""
+    return sorted({m.group(1) for m in map(_REFUSED.search, output.splitlines()) if m})
+
+
+def windows_safe(name):
+    """name with what Windows refuses replaced: the reserved characters, a
+    trailing dot or space, a device name (CON, NUL, COM1...)."""
+    new = _WINDOWS_BAD.sub("_", name).rstrip(" .") or "_"
+    if new.split(".")[0].upper() in _WINDOWS_RESERVED:
+        new = "_" + new
+    return new
+
+
+def _shortened(name):
+    """The next, shorter name for a file the box refused although Windows-safe:
+    the stem cut to SHORT_STEM, then its leading track number and a hash. None
+    when it already is the hashed form: nothing shorter is left to try."""
+    stem, ext = os.path.splitext(name)
+    if len(stem) > SHORT_STEM:
+        return stem[:SHORT_STEM].rstrip(" .") + ext
+    if _HASHED.fullmatch(stem):
+        return None
+    prefix = re.match(r"[\d\s._-]*", stem).group(0)
+    return prefix + hashlib.sha1(name.encode("utf-8", "surrogateescape")).hexdigest()[:8] + ext
+
+
+def _box_has(rel):
+    """True when the box holds `path`/rel already, False when it does not, None
+    when it cannot say. rclone's exit 3 and 4 are "directory not found" and
+    "file not found"."""
+    remote = f":sftp:{offload.normalise_path(soularr.offload_path)}/{rel}"
+    try:
+        proc = _popen(["rclone", "lsjson", "--stat", remote], env=build_env(),
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        rc = proc.wait(timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return True if rc == 0 else False if rc in (3, 4) else None
+
+
+def _free_name(batch, dirpath, name):
+    """name, or name (2), (3)... : the first that neither this stack nor THE BOX
+    holds. The box matters: rclone has already moved this folder's other files
+    there, and a rename onto one of their names would overwrite it. When the box
+    cannot say, a hashed name nobody else has."""
+    stem, ext = os.path.splitext(name)
+    for n in range(1, 100):
+        candidate = name if n == 1 else f"{stem} ({n}){ext}"
+        if os.path.lexists(os.path.join(dirpath, candidate)):
+            continue
+        rel = os.path.relpath(os.path.join(dirpath, candidate), batch).replace(os.sep, "/")
+        on_box = _box_has(rel)
+        if on_box is False:
+            return candidate
+        if on_box is None:
+            break
+    tag = hashlib.sha1(os.path.join(dirpath, name).encode("utf-8", "surrogateescape"))
+    return f"{stem} {tag.hexdigest()[:8]}{ext}"
+
+
+def _rename_refused(batch, output):
+    """Rename what the box refused in this run's rclone output. Returns how many
+    renames were made: 0 means another try would fail the same way."""
+    renamed = 0
+    for rel in refused_paths(output):
+        parts = rel.split("/")
+        cur = batch
+        changed = False
+        for i, part in enumerate(parts):
+            path = os.path.join(cur, part)
+            if not os.path.lexists(path):
+                break       # a folder renamed for an earlier path; next round
+            new = windows_safe(part)
+            # Shortened only when nothing else on the path was to blame.
+            if new == part and i == len(parts) - 1 and not changed:
+                new = _shortened(part)
+            if new and new != part:
+                new = _free_name(batch, cur, new)
+                try:
+                    os.rename(path, os.path.join(cur, new))
+                except OSError as exc:
+                    logger.warning("offload: could not rename %s, which the box "
+                                   "refused: %s", path, exc)
+                    break
+                renamed += 1
+                changed = True
+                logger.warning("offload: the box refused %s (SSH_FX_BAD_MESSAGE); "
+                               "renamed %r to %r", rel, part, new)
+                part = new
+            cur = os.path.join(cur, part)
+    return renamed
+
+
+# --------------------------------------------------------------------------- #
+# rclone
+# --------------------------------------------------------------------------- #
+# rclone's log is set aside (one generation kept) once it passes this size.
+LOG_KEEP_BYTES = 20 * 1024 ** 2
+# How many of a failed run's ERROR lines are copied into Soularr's own log.
+_LOGGED_ERRORS = 20
+
+
+def _rotate_log():
+    path = soularr.rclone_log_path
+    try:
+        if path and os.path.getsize(path) > LOG_KEEP_BYTES:
+            os.replace(path, path + ".1")
+    except OSError:
+        pass
+
+
 def build_argv(src):
+    # INFO: each file copied and deleted, and a one-line progress figure every
+    # minute, into rclone_log_path -- the record of what went to the box.
     return ["rclone", "move", src, f":sftp:{offload.normalise_path(soularr.offload_path)}",
             "--delete-empty-src-dirs",
             "--transfers", "4", "--retries", "3", "--low-level-retries", "10",
-            "--stats", "0", "--log-level", "NOTICE"]
+            "--stats", "1m", "--stats-one-line", "--log-level", "INFO"]
 
 
 def build_env():
@@ -193,9 +333,11 @@ def _stopping():
 
 
 def _move(batch, on_progress):
-    """rclone move one batch. Returns '' on success, else the reason. Raises
-    _Stopped when a shutdown terminated rclone."""
+    """rclone move one batch. Returns (problem, output): problem is '' on
+    success, else the reason; output is what rclone logged. Raises _Stopped when
+    a shutdown terminated rclone."""
     last = [time.monotonic()]
+    output = [""]
 
     def tick():
         if time.monotonic() - last[0] >= _PROGRESS_EVERY:
@@ -203,10 +345,20 @@ def _move(batch, on_progress):
             on_progress()
 
     problem = offload.run_rclone(build_argv(batch), build_env(), _popen, _stopping,
-                                 sleep=_sleep, on_tick=tick)
+                                 sleep=_sleep, on_tick=tick,
+                                 log_path=soularr.rclone_log_path,
+                                 on_output=lambda text: output.__setitem__(0, text))
     if problem is None:
         raise _Stopped()
-    return problem
+    if problem:
+        # Into Soularr's own log too: the panel has room for one line only.
+        errors = [line for line in output[0].splitlines() if " ERROR : " in line]
+        for line in errors[:_LOGGED_ERRORS]:
+            logger.warning("rclone: %s", line.strip())
+        if len(errors) > _LOGGED_ERRORS:
+            logger.warning("rclone: ... %d more error line(s) in %s",
+                           len(errors) - _LOGGED_ERRORS, soularr.rclone_log_path)
+    return problem, output[0]
 
 
 def _gb(n):
@@ -236,9 +388,10 @@ def _run_once():
 
         offload._set_status(state="offloading", detail="", pass_target_gb=_gb(total),
                             pass_moved_gb=0.0)
-        logger.info("offload: moving %.1fGB from %s to %s:%s", total / _GB,
-                    soularr.processed_dir, soularr.offload_sftp_host,
-                    soularr.offload_path)
+        _rotate_log()
+        logger.info("offload: moving %.1fGB from %s to %s:%s (rclone's log: %s)",
+                    total / _GB, soularr.processed_dir, soularr.offload_sftp_host,
+                    soularr.offload_path, soularr.rclone_log_path)
         problem = ""
         try:
             # Every batch is tried even after one fails: a batch that can never
@@ -246,7 +399,11 @@ def _run_once():
             # claimed after it on this stack, and the disk full, for ever.
             for name in _batches():
                 batch = os.path.join(claim_root(), name)
-                failed = _move(batch, progress)
+                failed, output = _move(batch, progress)
+                for _ in range(_RENAME_ROUNDS):
+                    if not failed or not _rename_refused(batch, output):
+                        break
+                    failed, output = _move(batch, progress)
                 if not failed:
                     _drop_skipped_links(batch)
                     try:
