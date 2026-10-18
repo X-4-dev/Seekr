@@ -224,8 +224,13 @@ def _box_has(rel):
     try:
         proc = _popen(["rclone", "lsjson", "--stat", remote], env=build_env(),
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+    try:
         rc = proc.wait(timeout=120)
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        proc.kill()             # not left running, holding an SSH session
+        proc.wait()
         return None
     return True if rc == 0 else False if rc in (3, 4) else None
 
@@ -246,28 +251,47 @@ def _free_name(batch, dirpath, name):
             return candidate
         if on_box is None:
             break
-    tag = hashlib.sha1(os.path.join(dirpath, name).encode("utf-8", "surrogateescape"))
-    return f"{stem} {tag.hexdigest()[:8]}{ext}"
+    # Never one already on the stack: two refused names that map to the same
+    # safe name would otherwise get the same hash, and the second rename would
+    # overwrite the first.
+    for salt in range(100):
+        key = os.path.join(dirpath, name) + (f"\0{salt}" if salt else "")
+        tag = hashlib.sha1(key.encode("utf-8", "surrogateescape")).hexdigest()[:8]
+        candidate = f"{stem} {tag}{ext}"
+        if not os.path.lexists(os.path.join(dirpath, candidate)):
+            return candidate
+    return None
 
 
 def _rename_refused(batch, output):
     """Rename what the box refused in this run's rclone output. Returns how many
     renames were made: 0 means another try would fail the same way."""
     renamed = 0
+    # Folders renamed for an earlier path in this round, old path -> new: the
+    # other refused files under them are still renamed this round, not next.
+    moved = {}
     for rel in refused_paths(output):
         parts = rel.split("/")
         cur = batch
         changed = False
         for i, part in enumerate(parts):
             path = os.path.join(cur, part)
+            if path in moved:
+                path = moved[path]
+                cur, part = os.path.split(path)
+                changed = True
             if not os.path.lexists(path):
-                break       # a folder renamed for an earlier path; next round
+                break
             new = windows_safe(part)
             # Shortened only when nothing else on the path was to blame.
             if new == part and i == len(parts) - 1 and not changed:
                 new = _shortened(part)
             if new and new != part:
                 new = _free_name(batch, cur, new)
+                if new is None or os.path.lexists(os.path.join(cur, new)):
+                    logger.warning("offload: no free name to rename %s to, which "
+                                   "the box refused", path)
+                    break
                 try:
                     os.rename(path, os.path.join(cur, new))
                 except OSError as exc:
@@ -276,6 +300,7 @@ def _rename_refused(batch, output):
                     break
                 renamed += 1
                 changed = True
+                moved[path] = os.path.join(cur, new)
                 logger.warning("offload: the box refused %s (SSH_FX_BAD_MESSAGE); "
                                "renamed %r to %r", rel, part, new)
                 part = new
@@ -336,29 +361,33 @@ def _move(batch, on_progress):
     """rclone move one batch. Returns (problem, output): problem is '' on
     success, else the reason; output is what rclone logged. Raises _Stopped when
     a shutdown terminated rclone."""
-    last = [time.monotonic()]
-    output = [""]
+    last = time.monotonic()
+    output = ""
 
     def tick():
-        if time.monotonic() - last[0] >= _PROGRESS_EVERY:
-            last[0] = time.monotonic()
+        nonlocal last
+        if time.monotonic() - last >= _PROGRESS_EVERY:
+            last = time.monotonic()
             on_progress()
+
+    def keep(text):
+        nonlocal output
+        output = text
 
     problem = offload.run_rclone(build_argv(batch), build_env(), _popen, _stopping,
                                  sleep=_sleep, on_tick=tick,
-                                 log_path=soularr.rclone_log_path,
-                                 on_output=lambda text: output.__setitem__(0, text))
+                                 log_path=soularr.rclone_log_path, on_output=keep)
     if problem is None:
         raise _Stopped()
     if problem:
         # Into Soularr's own log too: the panel has room for one line only.
-        errors = [line for line in output[0].splitlines() if " ERROR : " in line]
+        errors = [line for line in output.splitlines() if " ERROR : " in line]
         for line in errors[:_LOGGED_ERRORS]:
             logger.warning("rclone: %s", line.strip())
         if len(errors) > _LOGGED_ERRORS:
             logger.warning("rclone: ... %d more error line(s) in %s",
                            len(errors) - _LOGGED_ERRORS, soularr.rclone_log_path)
-    return problem, output[0]
+    return problem, output
 
 
 def _gb(n):

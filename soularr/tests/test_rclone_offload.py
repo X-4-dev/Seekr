@@ -487,6 +487,31 @@ def test_when_the_box_cannot_say_the_name_is_hashed(stack):
     assert re.fullmatch(r"01 [0-9a-f]{8}\.mp3", name)
 
 
+def test_a_hashed_name_never_overwrites_one_given_earlier(stack):
+    # Two refused names that both become "a_.mp3" while the box cannot say:
+    # the second must not get the first one's hashed name (a rename onto it
+    # would overwrite that track on the stack).
+    batch, d = _batch_dir(stack, "Artist A/Album 1")
+    stack.rclone.lookup_rc = 1
+    first = rclone_offload._free_name(batch, d, "a_.mp3")
+    open(os.path.join(d, first), "wb").close()
+    second = rclone_offload._free_name(batch, d, "a_.mp3")
+    assert second != first and re.fullmatch(r"a_ [0-9a-f]{8}\.mp3", second)
+
+
+@linux_names
+def test_files_under_a_folder_renamed_this_round_are_renamed_too(stack):
+    batch, d = _batch_dir(stack, "Artist A/Live. ")
+    for name in ("01 a?.mp3", "02 b?.mp3"):
+        open(os.path.join(d, name), "wb").close()
+    err = 'Update Create failed: sftp: "Bad message" (SSH_FX_BAD_MESSAGE)'
+    out = "".join(f"x ERROR : Artist A/Live. /{n}: Failed to copy: {err}\n"
+                  for n in ("01 a?.mp3", "02 b?.mp3"))
+    assert rclone_offload._rename_refused(batch, out) == 3
+    assert sorted(os.listdir(os.path.join(batch, "Artist A", "Live"))) == [
+        "01 a_.mp3", "02 b_.mp3"]
+
+
 def test_other_failures_rename_nothing(stack):
     _bad_name(stack, "Artist A/Album 1", "01 Song.mp3")
     stack.rclone.rc = 1

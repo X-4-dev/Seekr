@@ -280,8 +280,15 @@ def run_rclone(argv, env, popen, should_stop, sleep=None, on_tick=None,
     whole output once rclone has exited."""
     sleep = sleep or time.sleep
     # stderr to a FILE, not a pipe: a long copy that logs retries would fill
-    # a pipe's buffer and block rclone for ever.
-    with (open(log_path, "a+b") if log_path else tempfile.TemporaryFile()) as errlog:
+    # a pipe's buffer and block rclone for ever. A log that cannot be opened
+    # must not stop the move: a temporary file then.
+    errlog = None
+    if log_path:
+        try:
+            errlog = open(log_path, "a+b")
+        except OSError as exc:
+            logger.warning("offload: cannot write rclone's log %s: %s", log_path, exc)
+    with errlog or tempfile.TemporaryFile() as errlog:
         errlog.seek(0, os.SEEK_END)
         start = errlog.tell()
         try:
