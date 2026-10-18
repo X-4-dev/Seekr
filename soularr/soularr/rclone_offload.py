@@ -304,6 +304,21 @@ def service(now=None):
         return False
 
 
+def holds_admission():
+    """Whether a disk pause must stay set although free space is back at the
+    resume threshold: a move is running, or batches it claimed wait for a retry.
+    rclone frees space file by file, so the threshold is crossed long before a
+    move ends, and admitting then would refill the disk it is emptying. Only
+    while a move CAN finish: unconfigured or invalid, nothing will ever empty
+    the batches, and holding would wedge the stack for good."""
+    if not active() or not soularr.offload_sftp_host or validate():
+        return False
+    with _lock:
+        if _worker is not None and _worker.is_alive():
+            return True
+    return bool(_batches())
+
+
 def _report_stranded():
     """With no sftp_host there is nowhere to move leftovers to; say so rather
     than leave them hidden in .pn-rclone with nothing on the panel."""

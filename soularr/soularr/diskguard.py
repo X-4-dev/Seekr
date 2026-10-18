@@ -74,13 +74,18 @@ _unmeasurable_warned = False
 # Once per process, on the first evaluation, which is before the first claim.
 _latch_restored = False
 
+# Whether the "held for the offload" line has been logged for the current hold:
+# once per hold, not once per 5s poll for the length of a move.
+_offload_hold_logged = False
+
 
 def reset():
     """Drop the cached measurement + latches, as a new process has (test hook)."""
-    global _last_free_bytes, _unmeasurable_warned, _latch_restored
+    global _last_free_bytes, _unmeasurable_warned, _latch_restored, _offload_hold_logged
     _last_free_bytes = None
     _unmeasurable_warned = False
     _latch_restored = False
+    _offload_hold_logged = False
 
 
 def _persist_latch(paused):
@@ -188,7 +193,7 @@ def check_disk_gate():
     TRANSITIONS only — a gate that logged every poll would bury the rest of the
     log for the length of the outage.
     """
-    global _last_free_bytes, _unmeasurable_warned
+    global _last_free_bytes, _unmeasurable_warned, _offload_hold_logged
     headroom_gb = soularr.disk_headroom_gb or 0
     if headroom_gb <= 0:
         # Off. Release rather than leave a standing pause: the daemon re-reads
@@ -234,7 +239,19 @@ def check_disk_gate():
                 "%.1fGB free.",
                 free / _GB, soularr.slskd_download_dir, headroom_gb, resume_gb,
             )
+    elif free >= resume_gb * _GB and soularr.rclone_offload.holds_admission():
+        # [Offload] mode = rclone: admission waits for the move to finish, not
+        # for the space it has freed so far. See rclone_offload.holds_admission.
+        if not _offload_hold_logged:
+            logger.info(
+                "%.1fGB free on %s (resume threshold is %.1fGB), but admission "
+                "stays paused until the offload to %s has finished.",
+                free / _GB, soularr.slskd_download_dir, resume_gb,
+                soularr.offload_sftp_host,
+            )
+            _offload_hold_logged = True
     elif free >= resume_gb * _GB:
+        _offload_hold_logged = False
         soularr.disk_pause_event.clear()
         _persist_latch(False)
         logger.info(

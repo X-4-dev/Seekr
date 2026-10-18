@@ -1366,7 +1366,9 @@ The alternative to everything above, for a box that allows **SFTP only** (a chro
 shell) and that **no PN pipeline gathers from**: you process what lands there by hand.
 
 While the disk-headroom pause is set, Soularr runs **one `rclone move`** that empties
-`processed_dir` into `path` on the box, then downloads continue. `Artist/Album` on the stack
+`processed_dir` into `path` on the box. Downloads stay paused until that move has finished,
+even once enough space is free to resume (rclone frees space file by file, so the resume
+threshold is reached long before it is done). `Artist/Album` on the stack
 lands as `Artist/Album` under `path`, merging into artist folders already there. rclone
 deletes each local file only after that file has arrived. Nothing is installed on the box,
 nothing is declared to Seekr, and there is no overflow backlog.
@@ -1397,7 +1399,10 @@ path = /upload/downloader2
 - **Failure or restart.** If rclone fails or the stack stops mid-move, what arrived is gone
   locally and the rest stays in `.pn-rclone/`. Leftovers are moved first on the next run,
   and a batch that keeps failing does not hold back the ones after it. After a failure the
-  next try is `retry_interval` after the failed move ENDED. Leftovers go even if the disk is
+  next try is `retry_interval` after the failed move ENDED. Downloads stay paused while
+  anything is left in `.pn-rclone/`, so a move that keeps failing (`offload stuck`) keeps the
+  stack paused until it is fixed. A config that turns offload off (`offload off: …`) does not
+  hold the pause. Leftovers go even if the disk is
   no longer short or `enabled = false`; such a run takes no new albums. With `sftp_host`
   removed they cannot go anywhere, and the panel says `offload off: … batch(es) of albums
   wait in …`. A file half-uploaded by an interrupted move is replaced on the next run.

@@ -319,6 +319,90 @@ def test_leftovers_are_drained_even_after_the_pause_clears(stack, s):
 
 
 # --------------------------------------------------------------------------- #
+# Downloads wait for the move
+# --------------------------------------------------------------------------- #
+# The stack fixture's slskd_download_dir is tmp_path, whose real free space is
+# far above disk_resume_gb (2), so check_disk_gate would resume at once.
+def test_the_disk_pause_holds_while_a_move_runs(stack, s, monkeypatch):
+    # rclone frees space file by file, so the resume threshold is crossed long
+    # before the move ends: admission must not restart under it.
+    gate = threading.Event()
+    monkeypatch.setattr(rclone_offload, "_work", lambda: gate.wait(5))
+    _album(stack, "Artist A/Album 1")
+    assert rclone_offload.service(now=1000) is True
+    assert s.check_disk_gate() is True
+    gate.set()
+    rclone_offload.join(5)
+    assert s.check_disk_gate() is False
+
+
+def test_the_disk_pause_holds_until_a_failed_move_is_retried(stack, s):
+    _album(stack, "Artist A/Album 1")
+    stack.rclone.rc = 1
+    _run(now=1000)
+    assert s.check_disk_gate() is True
+    stack.rclone.rc = 0
+    _run(now=2000)
+    assert s.check_disk_gate() is False
+
+
+def test_with_nothing_to_move_the_pause_clears_as_before(stack, s):
+    assert s.check_disk_gate() is False
+
+
+def test_a_move_never_starts_a_pause(stack, s, monkeypatch):
+    # Leftovers drained with the disk fine: nothing to hold, so nothing paused.
+    gate = threading.Event()
+    monkeypatch.setattr(rclone_offload, "_work", lambda: gate.wait(5))
+    s.disk_pause_event.clear()
+    (stack.completed / rclone_offload.CLAIM_DIR / "000001").mkdir(parents=True)
+    assert rclone_offload.service(now=1000) is True
+    assert s.check_disk_gate() is False
+    gate.set()
+
+
+def test_batches_with_no_host_do_not_hold_downloads(stack, s):
+    # Nothing can ever move them: holding would wedge the stack for good.
+    _album(stack, "Artist A/Album 1")
+    stack.rclone.rc = 1
+    _run(now=1000)
+    s.offload_sftp_host = None
+    assert s.check_disk_gate() is False
+
+
+def test_batches_under_a_broken_config_do_not_hold_downloads(stack, s):
+    _album(stack, "Artist A/Album 1")
+    stack.rclone.rc = 1
+    _run(now=1000)
+    s.offload_sftp_user = None
+    assert s.check_disk_gate() is False
+
+
+def test_pn_mode_is_not_held(stack, s):
+    _album(stack, "Artist A/Album 1")
+    stack.rclone.rc = 1
+    _run(now=1000)
+    s.offload_mode = "pn"
+    assert s.check_disk_gate() is False
+
+
+def test_the_hold_is_logged_once_and_the_resume_after_it(stack, s, caplog):
+    _album(stack, "Artist A/Album 1")
+    stack.rclone.rc = 1
+    _run(now=1000)
+    with caplog.at_level("INFO", logger="soularr"):
+        s.check_disk_gate()
+        s.check_disk_gate()
+    assert sum("until the offload" in r.getMessage() for r in caplog.records) == 1
+    stack.rclone.rc = 0
+    _run(now=2000)
+    caplog.clear()
+    with caplog.at_level("INFO", logger="soularr"):
+        s.check_disk_gate()
+    assert any("resuming admission" in r.getMessage() for r in caplog.records)
+
+
+# --------------------------------------------------------------------------- #
 # Validation
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("key", ["sftp_user", "sftp_key_file", "known_hosts_file", "path"])
