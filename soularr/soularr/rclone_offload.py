@@ -135,7 +135,9 @@ def _claim(budget):
     with _beets_lock:
         names, used, left = [], 0, False
         for name in _new_entries():
-            size = _tree_bytes(os.path.join(soularr.processed_dir, name))
+            # Not walked when the check is off: this holds _beets_lock.
+            size = 0 if budget == float("inf") else _tree_bytes(
+                os.path.join(soularr.processed_dir, name))
             if used + size <= budget:
                 names.append(name)
                 used += size
@@ -283,6 +285,34 @@ def _box_has(rel):
     return True if rc == 0 else False if rc in (3, 4) else None
 
 
+def _box_holds_files(rel):
+    """True when the box holds any file under `path`/rel, False when it holds
+    none (no such folder, or an empty one: rclone's Put makes the folder before
+    it creates the file, so a file the box refused leaves its folder there,
+    empty), None when it cannot say."""
+    remote = f":sftp:{offload.normalise_path(soularr.offload_path)}/{rel}"
+    try:
+        proc = _popen(["rclone", "lsjson", "-R", "--files-only", "--no-modtime",
+                       "--no-mimetype", remote], env=build_env(),
+                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+    try:
+        out, _err = proc.communicate(timeout=120)
+    except subprocess.TimeoutExpired:
+        proc.kill()             # not left running, holding an SSH session
+        proc.communicate()
+        return None
+    if proc.returncode in (3, 4):
+        return False
+    if proc.returncode != 0:
+        return None
+    try:
+        return bool(json.loads(out))
+    except ValueError:
+        return None
+
+
 def _free_name(batch, dirpath, name, is_dir=False):
     """name, or name (2), (3)... : the first that neither this stack nor THE BOX
     holds. The box matters: rclone has already moved this folder's other files
@@ -312,6 +342,12 @@ def _free_name(batch, dirpath, name, is_dir=False):
     return None
 
 
+def _unsafe_parts(parts):
+    """[(index into parts, Windows-safe name)] for every part Windows cannot hold."""
+    return [(i, safe) for i, safe in ((i, windows_safe(p)) for i, p in enumerate(parts))
+            if safe != parts[i]]
+
+
 def _plan(parts, folder_failed):
     """This round's step for one refused path, as [(index into parts, new
     name)]: the first of these that applies.
@@ -319,14 +355,15 @@ def _plan(parts, folder_failed):
     1. Every part Windows cannot hold, made Windows-safe.
     2. The file's stem cut to SHORT_STEM -- unless it was a FOLDER that could
        not be made, which no file name can fix.
-    3. The longest folder over SHORT_STEM that the box does not have yet, cut
-       to SHORT_STEM. Only one the box lacks: if it is there, some of the
-       album's files already are, and renaming it here would split the album
-       across two folders on the box. A folder rclone could not create is
-       never there, so a too-long album folder is always fixable.
+    3. The longest folder over SHORT_STEM under which the box holds no file
+       yet, cut to SHORT_STEM. Only one without files there: if some of the
+       album's files already are, renaming it here would split the album
+       across two folders on the box. A folder rclone could not create is never
+       there, and one it made just before the box refused the file in it is
+       empty, so a too-long album folder is always fixable.
     4. A hashed file name (file failures only).
     """
-    unsafe = [(i, windows_safe(p)) for i, p in enumerate(parts) if windows_safe(p) != p]
+    unsafe = _unsafe_parts(parts)
     if unsafe:
         return unsafe
     last = len(parts) - 1
@@ -336,7 +373,7 @@ def _plan(parts, folder_failed):
     folders = sorted(((len(parts[i].encode("utf-8")), i) for i in range(last)
                       if len(parts[i]) > SHORT_STEM), reverse=True)
     for _size, i in folders:
-        if _box_has("/".join(parts[:i + 1])) is False:
+        if _box_holds_files("/".join(parts[:i + 1])) is False:
             return [(i, parts[i][:SHORT_STEM].rstrip(" .") or "_")]
     if not folder_failed:
         hashed = _shortened(parts[last])
@@ -359,11 +396,13 @@ def _rename_refused(batch, output):
             parts.append(os.path.basename(cur))
         if not os.path.lexists(cur):
             continue
-        plan = _plan(parts, folder_failed)
         if any(cur.startswith(new + os.sep) for new in moved.values()):
             # A folder above it was renamed this round, which may be all it
-            # needed: only what Windows can never hold is renamed now.
-            plan = [(i, n) for i, n in plan if windows_safe(parts[i]) != parts[i]]
+            # needed: only what Windows can never hold is renamed now (and the
+            # box is not asked about folders for a plan that would be dropped).
+            plan = _unsafe_parts(parts)
+        else:
+            plan = _plan(parts, folder_failed)
         for i, new in plan:
             parent = os.path.join(batch, *parts[:i])
             old = os.path.join(parent, parts[i])
@@ -485,8 +524,9 @@ def _box_free():
     """(free bytes on the box, '') or (None, the reason). `rclone about` reads
     the SFTP server's statvfs@openssh.com extension, which OpenSSH answers on
     Linux (statvfs) and on Windows (GetDiskFreeSpace) alike, and which needs no
-    shell on the box. `path` first; the chroot root when `path` does not exist
-    yet (a stack's first move)."""
+    shell on the box. `path` first; the chroot root when that fails (`path`
+    does not exist yet: a stack's first move). A timeout or an answer without
+    a figure is final: the root would only wait or answer the same way."""
     reason = ""
     for target in (offload.normalise_path(soularr.offload_path), "/"):
         try:
@@ -499,8 +539,7 @@ def _box_free():
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.communicate()
-            reason = "rclone about timed out"
-            continue
+            return None, "rclone about timed out"
         if proc.returncode == 0:
             try:
                 free = json.loads(out).get("free")
@@ -508,8 +547,7 @@ def _box_free():
                 free = None
             if isinstance(free, int) and free >= 0:
                 return free, ""
-            reason = "rclone about gave no free-space figure"
-            continue
+            return None, "rclone about gave no free-space figure"
         reason = (err.decode("utf-8", "replace").strip().splitlines() or [""])[-1][:300] \
             or f"rclone about exited {proc.returncode}"
     return None, reason

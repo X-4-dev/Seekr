@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import threading
 import types
 
@@ -58,12 +59,16 @@ class FakeRclone:
             return types.SimpleNamespace(returncode=rc,
                                          communicate=lambda timeout=None: (out, err),
                                          kill=lambda: None)
-        if argv[1] == "lsjson":                 # rclone lsjson --stat :sftp:<path>
-            path = os.path.join(self.box, argv[3][len(":sftp:"):].lstrip("/"))
-            self.lookups.append(argv[3])
+        if argv[1] == "lsjson":     # lsjson --stat | -R --files-only ... :sftp:<path>
+            path = os.path.join(self.box, argv[-1][len(":sftp:"):].lstrip("/"))
+            self.lookups.append(argv[-1])
             rc = self.lookup_rc if self.lookup_rc is not None else (
                 0 if os.path.lexists(path) else 3)
-            return types.SimpleNamespace(wait=lambda timeout=None: rc)
+            files = [{"Path": f} for _, _, fs in os.walk(path) for f in fs] if rc == 0 else []
+            out = json.dumps(files).encode()
+            return types.SimpleNamespace(wait=lambda timeout=None: rc, returncode=rc,
+                                         communicate=lambda timeout=None: (out, b""),
+                                         kill=lambda: None)
         self.calls.append((list(argv), dict(env or {})))
         src, dest = argv[2], argv[3]
         assert dest.startswith(":sftp:")
@@ -88,6 +93,9 @@ class FakeRclone:
                                     f'sftp: "Failure" (SSH_FX_FAILURE)'))
                     continue
                 if len(remote) > self.max_path_chars:
+                    # As real rclone does: Put made the folder, then the box
+                    # refused the file in it.
+                    os.makedirs(os.path.join(target, os.path.dirname(rel)), exist_ok=True)
                     refused.append((rel.replace(os.sep, "/"), failure))
                     continue
                 if self.rc and rel not in (self.partial or ()):
@@ -540,6 +548,19 @@ def test_a_folder_already_on_the_box_is_never_renamed(stack):
     assert _status()["state"] == "idle"
 
 
+def test_an_album_folder_left_empty_on_the_box_is_shortened(stack):
+    # The folder fits but no file in it does: rclone made the folder, then the
+    # box refused every file. Empty, it splits nothing, so it is cut.
+    album = "Artist A/" + "B" * 180         # past LONG_PATH with any file name
+    _bad_name(stack, album, "01.flac")
+    _bad_name(stack, album, "02.flac")
+    stack.rclone.max_path_chars = len(f"/upload/downloader2/{album}")
+    _run()
+    short = "B" * rclone_offload.SHORT_STEM
+    assert _arrived(stack) == [f"Artist A/{short}/01.flac", f"Artist A/{short}/02.flac"]
+    assert _status()["state"] == "idle"
+
+
 def test_a_failure_writing_a_file_renames_nothing(stack):
     # Only a failed CREATE (file or folder) says the box refused the name.
     for err in ('Update SetModTime failed: sftp: "Bad message" (SSH_FX_BAD_MESSAGE)',
@@ -647,6 +668,26 @@ def test_a_zero_floor_turns_the_check_off(stack, s):
     _run()
     assert stack.rclone.abouts == []
     assert _arrived(stack) == ["Artist A/Album 1/01.mp3"]
+
+
+def test_a_free_space_timeout_is_not_waited_out_again_at_the_root(stack, monkeypatch):
+    calls = []
+
+    def hang(argv, **k):
+        calls.append(argv)
+
+        def communicate(timeout=None):
+            if timeout:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            return b"", b""
+        return types.SimpleNamespace(returncode=None, communicate=communicate,
+                                     kill=lambda: None)
+    monkeypatch.setattr(rclone_offload, "_popen", hang)
+    _album(stack, "Artist A/Album 1")
+    _run()
+    assert _status()["state"] == "unreachable"
+    assert "timed out" in _status()["detail"]
+    assert len(calls) == 1
 
 
 def test_free_space_is_read_at_path_then_at_the_chroot_root(stack):
