@@ -263,36 +263,51 @@ class SshRemote:
                    RCLONE_SFTP_USER=self.user,
                    RCLONE_SFTP_KEY_FILE=self.key_file,
                    RCLONE_SFTP_KNOWN_HOSTS_FILE=self.known_hosts_file)
-        # stderr to a FILE, not a pipe: a long copy that logs retries would fill
-        # a pipe's buffer and block rclone for ever.
-        with tempfile.TemporaryFile() as errlog:
-            try:
-                proc = self._popen(argv, env=env, stdout=subprocess.DEVNULL,
-                                   stderr=errlog)
-            except OSError as exc:
-                raise RemoteError(f"cannot start rclone: {exc}") from None
-            while proc.poll() is None:
-                if should_stop():
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
-                    raise RemoteError("copy stopped: shutting down")
-                time.sleep(1)
-            if proc.returncode != 0:
-                errlog.seek(0)
-                tail = errlog.read().decode("utf-8", "replace").strip()[-500:]
-                hint = ""
-                if "knownhosts: key mismatch" in tail:
-                    # Go's ssh negotiates its OWN preferred host-key type, unlike
-                    # OpenSSH, so a known_hosts pinning only one type fails here
-                    # even when that key is right.
-                    hint = (" -- known_hosts_file must hold every host key the "
-                            "box offers: use `ssh-keyscan -p <port> <box>` "
-                            "without -t")
-                raise RemoteError(f"rclone exited {proc.returncode}: {tail}{hint}")
+        problem = run_rclone(argv, env, self._popen, should_stop)
+        if problem is None:
+            raise RemoteError("copy stopped: shutting down")
+        if problem:
+            raise RemoteError(problem)
+
+
+def run_rclone(argv, env, popen, should_stop, sleep=None, on_tick=None):
+    """Run one rclone command to the end. '' on success, the reason on failure,
+    None when should_stop() turned true and rclone was terminated. Shared by
+    SshRemote.copy and rclone_offload (mode = rclone). on_tick runs after each
+    1s poll."""
+    sleep = sleep or time.sleep
+    # stderr to a FILE, not a pipe: a long copy that logs retries would fill
+    # a pipe's buffer and block rclone for ever.
+    with tempfile.TemporaryFile() as errlog:
+        try:
+            proc = popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=errlog)
+        except OSError as exc:
+            return f"cannot start rclone: {exc}"
+        while proc.poll() is None:
+            if should_stop():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                return None
+            sleep(1)
+            if on_tick is not None:
+                on_tick()
+        if proc.returncode == 0:
+            return ""
+        errlog.seek(0)
+        tail = errlog.read().decode("utf-8", "replace").strip()[-500:]
+        hint = ""
+        if "knownhosts: key mismatch" in tail:
+            # Go's ssh negotiates its OWN preferred host-key type, unlike
+            # OpenSSH, so a known_hosts pinning only one type fails here
+            # even when that key is right.
+            hint = (" -- known_hosts_file must hold every host key the "
+                    "box offers: use `ssh-keyscan -p <port> <box>` "
+                    "without -t")
+        return f"rclone exited {proc.returncode}: {tail}{hint}"
 
 
 # --------------------------------------------------------------------------- #
@@ -664,6 +679,9 @@ def declaration():
     REGARDLESS of `enabled`, so a retired box keeps being drained by PN."""
     if not configured():
         return None
+    # mode = rclone moves to a box no PN gathers from: nothing to declare.
+    if soularr.rclone_offload.active():
+        return None
     # A half-filled section is not declared. Seekr answers an incomplete
     # declaration with a 422, which registration treats as FATAL -- so a
     # disabled [Offload] still being filled in would stop the whole stack at
@@ -695,12 +713,10 @@ def _same_device(a, b):
     return os.stat(a).st_dev == os.stat(b).st_dev
 
 
-def validate():
-    """'' when offloading may run, else the reason, naming the fix. Fail-closed."""
-    if not configured():
-        return "no [Offload] sftp_host"
-    for key in ("sftp_user", "sftp_key_file", "known_hosts_file",
-                "host_key_fingerprint", "path"):
+def config_problem(keys, action):
+    """The local checks both modes share: '' or the reason. `keys` are the
+    [Offload] keys that must be set; `action` names what a pause would start."""
+    for key in keys:
         if not getattr(soularr, "offload_" + key):
             return f"[Offload] {key} is not set"
     if not normalise_path(soularr.offload_path).startswith("/"):
@@ -709,13 +725,24 @@ def validate():
         return "[Slskd] processed_dir is not set; there is nothing to offload from"
     if (soularr.disk_headroom_gb or 0) <= 0:
         return ("[Download Settings] disk_headroom_gb is 0, so there is no disk "
-                "pause and nothing would ever start a pass")
+                f"pause and nothing would ever start a {action}")
     try:
         if not _same_device(soularr.processed_dir, soularr.slskd_download_dir):
             return ("processed_dir and download_dir are on different devices; "
                     "freeing one would not move the free space the gate measures")
     except OSError as exc:
         return f"cannot stat processed_dir/download_dir: {exc}"
+    return ""
+
+
+def validate():
+    """'' when offloading may run, else the reason, naming the fix. Fail-closed."""
+    if not configured():
+        return "no [Offload] sftp_host"
+    problem = config_problem(("sftp_user", "sftp_key_file", "known_hosts_file",
+                              "host_key_fingerprint", "path"), "pass")
+    if problem:
+        return problem
     try:
         pinned = known_hosts_digests(soularr.offload_known_hosts_file)
     except OSError as exc:
@@ -950,6 +977,8 @@ def service(now=None):
     reaper.service: the clock is stamped BEFORE the pass so a raising pass
     cannot hot-loop."""
     global _worker, _last_pass_at
+    if soularr.rclone_offload.active():
+        return soularr.rclone_offload.service(now)
     try:
         if not (configured() or _leftovers()):
             return False
@@ -991,7 +1020,11 @@ def shutdown(timeout=10):
     still inside a helper call or waiting on _beets_lock is simply abandoned
     (a daemon thread); every phase it can be in is recovered by reconcile()."""
     _stop.set()
-    join(timeout)
+    # ONE timeout for both workers (both are alive only after a live mode
+    # switch): sequential full waits would double it.
+    deadline = time.monotonic() + timeout
+    soularr.rclone_offload.shutdown(timeout)
+    join(max(0.0, deadline - time.monotonic()))
 
 
 def reconcile(remote):

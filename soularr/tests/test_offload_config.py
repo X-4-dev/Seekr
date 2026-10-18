@@ -70,3 +70,13 @@ def test_the_shipped_config_ini_loads_with_offload_off(s, monkeypatch):
     _load(s, monkeypatch, cfg)
     assert s.offload_enabled is False
     assert s.offload_sftp_host is None
+
+
+def test_mode_defaults_to_pn(s, monkeypatch):
+    _load(s, monkeypatch, _config())
+    assert s.offload_mode == "pn"
+
+
+def test_mode_is_read_case_and_space_insensitively(s, monkeypatch):
+    _load(s, monkeypatch, _config(mode="  Rclone "))
+    assert s.offload_mode == "rclone"

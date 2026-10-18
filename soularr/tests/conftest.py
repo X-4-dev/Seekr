@@ -302,6 +302,7 @@ _DEFAULT_GLOBALS = {
     # retention window rather than "delete everything".
     "reap_interval": 0,
     "offload_enabled": False,
+    "offload_mode": "pn",
     "offload_sftp_host": None,
     "offload_sftp_port": 22,
     "offload_sftp_user": None,
@@ -438,6 +439,7 @@ def reset_state(monkeypatch, tmp_path):
     # The offloader keeps a worker thread, a status dict and latches at module
     # level; a pass started by one test must not report into the next.
     soularr.offload.reset()
+    soularr.rclone_offload.reset()
     # Seekr's acknowledgement of the overflow box gates offloading; one test's
     # ack must not let a later test's offloader through.
     soularr.registration._state["overflow_ack"] = False

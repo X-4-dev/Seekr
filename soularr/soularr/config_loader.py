@@ -896,6 +896,9 @@ def load_settings(cfg):
     def _opt(key):
         return cfg.get("Offload", key, fallback="").strip() or None
     soularr.offload_enabled = cfg.getboolean("Offload", "enabled", fallback=False)
+    # pn (a PN overflow box, offload.py) or rclone (rclone_offload.py). An
+    # unknown value is kept as given: rclone_offload refuses it by name.
+    soularr.offload_mode = cfg.get("Offload", "mode", fallback="pn").strip().lower() or "pn"
     soularr.offload_sftp_host = _opt("sftp_host")
     soularr.offload_sftp_port = cfg.getint("Offload", "sftp_port", fallback=22)
     soularr.offload_sftp_user = _opt("sftp_user")
