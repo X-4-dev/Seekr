@@ -32,6 +32,8 @@ class FakeRclone:
         for dirpath, _dirs, files in os.walk(src):
             for f in files:
                 rel = os.path.relpath(os.path.join(dirpath, f), src)
+                if os.path.islink(os.path.join(dirpath, f)):
+                    continue            # rclone without -L skips a symlink, rc 0
                 if self.rc and rel not in (self.partial or ()):
                     continue
                 os.makedirs(os.path.join(target, os.path.dirname(rel)), exist_ok=True)
@@ -63,6 +65,9 @@ def stack(s, tmp_path, monkeypatch):
     s.offload_path = "/upload/downloader2"
     s.offload_retry_interval = 600
     s.disk_pause_event.set()
+    # Free space past disk_resume_gb, whatever the test box has: check_disk_gate
+    # must not depend on the real disk the tests run on.
+    monkeypatch.setattr(s.diskguard, "disk_free_bytes", lambda path: 100 * 1024 ** 3)
     box = tmp_path / "box"
     box.mkdir()
     fake = FakeRclone(str(box))
@@ -321,8 +326,8 @@ def test_leftovers_are_drained_even_after_the_pause_clears(stack, s):
 # --------------------------------------------------------------------------- #
 # Downloads wait for the move
 # --------------------------------------------------------------------------- #
-# The stack fixture's slskd_download_dir is tmp_path, whose real free space is
-# far above disk_resume_gb (2), so check_disk_gate would resume at once.
+# The stack fixture reports 100GB free, far above disk_resume_gb (2), so
+# check_disk_gate would resume at once.
 def test_the_disk_pause_holds_while_a_move_runs(stack, s, monkeypatch):
     # rclone frees space file by file, so the resume threshold is crossed long
     # before the move ends: admission must not restart under it.
@@ -344,6 +349,49 @@ def test_the_disk_pause_holds_until_a_failed_move_is_retried(stack, s):
     stack.rclone.rc = 0
     _run(now=2000)
     assert s.check_disk_gate() is False
+
+
+def _symlink(target, link):
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("this box cannot create symlinks")
+
+
+def test_a_symlink_inside_an_album_cannot_hold_downloads_for_ever(stack, s):
+    # rclone skips it and still exits 0; left in the batch, the batch never
+    # empties, every retry "fails" and admission stays paused for good.
+    album = _album(stack, "Artist A/Album 1")
+    _symlink(str(album / "01.mp3"), str(album / "cover.lnk"))
+    _album(stack, "Artist B/Album 2")
+    _run(now=1000)
+    assert (stack.box / "upload/downloader2/Artist A/Album 1/01.mp3").is_file()
+    assert not (stack.completed / rclone_offload.CLAIM_DIR).exists()
+    assert _status()["state"] == "idle"
+    assert s.check_disk_gate() is False
+
+
+def test_status_says_when_the_pause_is_held_for_the_offload(stack, s):
+    _album(stack, "Artist A/Album 1")
+    stack.rclone.rc = 1
+    _run(now=1000)
+    s.check_disk_gate()
+    assert s.disk_pause_fields()["offload_hold"] is True
+    stack.rclone.rc = 0
+    _run(now=2000)
+    s.check_disk_gate()
+    assert s.disk_pause_fields()["offload_hold"] is False
+
+
+def test_a_pause_for_low_space_is_not_reported_as_a_hold(stack, s, monkeypatch):
+    # Batches waiting, but the disk is still under its resume threshold: that
+    # pause is the disk's, whatever the offload is doing.
+    _album(stack, "Artist A/Album 1")
+    stack.rclone.rc = 1
+    _run(now=1000)
+    monkeypatch.setattr(s.diskguard, "disk_free_bytes", lambda path: 1 * 1024 ** 3)
+    assert s.check_disk_gate() is True
+    assert s.disk_pause_fields()["offload_hold"] is False
 
 
 def test_with_nothing_to_move_the_pause_clears_as_before(stack, s):
@@ -400,6 +448,21 @@ def test_the_hold_is_logged_once_and_the_resume_after_it(stack, s, caplog):
     with caplog.at_level("INFO", logger="soularr"):
         s.check_disk_gate()
     assert any("resuming admission" in r.getMessage() for r in caplog.records)
+
+
+def test_a_hold_after_a_release_is_logged_again(stack, s, caplog):
+    # Turning the gate off mid-hold releases it; the next hold is a new one.
+    _album(stack, "Artist A/Album 1")
+    stack.rclone.rc = 1
+    _run(now=1000)
+    with caplog.at_level("INFO", logger="soularr"):
+        s.check_disk_gate()
+        s.disk_headroom_gb = 0
+        s.check_disk_gate()
+        s.disk_headroom_gb = 1
+        s.disk_pause_event.set()
+        s.check_disk_gate()
+    assert sum("until the offload" in r.getMessage() for r in caplog.records) == 2
 
 
 # --------------------------------------------------------------------------- #

@@ -103,7 +103,15 @@
      notice rather than only a badge: the panel's Pause/Resume buttons cannot
      clear this one, and an operator who doesn't know that reads a downloader
      that has stopped taking work for no visible reason. #}
-  {% if dl.disk_paused %}
+  {% if dl.disk_paused and dl.offload_hold %}
+  <div class="notice">
+    Admission paused until the offload has finished
+    ({{ dl.disk_free_gb if dl.disk_free_gb is not none else '?' }}GB free now).
+    Downloads already in flight are finishing; new albums resume automatically
+    once everything claimed for the offload is on the storage box.
+    {% if dl.offload and dl.offload.state not in ('off', 'idle') %}<br>Overflow{{ offload_text(dl.offload) }}.{% endif %}
+  </div>
+  {% elif dl.disk_paused %}
   <div class="notice">
     Admission paused: only <strong>{{ dl.disk_free_gb if dl.disk_free_gb is not none else '?' }}GB</strong>
     free on the download volume. Downloads already in flight are finishing;
@@ -164,6 +172,7 @@
           {%- elif not w.enabled %}disabled
           {%- elif not w.configured %}no URL set
           {%- elif not w.reachable %}{{ w.error or 'unreachable' }}
+          {%- elif w.paused and w.offload_hold %}paused &mdash; until the offload finishes{% if w.disk_free_gb is not none %} ({{ w.disk_free_gb }}GB free){% endif %}{{ offload_text(w.offload) }}
           {%- elif w.paused and w.disk_paused %}paused &mdash; low disk{% if w.disk_free_gb is not none %} ({{ w.disk_free_gb }}GB free){% endif %}{{ offload_text(w.offload) }}
           {%- elif w.paused %}paused{{ offload_text(w.offload) }}
           {%- else %}running{{ offload_text(w.offload) }}{% endif -%}

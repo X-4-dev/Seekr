@@ -78,14 +78,21 @@ _latch_restored = False
 # once per hold, not once per 5s poll for the length of a move.
 _offload_hold_logged = False
 
+# Whether the last evaluation kept the pause ONLY for the offload (free space
+# was past the resume threshold). Published as offload_hold in status.json, so
+# the panel does not tell an operator with 40GB free that the disk is short.
+_offload_holding = False
+
 
 def reset():
     """Drop the cached measurement + latches, as a new process has (test hook)."""
     global _last_free_bytes, _unmeasurable_warned, _latch_restored, _offload_hold_logged
+    global _offload_holding
     _last_free_bytes = None
     _unmeasurable_warned = False
     _latch_restored = False
     _offload_hold_logged = False
+    _offload_holding = False
 
 
 def _persist_latch(paused):
@@ -175,7 +182,9 @@ def disk_free_bytes(path):
 
 def _release(reason):
     """Clear a standing disk pause, logging only if one was actually set."""
-    global _last_free_bytes
+    global _last_free_bytes, _offload_hold_logged
+    # Any release ends the hold, so the next one is announced again.
+    _offload_hold_logged = False
     if soularr.disk_pause_event.is_set():
         soularr.disk_pause_event.clear()
         _persist_latch(False)
@@ -193,7 +202,8 @@ def check_disk_gate():
     TRANSITIONS only — a gate that logged every poll would bury the rest of the
     log for the length of the outage.
     """
-    global _last_free_bytes, _unmeasurable_warned, _offload_hold_logged
+    global _last_free_bytes, _unmeasurable_warned, _offload_hold_logged, _offload_holding
+    _offload_holding = False
     headroom_gb = soularr.disk_headroom_gb or 0
     if headroom_gb <= 0:
         # Off. Release rather than leave a standing pause: the daemon re-reads
@@ -239,25 +249,29 @@ def check_disk_gate():
                 "%.1fGB free.",
                 free / _GB, soularr.slskd_download_dir, headroom_gb, resume_gb,
             )
-    elif free >= resume_gb * _GB and soularr.rclone_offload.holds_admission():
-        # [Offload] mode = rclone: admission waits for the move to finish, not
-        # for the space it has freed so far. See rclone_offload.holds_admission.
-        if not _offload_hold_logged:
-            logger.info(
-                "%.1fGB free on %s (resume threshold is %.1fGB), but admission "
-                "stays paused until the offload to %s has finished.",
-                free / _GB, soularr.slskd_download_dir, resume_gb,
-                soularr.offload_sftp_host,
-            )
-            _offload_hold_logged = True
     elif free >= resume_gb * _GB:
-        _offload_hold_logged = False
-        soularr.disk_pause_event.clear()
-        _persist_latch(False)
-        logger.info(
-            "%.1fGB free on %s (resume threshold is %.1fGB) — resuming admission "
-            "of new albums.", free / _GB, soularr.slskd_download_dir, resume_gb,
-        )
+        if soularr.rclone_offload.holds_admission():
+            # [Offload] mode = rclone: admission waits for the move to finish,
+            # not for the space it has freed so far. See
+            # rclone_offload.holds_admission.
+            _offload_holding = True
+            if not _offload_hold_logged:
+                logger.info(
+                    "%.1fGB free on %s (resume threshold is %.1fGB), but admission "
+                    "stays paused until the offload to %s has finished.",
+                    free / _GB, soularr.slskd_download_dir, resume_gb,
+                    soularr.offload_sftp_host,
+                )
+                _offload_hold_logged = True
+        else:
+            _offload_hold_logged = False
+            soularr.disk_pause_event.clear()
+            _persist_latch(False)
+            logger.info(
+                "%.1fGB free on %s (resume threshold is %.1fGB) — resuming "
+                "admission of new albums.", free / _GB, soularr.slskd_download_dir,
+                resume_gb,
+            )
     return soularr.disk_pause_event.is_set()
 
 
@@ -271,7 +285,8 @@ def disk_pause_fields():
     Seekr's downloader panel, the Docker healthcheck — behaves exactly as before;
     ``pause_reason`` is what lets a panel distinguish them. ``disk_free_gb`` is the
     last successful measurement, and is None rather than stale or invented when the
-    gate is off or the measurement failed.
+    gate is off or the measurement failed. ``offload_hold`` is True while the disk
+    pause stands only because an rclone offload has not finished.
     """
     operator = soularr.pause_event.is_set()
     disk = soularr.disk_pause_event.is_set()
@@ -287,4 +302,5 @@ def disk_pause_fields():
         "pause_reason": reason,
         "disk_free_gb": (None if _last_free_bytes is None
                          else round(_last_free_bytes / _GB, 1)),
+        "offload_hold": disk and _offload_holding,
     }

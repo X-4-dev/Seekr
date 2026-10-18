@@ -138,6 +138,31 @@ def _claim():
                 pass
 
 
+def _drop_skipped_links(batch):
+    """After a clean move, remove the symlinks rclone skipped (it does not follow
+    one without -L, and still exits 0), then the folders they kept alive. Left
+    there, the batch could never empty, and holds_admission would keep the stack
+    paused for good. Only the links go: what they pointed at is untouched."""
+    links = 0
+    for dirpath, dirs, files in os.walk(batch, topdown=False):
+        for name in files + dirs:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                try:
+                    os.unlink(path)
+                    links += 1
+                except OSError:
+                    pass
+        if dirpath != batch:
+            try:
+                os.rmdir(dirpath)
+            except OSError:
+                pass
+    if links:
+        logger.warning("offload: %d symlink(s) in %s were not moved (rclone does "
+                       "not follow them) and have been removed", links, batch)
+
+
 def build_argv(src):
     return ["rclone", "move", src, f":sftp:{offload.normalise_path(soularr.offload_path)}",
             "--delete-empty-src-dirs",
@@ -223,6 +248,7 @@ def _run_once():
                 batch = os.path.join(claim_root(), name)
                 failed = _move(batch, progress)
                 if not failed:
+                    _drop_skipped_links(batch)
                     try:
                         os.rmdir(batch)
                     except FileNotFoundError:
@@ -310,13 +336,16 @@ def holds_admission():
     rclone frees space file by file, so the threshold is crossed long before a
     move ends, and admitting then would refill the disk it is emptying. Only
     while a move CAN finish: unconfigured or invalid, nothing will ever empty
-    the batches, and holding would wedge the stack for good."""
-    if not active() or not soularr.offload_sftp_host or validate():
+    the batches, and holding would wedge the stack for good. validate() covers
+    pn mode and a missing sftp_host as well."""
+    if validate():
         return False
+    return _running() or bool(_batches())
+
+
+def _running():
     with _lock:
-        if _worker is not None and _worker.is_alive():
-            return True
-    return bool(_batches())
+        return _worker is not None and _worker.is_alive()
 
 
 def _report_stranded():

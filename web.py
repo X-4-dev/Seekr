@@ -6286,6 +6286,9 @@ def _downloader_view(result: dict, *, has_key: bool) -> dict:
     _one_stack = (result.get("worker_count") or 0) <= 1
     disk_paused = (reason in ("disk", "operator+disk")
                    and (_one_stack or bool(result.get("selected_worker"))))
+    # [Offload] mode = rclone keeps the disk pause until its move has finished,
+    # with free space already past the resume threshold. Absent on older builds.
+    offload_hold = disk_paused and bool(result.get("offload_hold"))
 
     if not configured:
         label, badge = "Not configured", ""
@@ -6304,8 +6307,9 @@ def _downloader_view(result: dict, *, has_key: bool) -> dict:
     elif state == "paused" and disk_paused:
         # Named, because the two pauses need different actions from the operator:
         # this one clears itself when space is freed and no button will hurry it.
-        label, badge = ("Paused - low disk" if not operator_paused
-                        else "Paused - operator + low disk"), ""
+        why = "offloading" if offload_hold else "low disk"
+        label, badge = (f"Paused - {why}" if not operator_paused
+                        else f"Paused - operator + {why}"), ""
     elif state:
         label, badge = state.capitalize(), ""
     else:
@@ -6340,6 +6344,7 @@ def _downloader_view(result: dict, *, has_key: bool) -> dict:
         # gate, which render as they did before.
         "disk_paused": disk_paused,
         "disk_free_gb": result.get("disk_free_gb"),
+        "offload_hold": offload_hold,
         # Overflow offload (spec §4). `offload` is the scoped/single stack's
         # own block; `overflow_backlog` is the fleet total over distinct boxes.
         # Both absent on Soularr builds that predate the feature.
@@ -6446,6 +6451,7 @@ def _fleet_worker_rows(db, result: dict) -> list[dict]:
             "paused": (status.get("state") or "").lower() == "paused",
             "disk_paused": _disk_paused(status),
             "disk_free_gb": status.get("disk_free_gb"),
+            "offload_hold": _disk_paused(status) and bool(status.get("offload_hold")),
             "offload": status.get("offload"),
             "heartbeat_age": status.get("heartbeat_age"),
             "claims": claims.get(name, 0),
@@ -6468,6 +6474,7 @@ def _fleet_worker_rows(db, result: dict) -> list[dict]:
                 "paused": (status.get("state") or "").lower() == "paused",
                 "disk_paused": _disk_paused(status),
                 "disk_free_gb": status.get("disk_free_gb"),
+                "offload_hold": _disk_paused(status) and bool(status.get("offload_hold")),
                 "offload": status.get("offload"),
                 "heartbeat_age": status.get("heartbeat_age"),
                 "claims": claims.get(name, 0),

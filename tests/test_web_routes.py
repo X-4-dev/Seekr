@@ -9106,6 +9106,42 @@ class DownloaderDiskPauseViewTest(unittest.TestCase):
         v = self._view(pause_reason="disk", disk_free_gb=8.2, worker_count=1)
         self.assertTrue(v["disk_paused"])
 
+    def test_a_pause_held_for_the_offload_says_so(self):
+        # [Offload] mode = rclone keeps the disk pause until its move has
+        # finished, with free space already past the resume threshold: "low
+        # disk, 40GB free" would read as a contradiction.
+        v = self._view(pause_reason="disk", disk_free_gb=40.0, offload_hold=True)
+        self.assertTrue(v["disk_paused"])
+        self.assertTrue(v["offload_hold"])
+        self.assertIn("offload", v["label"].lower())
+        self.assertNotIn("low disk", v["label"].lower())
+
+    def test_an_operator_pause_during_the_hold_names_both(self):
+        v = self._view(pause_reason="operator+disk", disk_free_gb=40.0,
+                       offload_hold=True)
+        self.assertIn("operator", v["label"].lower())
+        self.assertIn("offload", v["label"].lower())
+
+    def test_a_build_without_the_hold_field_reads_as_low_disk(self):
+        v = self._view(pause_reason="disk", disk_free_gb=8.2)
+        self.assertFalse(v["offload_hold"])
+        self.assertIn("low disk", v["label"].lower())
+
+    def test_a_pool_does_not_inherit_one_stacks_offload_hold(self):
+        v = self._view(pause_reason="disk", disk_free_gb=40.0, offload_hold=True,
+                       worker_count=2, workers_up=2)
+        self.assertFalse(v["offload_hold"])
+
+    def test_the_notice_names_the_offload_not_the_space(self):
+        env = web.templates.env
+        html = env.get_template("_downloader_status.html").render(
+            dl=self._view(pause_reason="disk", disk_free_gb=40.0, offload_hold=True,
+                          offload={"state": "offloading", "pass_moved_gb": 12.0,
+                                   "pass_target_gb": 30.0}),
+            flash=None)
+        self.assertIn("until the offload", html)
+        self.assertNotIn("only <strong>40.0GB</strong>", html)
+
 
 class DownloaderWorkerRowDiskPauseTest(unittest.TestCase):
     """With a fleet, WHICH stack is disk-paused is the useful fact, and the rows
@@ -9154,6 +9190,15 @@ class DownloaderWorkerRowDiskPauseTest(unittest.TestCase):
         rows = self._rows()
         self.assertFalse(rows["soularr2"]["paused"])
         self.assertFalse(rows["soularr2"]["disk_paused"])
+
+    def test_the_row_carries_an_offload_hold(self):
+        result = {"workers": {
+            "soularr": {"reachable": True, "state": "paused",
+                        "pause_reason": "disk", "disk_free_gb": 40.0,
+                        "offload_hold": True, "heartbeat_age": 3.0}}}
+        rows = {r["name"]: r for r in web._fleet_worker_rows(self._DB(), result)}
+        self.assertTrue(rows["soularr"]["offload_hold"])
+        self.assertFalse(rows["soularr2"]["offload_hold"])
 
 
 class OverflowBacklogTest(unittest.TestCase):
