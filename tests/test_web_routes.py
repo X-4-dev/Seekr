@@ -9142,6 +9142,21 @@ class DownloaderDiskPauseViewTest(unittest.TestCase):
         self.assertIn("until the offload", html)
         self.assertNotIn("only <strong>40.0GB</strong>", html)
 
+    def _render_offload(self, offload):
+        return web.templates.env.get_template("_downloader_status.html").render(
+            dl=self._view(pause_reason="disk", disk_free_gb=8.0, offload=offload),
+            flash=None)
+
+    def test_a_full_box_shows_its_free_space(self):
+        html = self._render_offload({"state": "overflow_full", "remote_free_gb": 48.5})
+        self.assertIn("overflow full (48.5GB free on the box)", html)
+
+    def test_a_full_box_without_a_figure_says_only_that(self):
+        # An older Soularr, or no measurement yet: no "(GB free)" with a blank.
+        html = self._render_offload({"state": "overflow_full"})
+        self.assertIn("overflow full", html)
+        self.assertNotIn("GB free on the box", html)
+
 
 class DownloaderWorkerRowDiskPauseTest(unittest.TestCase):
     """With a fleet, WHICH stack is disk-paused is the useful fact, and the rows

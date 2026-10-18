@@ -16,6 +16,7 @@ failed or interrupted move leaves the rest in its batch; batches left over are
 moved first on the next run, pause or not.
 """
 import hashlib
+import json
 import logging
 import os
 import re
@@ -51,6 +52,8 @@ _last_run_at = None
 _last_duration = [0.0]
 _last_failed = [False]
 _invalid_logged = [""]
+# Whether "the box is below remote_min_free_gb" has been logged for this spell.
+_full_logged = [False]
 _stop = threading.Event()
 
 
@@ -63,6 +66,7 @@ def reset():
     _last_duration[0] = 0.0
     _last_failed[0] = False
     _invalid_logged[0] = ""
+    _full_logged[0] = False
     _stop.clear()
 
 
@@ -123,13 +127,22 @@ def _tree_bytes(path):
     return total
 
 
-def _claim():
-    """Rename every new top-level entry into a fresh batch. Under _beets_lock,
-    so no publish is half-way through a rename into processed_dir."""
+def _claim(budget):
+    """Rename new top-level entries into a fresh batch, as many as fit in
+    `budget` bytes (the box's room); True when one was left for want of room.
+    Under _beets_lock, so no publish is half-way through a rename into
+    processed_dir."""
     with _beets_lock:
-        names = _new_entries()
+        names, used, left = [], 0, False
+        for name in _new_entries():
+            size = _tree_bytes(os.path.join(soularr.processed_dir, name))
+            if used + size <= budget:
+                names.append(name)
+                used += size
+            else:
+                left = True     # a smaller one after it may still fit
         if not names:
-            return
+            return left
         batch = _next_batch()
         os.makedirs(batch)
         for name in names:
@@ -138,6 +151,7 @@ def _claim():
                           os.path.join(batch, name))
             except FileNotFoundError:
                 pass
+        return left
 
 
 def _drop_skipped_links(batch):
@@ -172,27 +186,34 @@ def _drop_skipped_links(batch):
 # under that name: on Windows (Win32-OpenSSH) EINVAL for a character Windows
 # refuses or a trailing dot or space, ENAMETOOLONG for a path too long. rclone
 # retries it 3 times and fails the batch, and every later run fails it the same
-# way. So a refused file is renamed HERE, on the stack, to a name the box can
-# take, and the batch is tried again at once. Only what the box refused: no
-# name is changed on a guess.
+# way. So a refused file or folder is renamed HERE, on the stack, to a name the
+# box can take, and the batch is tried again at once. Only what the box refused:
+# no name is changed on a guess.
 #
 # A path past Windows' MAX_PATH -- 260 UTF-16 characters, counting the box's
 # own chroot folder in front of `path` -- comes back as the catch-all
 # SSH_FX_FAILURE instead (prod, 2026-10-18: a 249-character path). That code
-# means anything at all, so it counts as a refused NAME only when creating the
-# file failed and its SFTP path is at least LONG_PATH characters.
+# means anything at all, so it counts only for a path of LONG_PATH characters.
+#
+# Either code counts only when rclone failed to CREATE something: the file
+# ("Update Create failed") or a folder above it ("Put mkParentDir failed",
+# rclone 1.60.1 backend/sftp). A failed write, close or mtime says nothing about
+# the name.
 _REFUSED = re.compile(r" ERROR : (.+?): (?:Failed to copy|Not deleting source as "
-                      r"copy failed): (.*)\((SSH_FX_BAD_MESSAGE|SSH_FX_FAILURE)\)")
+                      r"copy failed): (Update Create failed|Put mkParentDir failed)"
+                      r".*\((SSH_FX_BAD_MESSAGE|SSH_FX_FAILURE)\)")
 LONG_PATH = 200
 _WINDOWS_BAD = re.compile(r'[<>:"\\|?*\x00-\x1f]')
 _WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL",
                      *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
-# A refused file name with nothing Windows rejects is cut to this many
-# characters (plus its extension), for a path the box found too long.
+# A refused name with nothing Windows rejects is cut to this many characters
+# (a file keeps its extension), for a path the box found too long.
 SHORT_STEM = 40
-# Renaming rounds per batch per run: Windows-safe, then shortened, then a
-# short hashed name. A name refused after all three is left, and is stuck.
-_RENAME_ROUNDS = 3
+# Renaming rounds per batch per run. One step per refused path per round: the
+# Windows-safe names, then the file cut, then each long folder the box does not
+# have yet, then a hashed file name. A path refused after all of them is left,
+# and is stuck.
+_RENAME_ROUNDS = 5
 _HASHED = re.compile(r"[\d\s._-]*[0-9a-f]{8}")
 
 
@@ -203,16 +224,16 @@ def _sftp_chars(rel):
 
 
 def _refusals(output):
-    """{batch-relative path: SSH_FX code} for what the box refused by name."""
+    """{batch-relative path: (SSH_FX code, whether a FOLDER could not be made)}
+    for what the box refused by name."""
     found = {}
     for m in map(_REFUSED.search, output.splitlines()):
         if not m:
             continue
         rel, cause, code = m.groups()
-        if code == "SSH_FX_FAILURE" and not (
-                cause.startswith("Update Create failed") and _sftp_chars(rel) >= LONG_PATH):
+        if code == "SSH_FX_FAILURE" and _sftp_chars(rel) < LONG_PATH:
             continue
-        found[rel] = code
+        found[rel] = (code, cause == "Put mkParentDir failed")
     return found
 
 
@@ -262,12 +283,13 @@ def _box_has(rel):
     return True if rc == 0 else False if rc in (3, 4) else None
 
 
-def _free_name(batch, dirpath, name):
+def _free_name(batch, dirpath, name, is_dir=False):
     """name, or name (2), (3)... : the first that neither this stack nor THE BOX
     holds. The box matters: rclone has already moved this folder's other files
-    there, and a rename onto one of their names would overwrite it. When the box
-    cannot say, a hashed name nobody else has."""
-    stem, ext = os.path.splitext(name)
+    there, and a rename onto one of their names would overwrite it (or, for a
+    folder, merge into another album). When the box cannot say, a hashed name
+    nobody else has."""
+    stem, ext = (name, "") if is_dir else os.path.splitext(name)
     for n in range(1, 100):
         candidate = name if n == 1 else f"{stem} ({n}){ext}"
         if os.path.lexists(os.path.join(dirpath, candidate)):
@@ -290,48 +312,77 @@ def _free_name(batch, dirpath, name):
     return None
 
 
+def _plan(parts, folder_failed):
+    """This round's step for one refused path, as [(index into parts, new
+    name)]: the first of these that applies.
+
+    1. Every part Windows cannot hold, made Windows-safe.
+    2. The file's stem cut to SHORT_STEM -- unless it was a FOLDER that could
+       not be made, which no file name can fix.
+    3. The longest folder over SHORT_STEM that the box does not have yet, cut
+       to SHORT_STEM. Only one the box lacks: if it is there, some of the
+       album's files already are, and renaming it here would split the album
+       across two folders on the box. A folder rclone could not create is
+       never there, so a too-long album folder is always fixable.
+    4. A hashed file name (file failures only).
+    """
+    unsafe = [(i, windows_safe(p)) for i, p in enumerate(parts) if windows_safe(p) != p]
+    if unsafe:
+        return unsafe
+    last = len(parts) - 1
+    stem = os.path.splitext(parts[last])[0]
+    if not folder_failed and len(stem) > SHORT_STEM:
+        return [(last, _shortened(parts[last]))]
+    folders = sorted(((len(parts[i].encode("utf-8")), i) for i in range(last)
+                      if len(parts[i]) > SHORT_STEM), reverse=True)
+    for _size, i in folders:
+        if _box_has("/".join(parts[:i + 1])) is False:
+            return [(i, parts[i][:SHORT_STEM].rstrip(" .") or "_")]
+    if not folder_failed:
+        hashed = _shortened(parts[last])
+        if hashed:
+            return [(last, hashed)]
+    return []
+
+
 def _rename_refused(batch, output):
     """Rename what the box refused in this run's rclone output. Returns how many
     renames were made: 0 means another try would fail the same way."""
     renamed = 0
-    # Folders renamed for an earlier path in this round, old path -> new: the
-    # other refused files under them are still renamed this round, not next.
+    # Paths renamed earlier in this round, old -> new: the other refused files
+    # under a renamed folder are found at its new name, this round.
     moved = {}
-    for rel, code in sorted(_refusals(output).items()):
-        parts = rel.split("/")
-        cur = batch
-        changed = False
-        for i, part in enumerate(parts):
-            path = os.path.join(cur, part)
-            if path in moved:
-                path = moved[path]
-                cur, part = os.path.split(path)
-                changed = True
-            if not os.path.lexists(path):
+    for rel, (code, folder_failed) in sorted(_refusals(output).items()):
+        parts, cur = [], batch
+        for part in rel.split("/"):
+            cur = moved.get(os.path.join(cur, part), os.path.join(cur, part))
+            parts.append(os.path.basename(cur))
+        if not os.path.lexists(cur):
+            continue
+        plan = _plan(parts, folder_failed)
+        if any(cur.startswith(new + os.sep) for new in moved.values()):
+            # A folder above it was renamed this round, which may be all it
+            # needed: only what Windows can never hold is renamed now.
+            plan = [(i, n) for i, n in plan if windows_safe(parts[i]) != parts[i]]
+        for i, new in plan:
+            parent = os.path.join(batch, *parts[:i])
+            old = os.path.join(parent, parts[i])
+            new = _free_name(batch, parent, new, is_dir=i < len(parts) - 1)
+            if new is None or os.path.lexists(os.path.join(parent, new)):
+                logger.warning("offload: no free name to rename %s to, which the box "
+                               "refused", old)
                 break
-            new = windows_safe(part)
-            # Shortened only when nothing else on the path was to blame.
-            if new == part and i == len(parts) - 1 and not changed:
-                new = _shortened(part)
-            if new and new != part:
-                new = _free_name(batch, cur, new)
-                if new is None or os.path.lexists(os.path.join(cur, new)):
-                    logger.warning("offload: no free name to rename %s to, which "
-                                   "the box refused", path)
-                    break
-                try:
-                    os.rename(path, os.path.join(cur, new))
-                except OSError as exc:
-                    logger.warning("offload: could not rename %s, which the box "
-                                   "refused: %s", path, exc)
-                    break
-                renamed += 1
-                changed = True
-                moved[path] = os.path.join(cur, new)
-                logger.warning("offload: the box refused %s (%s); renamed %r to %r",
-                               rel, code, part, new)
-                part = new
-            cur = os.path.join(cur, part)
+            try:
+                os.rename(old, os.path.join(parent, new))
+            except OSError as exc:
+                logger.warning("offload: could not rename %s, which the box refused: "
+                               "%s", old, exc)
+                break
+            renamed += 1
+            moved[old] = os.path.join(parent, new)
+            logger.warning("offload: the box refused %s (%s); renamed %r to %r",
+                           rel, code, parts[i], new)
+            parts[i] = new
     return renamed
 
 
@@ -430,14 +481,87 @@ def _work():
         _last_duration[0] = float(int(max(0.0, time.monotonic() - started)))
 
 
+def _box_free():
+    """(free bytes on the box, '') or (None, the reason). `rclone about` reads
+    the SFTP server's statvfs@openssh.com extension, which OpenSSH answers on
+    Linux (statvfs) and on Windows (GetDiskFreeSpace) alike, and which needs no
+    shell on the box. `path` first; the chroot root when `path` does not exist
+    yet (a stack's first move)."""
+    reason = ""
+    for target in (offload.normalise_path(soularr.offload_path), "/"):
+        try:
+            proc = _popen(["rclone", "about", f":sftp:{target}", "--json"],
+                          env=build_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as exc:
+            return None, f"cannot start rclone: {exc}"
+        try:
+            out, err = proc.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            reason = "rclone about timed out"
+            continue
+        if proc.returncode == 0:
+            try:
+                free = json.loads(out).get("free")
+            except (ValueError, AttributeError):
+                free = None
+            if isinstance(free, int) and free >= 0:
+                return free, ""
+            reason = "rclone about gave no free-space figure"
+            continue
+        reason = (err.decode("utf-8", "replace").strip().splitlines() or [""])[-1][:300] \
+            or f"rclone about exited {proc.returncode}"
+    return None, reason
+
+
+def _box_room():
+    """Bytes the box may still take above remote_min_free_gb, or None when its
+    free space cannot be read (the status then says why): fail closed, never
+    move on a guess. remote_min_free_gb = 0 turns the check off."""
+    floor = int((soularr.offload_remote_min_free_gb or 0) * _GB)
+    if floor <= 0:
+        return float("inf")
+    free, reason = _box_free()
+    if free is None:
+        offload._set_status(state="unreachable",
+                            detail=f"cannot read the storage box's free space: {reason}")
+        logger.warning("offload: cannot read the free space on %s (%s); not moving "
+                       "anything until it can be read", soularr.offload_sftp_host, reason)
+        return None
+    offload._set_status(remote_free_gb=_gb(free))
+    return free - floor
+
+
+def _report_full():
+    free = offload.status_fields()["offload"].get("remote_free_gb")
+    detail = (f"{free}GB free on the storage box; remote_min_free_gb is "
+              f"{soularr.offload_remote_min_free_gb:g}")
+    offload._set_status(state="overflow_full", detail=detail)
+    if not _full_logged[0]:
+        _full_logged[0] = True
+        logger.info("offload: %s, so albums stay on this stack until the box has room",
+                    detail)
+
+
 def _run_once():
     try:
+        room = _box_room()
+        if room is None:
+            _last_failed[0] = True
+            return
         # New albums are claimed only while a pause asks for space. A run that
         # exists to drain leftovers (the pause has cleared, or `enabled` was
-        # turned off) must not take albums nobody needed moved.
+        # turned off) must not take albums nobody needed moved. Only as many as
+        # the box has room for, after the leftovers.
+        held_back = False
         if soularr.offload_enabled and soularr.disk_pause_event.is_set():
-            _claim()
+            held_back = _claim(room - _tree_bytes(claim_root()))
         total = _tree_bytes(claim_root())
+        if not total and held_back:
+            _last_failed[0] = True
+            _report_full()
+            return
 
         def progress():
             offload._set_status(pass_moved_gb=_gb(max(0, total - _tree_bytes(claim_root()))))
@@ -453,8 +577,19 @@ def _run_once():
             # Every batch is tried even after one fails: a batch that can never
             # finish (a file rclone keeps refusing) must not hold every batch
             # claimed after it on this stack, and the disk full, for ever.
-            for name in _batches():
+            for n, name in enumerate(_batches()):
                 batch = os.path.join(claim_root(), name)
+                # Measured again before every batch after the first: another
+                # stack may be filling the same box.
+                if n:
+                    room = _box_room()
+                    if room is None:
+                        progress()
+                        _last_failed[0] = True
+                        return          # _box_room has said why
+                if _tree_bytes(batch) > room:
+                    held_back = True
+                    continue
                 failed, output = _move(batch, progress)
                 for _ in range(_RENAME_ROUNDS):
                     if not failed or not _rename_refused(batch, output):
@@ -484,6 +619,15 @@ def _run_once():
                            "stays in %s and is retried in %ss", soularr.offload_sftp_host,
                            problem, claim_root(), soularr.offload_retry_interval)
             return
+        if held_back:
+            try:
+                os.rmdir(claim_root())      # empty unless a batch waits for room
+            except OSError:
+                pass
+            _last_failed[0] = True
+            _report_full()
+            return
+        _full_logged[0] = False
         _last_failed[0] = False
         try:
             os.rmdir(claim_root())

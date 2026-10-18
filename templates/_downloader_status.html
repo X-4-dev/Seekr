@@ -14,6 +14,7 @@
 {% macro offload_text(o) -%}
   {%- if o and o.state == 'offloading' %} &middot; offloading {{ o.pass_moved_gb }}/{{ o.pass_target_gb }}GB
   {%- elif o and o.state == 'overflow_full' %} &middot; overflow full
+    {%- if o.remote_free_gb is defined and o.remote_free_gb is not none %} ({{ o.remote_free_gb }}GB free on the box){% endif %}
   {%- elif o and o.state == 'stuck' %} &middot; offload stuck: {{ o.detail }}
   {%- elif o and o.state == 'unreachable' %} &middot; overflow unreachable
   {%- elif o and o.state == 'invalid' %} &middot; offload off: {{ o.detail }}

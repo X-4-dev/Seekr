@@ -1,4 +1,5 @@
 """[Offload] mode = rclone: empty processed_dir onto an SFTP-only box on a disk pause."""
+import json
 import os
 import re
 import shutil
@@ -34,8 +35,29 @@ class FakeRclone:
         self.calls = []
         self.lookups = []
         self.lookup_rc = None       # force lsjson's exit code (None: look at the box)
+        # The box's size for `rclone about`: free = capacity - what it holds.
+        self.capacity = 10 ** 15
+        self.about_rc = 0
+        self.about_rc_for = {}      # exit code by remote, e.g. a `path` not made yet
+        # The longest folder path, in characters, the box will create; past it
+        # rclone's Put fails making the parent folder.
+        self.max_dir_chars = 10 ** 6
+        self.abouts = []
 
     def __call__(self, argv, env=None, stdout=None, stderr=None):
+        if argv[1] == "about":                  # rclone about :sftp:<path> --json
+            self.abouts.append(argv[2])
+            rc, out, err = self.about_rc_for.get(argv[2], self.about_rc), b"", b""
+            if rc == 0:
+                held = sum(os.lstat(os.path.join(d, f)).st_size
+                           for d, _, fs in os.walk(self.box) for f in fs)
+                out = json.dumps({"total": self.capacity, "used": held,
+                                  "free": self.capacity - held}).encode()
+            else:
+                err = b"2026/10/18 17:00:00 ERROR : Failed to about: not supported\n"
+            return types.SimpleNamespace(returncode=rc,
+                                         communicate=lambda timeout=None: (out, err),
+                                         kill=lambda: None)
         if argv[1] == "lsjson":                 # rclone lsjson --stat :sftp:<path>
             path = os.path.join(self.box, argv[3][len(":sftp:"):].lstrip("/"))
             self.lookups.append(argv[3])
@@ -58,6 +80,12 @@ class FakeRclone:
                 if ((self.refuse and any(map(self.refuse, rel.split(os.sep))))
                         or len(remote.encode("utf-8")) > self.max_path_bytes):
                     refused.append((rel.replace(os.sep, "/"), bad_message))
+                    continue
+                folder = remote.rsplit("/", 1)[0]
+                if len(folder) > self.max_dir_chars:
+                    refused.append((rel.replace(os.sep, "/"),
+                                    f'Put mkParentDir failed: mkdir "{folder}" failed: '
+                                    f'sftp: "Failure" (SSH_FX_FAILURE)'))
                     continue
                 if len(remote) > self.max_path_chars:
                     refused.append((rel.replace(os.sep, "/"), failure))
@@ -272,13 +300,17 @@ def test_leftovers_are_drained_with_enabled_off_but_nothing_new_is_claimed(stack
     assert (stack.completed / "Artist B/Album 2/01.mp3").is_file()
 
 
-def test_rclone_missing_from_the_image_is_a_failure_not_a_crash(stack, monkeypatch):
+@pytest.mark.parametrize("min_free,state", [(50, "unreachable"), (0, "stuck")])
+def test_rclone_missing_from_the_image_is_a_failure_not_a_crash(stack, s, monkeypatch,
+                                                                 min_free, state):
+    # With the box's free space checked, the check is the first thing to fail.
+    s.offload_remote_min_free_gb = min_free
     def boom(*a, **k):
         raise FileNotFoundError("rclone")
     monkeypatch.setattr(rclone_offload, "_popen", boom)
     _album(stack, "Artist A/Album 1")
     _run()
-    assert _status()["state"] == "stuck"
+    assert _status()["state"] == state
     assert "cannot start rclone" in _status()["detail"]
     # Nothing was lost: the album is still on the stack.
     assert any(f == "01.mp3" for _, _, fs in os.walk(stack.completed) for f in fs)
@@ -292,7 +324,8 @@ def test_a_known_hosts_mismatch_names_the_fix(stack):
     assert "ssh-keyscan" in _status()["detail"]
 
 
-def test_a_stop_mid_move_leaves_the_rest_for_next_time(stack, monkeypatch):
+def test_a_stop_mid_move_leaves_the_rest_for_next_time(stack, s, monkeypatch):
+    s.offload_remote_min_free_gb = 0          # only the move's process is stubbed
     _album(stack, "Artist A/Album 1")
     proc = types.SimpleNamespace(returncode=None, terminated=False)
     proc.poll = lambda: proc.returncode
@@ -472,6 +505,156 @@ def test_a_failure_creating_a_long_path_is_a_refusal(stack):
     out = (f"2026/10/18 17:16:45 ERROR : {_HKE_ALBUM}/{_HKE_TRACK}: Failed to copy: "
            f'Update Create failed: sftp: "Failure" (SSH_FX_FAILURE)\n')
     assert rclone_offload.refused_paths(out) == [f"{_HKE_ALBUM}/{_HKE_TRACK}"]
+
+
+_LONG_ALBUM = ("Artist A/" + "The Complete Recordings, Outtakes, Rehearsals and Radio "
+               "Sessions of a Band Whose Albums All Have Very Long Names, Disc One of Twelve "
+               "(Remastered and Expanded Anniversary Edition With Bonus Tracks)")
+
+
+def test_an_album_folder_too_long_for_the_box_is_shortened(stack):
+    # rclone cannot even make the folder ("Put mkParentDir failed"), so no file
+    # name can fix it, and none of the album can be on the box yet.
+    _bad_name(stack, _LONG_ALBUM, "01 One.flac")
+    _bad_name(stack, _LONG_ALBUM, "02 Two.flac")
+    stack.rclone.max_dir_chars = 150
+    _run()
+    album = _LONG_ALBUM.split("/")[1][:rclone_offload.SHORT_STEM].rstrip(" .")
+    assert _arrived(stack) == [f"Artist A/{album}/01 One.flac",
+                               f"Artist A/{album}/02 Two.flac"]
+    assert _status()["state"] == "idle"
+
+
+def test_a_folder_already_on_the_box_is_never_renamed(stack):
+    # Its first track arrived, so the folder is there: renaming it here would
+    # split the album across two folders on the box. The file gives way instead.
+    album = "Artist A/" + "B" * 150
+    _bad_name(stack, album, "1.flac")
+    _bad_name(stack, album, "02 A Longer Name.flac")
+    # Room for "02 <hash>.flac" (16 characters) where "1.flac" is, not more.
+    stack.rclone.max_path_chars = len(f"/upload/downloader2/{album}/1.flac") + 10
+    _run()
+    arrived = _arrived(stack)
+    assert len(arrived) == 2
+    assert all(a.startswith(album + "/") for a in arrived)
+    assert _status()["state"] == "idle"
+
+
+def test_a_failure_writing_a_file_renames_nothing(stack):
+    # Only a failed CREATE (file or folder) says the box refused the name.
+    for err in ('Update SetModTime failed: sftp: "Bad message" (SSH_FX_BAD_MESSAGE)',
+                'Update ReadFrom failed: sftp: "Bad message" (SSH_FX_BAD_MESSAGE)'):
+        out = f"2026/10/18 17:16:45 ERROR : Artist/Album/01.mp3: Failed to copy: {err}\n"
+        assert rclone_offload.refused_paths(out) == []
+
+
+def test_a_folder_failure_is_read_as_one(stack):
+    out = ('2026/10/18 17:16:45 ERROR : Artist/Album: Live/01.mp3: Failed to copy: Put '
+           'mkParentDir failed: mkdir "/upload/downloader2/Artist/Album: Live" failed: '
+           'sftp: "Bad message" (SSH_FX_BAD_MESSAGE)\n')
+    assert rclone_offload._refusals(out) == {
+        "Artist/Album: Live/01.mp3": ("SSH_FX_BAD_MESSAGE", True)}
+
+
+# --------------------------------------------------------------------------- #
+# The box's free space (remote_min_free_gb)
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def small_box(stack, s, monkeypatch):
+    """GB shrunk to 100 bytes: remote_min_free_gb = 1 is a 100-byte floor."""
+    monkeypatch.setattr(rclone_offload, "_GB", 100)
+    s.offload_remote_min_free_gb = 1
+    return stack
+
+
+def test_a_full_box_takes_nothing_and_says_so(small_box, s, caplog):
+    small_box.rclone.capacity = 105               # 5 bytes above the floor
+    _album(small_box, "Artist A/Album 1")         # 10 bytes
+    with caplog.at_level("INFO", logger="soularr"):
+        _run()
+    st = _status()
+    assert st["state"] == "overflow_full"
+    assert "remote_min_free_gb" in st["detail"]
+    assert st["remote_free_gb"] == round(105 / 100, 1)
+    assert small_box.rclone.calls == []           # no move started
+    assert (small_box.completed / "Artist A/Album 1/01.mp3").is_file()   # not claimed
+    assert any("until the box has room" in r.getMessage() for r in caplog.records)
+
+
+def test_only_what_fits_above_the_floor_is_claimed(small_box):
+    small_box.rclone.capacity = 125               # 25 bytes of room
+    for artist in ("A", "B", "C"):
+        _album(small_box, f"Artist {artist}/Album")   # 10 bytes each
+    _run()
+    assert _arrived(small_box) == ["Artist A/Album/01.mp3", "Artist B/Album/01.mp3"]
+    assert (small_box.completed / "Artist C/Album/01.mp3").is_file()
+    assert _status()["state"] == "overflow_full"
+
+
+def test_a_later_batch_waits_when_the_box_fills(small_box, s):
+    # Measured again before each batch: the first one filled the box.
+    for n in ("000001", "000002"):
+        d = small_box.completed / rclone_offload.CLAIM_DIR / n / f"Artist {n}" / "Album"
+        d.mkdir(parents=True)
+        (d / "01.mp3").write_bytes(b"x" * 10)
+    small_box.rclone.capacity = 115               # room for one
+    s.disk_pause_event.clear()
+    _run()
+    assert _arrived(small_box) == ["Artist 000001/Album/01.mp3"]
+    assert rclone_offload._batches() == ["000002"]
+    assert _status()["state"] == "overflow_full"
+    assert len(small_box.rclone.abouts) == 2
+
+
+def test_a_full_box_keeps_the_stack_paused(small_box, s):
+    small_box.rclone.capacity = 115
+    for artist in ("A", "B"):
+        _album(small_box, f"Artist {artist}/Album")
+    _run()                                        # A goes, B is left local
+    d = small_box.completed / rclone_offload.CLAIM_DIR / "000009" / "Artist C"
+    d.mkdir(parents=True)
+    (d / "01.mp3").write_bytes(b"x" * 10)         # a claimed batch that cannot go
+    _run(now=5000)
+    assert _status()["state"] == "overflow_full"
+    assert s.check_disk_gate() is True
+
+
+def test_the_box_with_room_again_moves_what_waited(small_box, caplog):
+    small_box.rclone.capacity = 105
+    _album(small_box, "Artist A/Album 1")
+    _run(now=1000)
+    small_box.rclone.capacity = 10 ** 6
+    assert _run(now=1000 + 600) is True           # after retry_interval
+    assert _arrived(small_box) == ["Artist A/Album 1/01.mp3"]
+    assert _status()["state"] == "idle"
+
+
+def test_unreadable_free_space_moves_nothing(stack):
+    stack.rclone.about_rc = 1
+    _album(stack, "Artist A/Album 1")
+    _run()
+    st = _status()
+    assert st["state"] == "unreachable"
+    assert "cannot read the storage box's free space" in st["detail"]
+    assert "not supported" in st["detail"]
+    assert stack.rclone.calls == []
+
+
+def test_a_zero_floor_turns_the_check_off(stack, s):
+    s.offload_remote_min_free_gb = 0
+    stack.rclone.about_rc = 1                     # a box that cannot answer
+    _album(stack, "Artist A/Album 1")
+    _run()
+    assert stack.rclone.abouts == []
+    assert _arrived(stack) == ["Artist A/Album 1/01.mp3"]
+
+
+def test_free_space_is_read_at_path_then_at_the_chroot_root(stack):
+    stack.rclone.about_rc_for = {":sftp:/upload/downloader2": 3}   # not made yet
+    _album(stack, "Artist A/Album 1")
+    _run()
+    assert stack.rclone.abouts[:2] == [":sftp:/upload/downloader2", ":sftp:/"]
+    assert _arrived(stack) == ["Artist A/Album 1/01.mp3"]
 
 
 def test_a_name_refused_after_every_rename_is_stuck_not_a_loop(stack):
@@ -876,9 +1059,10 @@ def test_the_retry_gap_counts_from_the_end_of_a_long_failed_move(stack, monkeypa
     monkeypatch.setattr(rclone_offload.time, "monotonic", lambda: clock[0])
     real = stack.rclone.__call__
 
-    def slow(*a, **k):
-        clock[0] += 900                      # the failing upload took 15 minutes
-        return real(*a, **k)
+    def slow(argv, **k):
+        if argv[1] == "move":
+            clock[0] += 900                  # the failing upload took 15 minutes
+        return real(argv, **k)
     monkeypatch.setattr(rclone_offload, "_popen", slow)
     _run(now=1000)
     assert rclone_offload.service(now=1000 + 900 + 599) is False

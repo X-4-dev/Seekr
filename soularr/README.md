@@ -1388,8 +1388,18 @@ path = /upload/downloader2
 - **Each stack gets its own `path`**, an absolute path as the chroot sees it.
 - `known_hosts_file` must hold every host key the box offers:
   `ssh-keyscan -p <port> <box>` with no `-t`. The key file must be mode 600 and owned by the
-  container's user. `host_key_fingerprint`, `margin_gb`, `max_gb_per_pass` and
-  `remote_min_free_gb` are not used.
+  container's user. `host_key_fingerprint`, `margin_gb` and `max_gb_per_pass` are not used.
+- **A full box.** Before it claims anything, and again before each batch, Soularr reads the
+  box's free space with `rclone about`. That uses the SFTP server's `statvfs@openssh.com`
+  extension, which OpenSSH answers on Linux and on Windows (Win32-OpenSSH) alike and which
+  needs no shell on the box. Only as many top-level entries as fit above
+  `remote_min_free_gb` are claimed; the rest stay in `processed_dir`, and a claimed batch that
+  no longer fits waits. The panel then shows `overflow full (<n>GB free on the box)`, and the
+  next try is `retry_interval` later. Downloads stay paused while a claimed batch waits. If
+  the free space cannot be read, nothing moves and the panel shows `overflow unreachable`,
+  with rclone's reason in Soularr's log. `remote_min_free_gb = 0` turns the check off, for a
+  box that cannot answer it. Two stacks sharing one box each see the same free space, so
+  keep `remote_min_free_gb` above what one move can take.
 - It refuses to run, showing `offload off: <reason>`, when a setting above is missing,
   `disk_headroom_gb` is 0, or `processed_dir` and `download_dir` are on different devices.
 - **How it moves.** While the pause is set, every top-level entry of `processed_dir` is first
@@ -1412,15 +1422,22 @@ path = /upload/downloader2
   characters: a Japanese character is 3 bytes, so a 135-character path was refused at 263
   bytes. A path past Windows' own 260-character limit, which also counts the box's chroot
   folder, comes back as the catch-all `SSH_FX_FAILURE` instead (a 249-character path was
-  refused). Because that code can mean anything, it is treated as a refused name only when
-  creating the file failed and its path on the box is at least 200 characters. Soularr then
-  renames that file or folder on the stack and tries the batch
-  again at once. First the name is made Windows-safe (each bad character becomes `_`,
-  trailing dots and spaces go). If it was already safe, it is cut to 40 characters plus its
-  extension, and as a last resort it becomes its track number plus a short hash. A rename
-  never overwrites: a name already taken gets ` (2)`. Each rename is logged. Tags are not
-  touched, so the track's title is still in the file. A name refused after all three is
-  left as it is, and the stack shows `offload stuck`.
+  refused). Because that code can mean anything, it only counts on a path of at least 200
+  characters. Either code counts only when rclone failed to *create* the file or a folder
+  above it, never for a failed write. Soularr then renames on the stack and tries the batch
+  again at once, one step per round:
+  1. every name Windows cannot hold is made Windows-safe (each bad character becomes `_`,
+     trailing dots and spaces go);
+  2. a long file name is cut to 40 characters plus its extension;
+  3. the longest folder over 40 characters that the box does not have yet is cut to 40.
+     Only one the box does not have: if it is there, some of the album already is, and
+     renaming it would split the album across two folders. A folder rclone could not create
+     is never on the box, so a too-long album folder is always fixed;
+  4. the file becomes its track number plus a short hash.
+
+  A rename never overwrites, here or on the box: a name already taken gets ` (2)`. Each
+  rename is logged. Tags are not touched, so the title is still in the file. A path refused
+  after every step is left as it is, and the stack shows `offload stuck`.
 - **rclone's log.** rclone writes each file it copies and deletes, a progress line every
   minute, and every error to `<var_dir>/rclone-offload.log` (`/data/rclone-offload.log` in
   the image) as it runs. Past 20 MB it is renamed to `rclone-offload.log.1` before the next
