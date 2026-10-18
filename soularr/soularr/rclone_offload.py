@@ -448,7 +448,7 @@ def build_argv(src):
     # minute, into rclone_log_path -- the record of what went to the box.
     return ["rclone", "move", src, f":sftp:{offload.normalise_path(soularr.offload_path)}",
             "--delete-empty-src-dirs",
-            "--transfers", "4", "--retries", "3", "--low-level-retries", "10",
+            "--transfers", "6", "--retries", "3", "--low-level-retries", "10",
             "--stats", "1m", "--stats-one-line", "--log-level", "INFO"]
 
 
