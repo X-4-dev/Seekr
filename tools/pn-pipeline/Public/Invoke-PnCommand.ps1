@@ -326,10 +326,10 @@ function Invoke-PnCommand {
             return
         }
         'claims' {
-            $set = New-PnCommandTransferSet -Config $Config -Kind $TransferKind
+            $active = Get-PnActiveManifest -Config $Config
+            $set = New-PnCommandTransferSet -Config $Config -Kind $TransferKind -Manifest $active
             try {
                 $id        = Get-PnPipelineIdentity -Config $Config
-                $active    = Get-PnActiveManifest -Config $Config
                 $retention = [int]$Config['StackFailedRetentionDays']
                 $rows = New-Object System.Collections.ArrayList
                 foreach ($name in @($set.SourceNames())) {
@@ -365,10 +365,10 @@ function Invoke-PnCommand {
         }
         'release-claims' {
             if ([string]::IsNullOrWhiteSpace($Pipeline)) { throw 'release-claims requires -Pipeline <name>.' }
-            $set = New-PnCommandTransferSet -Config $Config -Kind $TransferKind
+            $active = Get-PnActiveManifest -Config $Config
+            $set = New-PnCommandTransferSet -Config $Config -Kind $TransferKind -Manifest $active
             try {
                 $id     = Get-PnPipelineIdentity -Config $Config
-                $active = Get-PnActiveManifest -Config $Config
                 $cap    = [int]$Config['MaxAlbumDisambiguation']; if ($cap -lt 1) { $cap = 20 }
                 $min    = [int]$Config['ClaimReleaseMinutes']
 

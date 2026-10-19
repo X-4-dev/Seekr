@@ -1392,13 +1392,18 @@ function Invoke-PnReleaseUnrecordedClaims {
 function New-PnCommandTransferSet {
     # A registry-driven config gets its sources from Seekr, exactly as the watcher's tick does.
     [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][ValidateSet('Local', 'WinScp')][string]$Kind)
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][ValidateSet('Local', 'WinScp')][string]$Kind,
+          # The batch in flight, when the caller has read it already ($null: none).
+          [object]$Manifest)
     if (-not [string]::IsNullOrWhiteSpace([string]$Config['SeekrUrl'])) {
+        if (-not $PSBoundParameters.ContainsKey('Manifest')) { $Manifest = Get-PnActiveManifest -Config $Config }
         $fleet = Get-PnFleet -Config $Config
-        # With the batch in flight, as the watcher does: a command run on it (retry,
-        # release) still reaches a stack that has since switched to mode = rclone.
-        $Config['Sources'] = @(Get-PnWorkingSources -Fleet $fleet `
-                                                     -Manifest (Get-PnActiveManifest -Config $Config))
+        # With the batch in flight, as the watcher does, so `claims` still lists that
+        # batch's claims on a stack that has since switched to mode = rclone. Only the
+        # ACTIVE batch's rclone stacks: `release-claims` refuses the active batch, so it
+        # never acts on an rclone stack, and claims stranded there by any other batch
+        # are not listed -- the stack itself reports those (rclone_offload.py).
+        $Config['Sources'] = @(Get-PnWorkingSources -Fleet $fleet -Manifest $Manifest -Config $Config)
     }
     return (New-PnTransferSet -Config $Config -Kind $Kind)
 }

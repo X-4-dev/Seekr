@@ -1224,6 +1224,22 @@ def test_more_albums_left_claimed_are_said_again(stack, caplog):
     assert "2 album(s)" in _said(caplog, ".pn-claim")[1]
 
 
+def test_moving_one_album_back_does_not_hide_the_rest(stack, caplog):
+    # Moving a<N> out (as the warning asks) touches the batch folder; the rest of
+    # that batch must stay counted rather than look young for another day.
+    a0 = _pn_claimed(stack, "Artist A/Album 1")
+    _pn_claimed(stack, "Artist B/Album 2", slot="a1")
+    _pn_claimed(stack, "Artist C/Album 3", slot="a2")
+    with caplog.at_level("WARNING", logger="soularr"):
+        _run(now=1000)
+        shutil.move(str(a0), str(stack.completed / "Artist A" / "Album 1"))
+        os.utime(a0.parent)  # what the move does to the batch folder anyway
+        _run(now=1000 + 2 * 3600)
+    said = _said(caplog, ".pn-claim")
+    assert len(said) == 2
+    assert "3 album(s)" in said[0] and "2 album(s)" in said[1]
+
+
 def test_albums_pn_already_pulled_are_not_reported(stack, caplog):
     # .committed holds what PN has already pulled; it deletes them itself.
     _pn_claimed(stack, "Artist A/Album 1", slot=".committed/a0")

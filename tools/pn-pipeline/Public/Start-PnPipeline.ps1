@@ -407,6 +407,9 @@ function Start-PnPipeline {
         # tick, skip the build, and leave $transferSet null -- which is precisely what
         # the test suite does. A local is correct by construction and needs no reset.
         $fleetSignature = ''
+        # The fleet's own part of it, so the rebuild line can say WHY: a batch that
+        # ends drops an rclone stack it kept, with no change in the fleet at all.
+        $fleetOnlySignature = ''
         if (-not $fleetDriven) {
             $transferSet = New-PnTransferSet -Config $Config -Kind $TransferKind
         }
@@ -483,18 +486,26 @@ function Start-PnPipeline {
                 # draining. The one exception is the first build, where keeping
                 # nothing is not an option.
                 $haveFacts = ($fleet.Ok -or $fleet.FromCache -or $null -eq $transferSet)
-                $working   = @(Get-PnWorkingSources -Fleet $fleet -Manifest $manifest)
+                $working   = @(Get-PnWorkingSources -Fleet $fleet -Manifest $manifest -Config $Config)
                 $signature = Get-PnFleetSignature -Sources $working
+                $fleetOnly = Get-PnFleetSignature -Sources $fleet.Sources
                 if ($haveFacts -and ($null -eq $transferSet -or $signature -ne $fleetSignature)) {
                     if ($null -ne $transferSet) {
+                        $why = 'the fleet changed'
+                        if ($fleetOnly -eq $fleetOnlySignature) {
+                            $why = 'the batch in flight no longer needs a stack in [Offload] mode = rclone'
+                        }
                         Write-PnLog -Config $Config -Level 'INFO' -Event 'fleet' `
-                            -Message 'the fleet changed; rebuilding transfers'
+                            -Message "$why; rebuilding transfers"
                         try { $transferSet.Dispose() } catch { }
                     }
                     $Config['Sources'] = $working
                     $transferSet    = New-PnTransferSet -Config $Config -Kind $TransferKind
                     $fleetSignature = $signature
                 }
+                # Every read that happened, rebuild or not: a fleet change that needed no
+                # rebuild (the batch kept the stack) was not the cause of a later one.
+                if ($haveFacts) { $fleetOnlySignature = $fleetOnly }
             }
 
             if ($null -eq $manifest) {

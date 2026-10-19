@@ -1114,4 +1114,37 @@ Describe 'Get-PnWorkingSources' {
                 Should -Be @('pn1')
         }
     }
+
+    It 'says why when the batch in flight needs an rclone stack it could not build' {
+        # Built quietly otherwise -- an rclone stack may have dropped its PN host key
+        # -- but a batch that still needs it would fail its Pull with only "No
+        # download source named ..." to go on. Said once per batch, not every tick.
+        InModuleScope PnPipeline {
+            $script:PnUnbuiltLogged = $null
+            $script:lines = New-Object System.Collections.ArrayList
+            Mock Write-PnLog { [void]$script:lines.Add($Message) }
+            $f = [PSCustomObject]@{ Sources = @(@{ Name = 'pn1' }); Rclone = @('rc3')
+                                    RcloneSources = @() }
+            $m = [PSCustomObject]@{ BatchId = 'B1'; Albums = @(
+                [PSCustomObject]@{ RelPath = 'A\1'; Source = 'rc3' }) }
+            $c = @{ LogDir = "$TestDrive" }
+            Get-PnWorkingSources -Fleet $f -Manifest $m -Config $c | Out-Null
+            Get-PnWorkingSources -Fleet $f -Manifest $m -Config $c | Out-Null
+            @($script:lines | Where-Object { $_ -match 'rc3' -and $_ -match 'B1' }).Count |
+                Should -Be 1
+        }
+    }
+}
+
+Describe 'New-PnCommandTransferSet' {
+    It 'uses the batch it is handed instead of reading it again' {
+        InModuleScope PnPipeline {
+            Mock Get-PnFleet { [PSCustomObject]@{ Sources = @(); RcloneSources = @() } }
+            Mock Get-PnActiveManifest { $null }
+            Mock New-PnTransferSet { [PSCustomObject]@{} }
+            New-PnCommandTransferSet -Config @{ SeekrUrl = 'http://x' } -Kind Local -Manifest $null |
+                Out-Null
+            Should -Invoke Get-PnActiveManifest -Times 0
+        }
+    }
 }

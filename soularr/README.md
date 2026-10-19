@@ -1371,9 +1371,11 @@ PN gathers only from stacks in `mode = pn` (a stack whose Soularr predates this 
 from it. A batch PN already had in flight from the stack when it switched still finishes
 there; no new batch takes from it. What PN leaves behind on the stack is never moved by the
 offload, so the stack checks hourly and logs it, again only when the count changes:
-- albums still in `processed_dir/.pn-claim/` a day after their batch began (PN caps a batch
-  at 12 hours, so no batch will finish them). Each `a<N>` folder there is one album; move it
-  back to the path in its `a<N>.rel` file, under `processed_dir`, and the next move takes it;
+- albums in `processed_dir/.pn-claim/` whose batch folder PN has not touched for a day. A
+  batch can still be in flight after that -- a stopped, drained or disabled watcher, or a PN
+  that cannot reach the stack, resumes it later -- so first check that no PN batch is in
+  flight. Then each `a<N>` folder there is one album; move it back to the path in its
+  `a<N>.rel` file, under `processed_dir`, and the next move takes it;
 - albums PN could not pull, in `processed_dir/.pn-failed/`. PN expires these only on a stack
   it gathers from: delete them, or move one back the same way.
 

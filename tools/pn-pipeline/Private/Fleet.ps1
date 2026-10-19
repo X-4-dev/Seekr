@@ -517,16 +517,34 @@ function Get-PnWorkingSources {
         good. Kept until the batch is done, then gone -- Assemble runs only with no
         batch in flight, so no NEW batch ever takes from such a stack. The reserved
         retry source is never in the fleet and needs no keeping.
+
+        An rclone stack's source is built QUIETLY (New-PnFleetResult), so one the batch
+        still needs but that could not be built -- it dropped its PN host key, say -- is
+        said HERE, once per batch, given a -Config to log with: otherwise its Pull fails
+        with nothing but "No download source named ..." to go on.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][object]$Fleet, [object]$Manifest)
+    param([Parameter(Mandatory)][object]$Fleet, [object]$Manifest, [hashtable]$Config)
 
     $out = @($Fleet.Sources)
     if ($null -eq $Manifest -or -not $Fleet.PSObject.Properties['RcloneSources']) { return $out }
     $named = @{}
-    foreach ($a in @($Manifest.Albums)) { $named[[string]$a.Source] = $true }
+    foreach ($a in @($Manifest.Albums)) { $named[(Get-PnAlbumSource -Album $a)] = $true }
+    $built = @{}
     foreach ($s in @($Fleet.RcloneSources)) {
+        $built[[string]$s.Name] = $true
         if ($named.ContainsKey([string]$s.Name)) { $out += $s }
+    }
+    $unbuilt = @(@($Fleet.Rclone) | Where-Object {
+        $named.ContainsKey([string]$_) -and -not $built.ContainsKey([string]$_) } | Sort-Object)
+    $key = "$($Manifest.BatchId)|$($unbuilt -join ',')"
+    if ($unbuilt.Count -gt 0 -and $null -ne $Config -and $key -ne [string]$script:PnUnbuiltLogged) {
+        $script:PnUnbuiltLogged = $key
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' -Batch $Manifest.BatchId -Message (
+            "batch $($Manifest.BatchId) still has albums on $($unbuilt -join ', '), which " +
+            "switched to [Offload] mode = rclone, but no source could be built for it: it " +
+            "needs its [Seekr] advertise_url and ssh_host_key_fingerprint until this batch " +
+            "is done. Until then its Pull cannot reach it.")
     }
     return $out
 }

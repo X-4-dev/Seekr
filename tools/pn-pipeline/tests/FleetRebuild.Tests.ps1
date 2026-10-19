@@ -236,7 +236,14 @@ Describe 'The transfer set is rebuilt only when the fleet changes' {
                 New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'nothing to do'
             }
 
+            $script:said = New-Object System.Collections.ArrayList
+            Mock Write-PnLog { if ($Message -match 'rebuilding') { [void]$script:said.Add($Message) } }
+
             Start-PnPipeline -ConfigPath $p -TransferKind 'Local' -WorkerKind 'Mock' -MaxTicks 5
+            # The fleet did not change at tick 4 -- the batch ended -- and the log says so.
+            if (@($script:said | Where-Object { $_ -match 'the fleet changed' }).Count -ne 0) {
+                throw "said the fleet changed: $($script:said -join ' | ')"
+            }
             @($script:built)
         }
         # Tick 1 builds both. Tick 2 sees s1 gone from the fleet but still named by

@@ -56,12 +56,17 @@ _invalid_logged = [""]
 # Whether "the box is below remote_min_free_gb" has been logged for this spell.
 _full_logged = [False]
 # What a PN pipeline left on this stack before it switched to mode = rclone
-# (_report_pn_leftovers): when to look next, and the counts last said.
-_pn_leftovers = {"next": None, "claims": 0, "failed": 0}
+# (_report_pn_leftovers): when to look next, the counts last said, and the
+# batch folders already counted.
+_pn_leftovers = {"next": None, "claims": 0, "failed": 0, "stranded": frozenset()}
 # How often processed_dir/.pn-claim and .pn-failed are looked at.
 _PN_LEFTOVERS_EVERY = 3600
-# A claim whose BATCH folder is older than this is one no PN batch will finish:
-# PN caps a batch at PnBatchCeilingHours (12), and dates a claim the same way.
+# A claim whose BATCH folder PN has not touched for this long is reported. PN
+# dates a claim the same way (the folder's mtime is its last activity there).
+# This is NOT a guarantee that no batch will finish it: PnBatchCeilingHours
+# bounds only one Platinum Notes run or transfer pass, and a batch stays in
+# flight across a stopped, drained or disabled watcher, or a PN that cannot
+# reach this stack -- so the warning tells the operator to check PN first.
 STRANDED_AFTER = 24 * 3600
 _stop = threading.Event()
 
@@ -76,7 +81,7 @@ def reset():
     _last_failed[0] = False
     _invalid_logged[0] = ""
     _full_logged[0] = False
-    _pn_leftovers.update(next=None, claims=0, failed=0)
+    _pn_leftovers.update(next=None, claims=0, failed=0, stranded=frozenset())
     _stop.clear()
 
 
@@ -797,8 +802,10 @@ def _report_pn_leftovers(now):
     and the move never touches a dot-folder, so unsaid these would stay for good:
 
     - .pn-claim: albums PN claimed and never committed. Counted only in a batch
-      folder older than STRANDED_AFTER -- a younger one PN may be pulling right
-      now, and moving it back would race that.
+      folder PN has not touched for STRANDED_AFTER -- a younger one PN may be
+      pulling right now, and moving it back would race that. Once counted, a
+      batch folder stays counted: moving one album back out of it (as the
+      warning asks) touches the folder, and must not hide the rest for a day.
     - .pn-failed: albums PN could not pull. PN expires them, but only on a stack
       it visits.
 
@@ -816,32 +823,40 @@ def _report_pn_leftovers(now):
     claims_root = os.path.join(soularr.processed_dir, ".pn-claim")
     failed_root = os.path.join(soularr.processed_dir, ".pn-failed")
     cutoff = time.time() - STRANDED_AFTER
+    claims = 0
+    stranded = set()
     try:
-        # a0, a1...: one album each. .committed holds what PN has already
-        # pulled, and PN deletes that itself.
-        claims = sum(1 for pipeline in _subdirs(claims_root)
-                     for batch in _subdirs(pipeline.path)
-                     if (_mtime(batch) or cutoff) < cutoff
-                     for slot in _subdirs(batch.path)
-                     if re.fullmatch(r"a\d+", slot.name))
+        for pipeline in _subdirs(claims_root):
+            for batch in _subdirs(pipeline.path):
+                if batch.path not in _pn_leftovers["stranded"]:
+                    mtime = _mtime(batch)
+                    if mtime is None or mtime >= cutoff:
+                        continue
+                stranded.add(batch.path)
+                # a0, a1...: one album each. .committed holds what PN has
+                # already pulled, and PN deletes that itself.
+                claims += sum(1 for slot in _subdirs(batch.path)
+                              if re.fullmatch(r"a\d+", slot.name))
         failed = sum(len(_subdirs(day.path)) for day in _subdirs(failed_root))
     except OSError as exc:
         logger.warning("offload: could not look in %s: %s", soularr.processed_dir, exc)
         return
     if claims and claims != _pn_leftovers["claims"]:
         logger.warning(
-            "offload: %d album(s) a PN pipeline claimed and never finished are still "
-            "in %s. PN does not gather from a stack in [Offload] mode = rclone, and "
-            "this offload does not move them. Each a<N> folder there is one album; "
-            "move it back to the path in its a<N>.rel file, under processed_dir, and "
-            "the next move takes it.", claims, claims_root)
+            "offload: %d album(s) a PN pipeline claimed and has not touched for a day "
+            "are still in %s. PN does not gather from a stack in [Offload] mode = "
+            "rclone once its last batch from it is done, and this offload does not "
+            "move them. First check that no PN batch is still in flight (a stopped, "
+            "drained or disabled watcher resumes it). Then each a<N> folder there is "
+            "one album; move it back to the path in its a<N>.rel file, under "
+            "processed_dir, and the next move takes it.", claims, claims_root)
     if failed and failed != _pn_leftovers["failed"]:
         logger.warning(
             "offload: %d album(s) PN could not pull wait in %s. PN expires them only "
             "on a stack it gathers from, and not on one in [Offload] mode = rclone: "
             "delete them, or move one back to the path in its .rel file, under "
             "processed_dir, for the next move.", failed, failed_root)
-    _pn_leftovers.update(claims=claims, failed=failed)
+    _pn_leftovers.update(claims=claims, failed=failed, stranded=frozenset(stranded))
 
 
 def _mtime(entry):
