@@ -176,6 +176,10 @@ Describe 'Get-PnFleet' {
             $fleet.Present | Should -Not -Contain 'stack1'
             $fleet.Rclone | Should -Be @('stack1')
             @($script:lines | Where-Object { $_ -match 'stack1' }).Count | Should -Be 1
+            # Built all the same, and kept aside: a batch already in flight from it
+            # still needs it to pull and commit (Get-PnWorkingSources).
+            @($fleet.RcloneSources | ForEach-Object { $_.Name }) | Should -Be @('stack1')
+            $fleet.RcloneSources[0].SshHost | Should -Be '100.64.10.12'
         }
     }
 
@@ -1065,5 +1069,49 @@ Describe 'Get-PnBatchSelection keeps the three states apart' {
         $r.Empty    | Should -Not -Contain 'gone'
         $r.Answered | Should -Not -Contain 'gone'
         $r.Touched  | Should -Contain 'here'
+    }
+}
+
+Describe 'Get-PnWorkingSources' {
+    # The fleet's sources, plus any rclone-mode stack an in-flight batch still names.
+    # A stack switched to mode = rclone mid-batch must not vanish under that batch's
+    # Pull and commit, or its claimed albums are stranded in .pn-claim.
+    BeforeAll {
+        $script:fleet = [PSCustomObject]@{
+            Sources       = @(@{ Name = 'pn1'; SshHost = '100.64.10.13' })
+            RcloneSources = @(@{ Name = 'rc1'; SshHost = '100.64.10.12' }
+                              @{ Name = 'rc2'; SshHost = '100.64.10.14' })
+        }
+    }
+
+    It 'is the fleet sources alone with no batch in flight' {
+        InModuleScope PnPipeline -Parameters @{ f = $script:fleet } {
+            param($f)
+            @(Get-PnWorkingSources -Fleet $f -Manifest $null | ForEach-Object { $_.Name }) |
+                Should -Be @('pn1')
+        }
+    }
+
+    It 'keeps an rclone stack the batch in flight still names, and no other' {
+        InModuleScope PnPipeline -Parameters @{ f = $script:fleet } {
+            param($f)
+            $m = [PSCustomObject]@{ BatchId = 'B1'; Albums = @(
+                [PSCustomObject]@{ RelPath = 'A'; Source = 'rc1' }
+                [PSCustomObject]@{ RelPath = 'A'; Source = 'rc1' }
+                [PSCustomObject]@{ RelPath = 'B'; Source = 'pn1' }
+                [PSCustomObject]@{ RelPath = 'C'; Source = $script:PnRetrySource }) }
+            @(Get-PnWorkingSources -Fleet $f -Manifest $m | ForEach-Object { $_.Name }) |
+                Should -Be @('pn1', 'rc1')
+        }
+    }
+
+    It 'is the fleet sources alone for a fleet result without RcloneSources' {
+        InModuleScope PnPipeline {
+            $f = [PSCustomObject]@{ Sources = @(@{ Name = 'pn1' }) }
+            $m = [PSCustomObject]@{ BatchId = 'B1'; Albums = @(
+                [PSCustomObject]@{ RelPath = 'A'; Source = 'rc1' }) }
+            @(Get-PnWorkingSources -Fleet $f -Manifest $m | ForEach-Object { $_.Name }) |
+                Should -Be @('pn1')
+        }
     }
 }

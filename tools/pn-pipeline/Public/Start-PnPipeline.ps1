@@ -466,6 +466,11 @@ function Start-PnPipeline {
             # reopen every SSH session on every pass, which is exactly the cost the
             # pinning exists to avoid. The fleet changes rarely, so steady state is
             # identical to before this change.
+            # Read BEFORE the fleet: a stack that switched to [Offload] mode = rclone
+            # leaves the fleet's Sources, but the batch in flight may still hold claims
+            # there, and Get-PnWorkingSources keeps it for exactly that batch.
+            $manifest = Get-PnActiveManifest -Config $Config
+
             $fleet = $null
             if ($fleetDriven) {
                 $fleet = Get-PnFleet -Config $Config
@@ -478,20 +483,19 @@ function Start-PnPipeline {
                 # draining. The one exception is the first build, where keeping
                 # nothing is not an option.
                 $haveFacts = ($fleet.Ok -or $fleet.FromCache -or $null -eq $transferSet)
-                $signature = Get-PnFleetSignature -Sources $fleet.Sources
+                $working   = @(Get-PnWorkingSources -Fleet $fleet -Manifest $manifest)
+                $signature = Get-PnFleetSignature -Sources $working
                 if ($haveFacts -and ($null -eq $transferSet -or $signature -ne $fleetSignature)) {
                     if ($null -ne $transferSet) {
                         Write-PnLog -Config $Config -Level 'INFO' -Event 'fleet' `
                             -Message 'the fleet changed; rebuilding transfers'
                         try { $transferSet.Dispose() } catch { }
                     }
-                    $Config['Sources'] = @($fleet.Sources)
+                    $Config['Sources'] = $working
                     $transferSet    = New-PnTransferSet -Config $Config -Kind $TransferKind
                     $fleetSignature = $signature
                 }
             }
-
-            $manifest = Get-PnActiveManifest -Config $Config
 
             if ($null -eq $manifest) {
                 # EITHER STOP ENDS HERE. A phase stop has usually exited already, inside

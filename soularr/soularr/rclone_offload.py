@@ -55,8 +55,14 @@ _last_failed = [False]
 _invalid_logged = [""]
 # Whether "the box is below remote_min_free_gb" has been logged for this spell.
 _full_logged = [False]
-# Whether processed_dir/.pn-claim has been looked at by this process.
-_pn_claims_checked = [False]
+# What a PN pipeline left on this stack before it switched to mode = rclone
+# (_report_pn_leftovers): when to look next, and the counts last said.
+_pn_leftovers = {"next": None, "claims": 0, "failed": 0}
+# How often processed_dir/.pn-claim and .pn-failed are looked at.
+_PN_LEFTOVERS_EVERY = 3600
+# A claim whose BATCH folder is older than this is one no PN batch will finish:
+# PN caps a batch at PnBatchCeilingHours (12), and dates a claim the same way.
+STRANDED_AFTER = 24 * 3600
 _stop = threading.Event()
 
 
@@ -70,7 +76,7 @@ def reset():
     _last_failed[0] = False
     _invalid_logged[0] = ""
     _full_logged[0] = False
-    _pn_claims_checked[0] = False
+    _pn_leftovers.update(next=None, claims=0, failed=0)
     _stop.clear()
 
 
@@ -707,11 +713,11 @@ def service(now=None):
     """Start a move if one is due. Non-blocking; never raises."""
     global _worker, _last_run_at
     try:
-        _report_pn_claims()
+        now = time.time() if now is None else now
+        _report_pn_leftovers(now)
         if not soularr.offload_sftp_host:
             _report_stranded()
             return False
-        now = time.time() if now is None else now
         problem = validate()
         if problem:
             if problem != _invalid_logged[0]:
@@ -784,41 +790,66 @@ def _report_stranded():
     offload._set_status(state="invalid", detail=problem)
 
 
-def _report_pn_claims():
-    """Once per process: albums a PN pipeline claimed on this stack before it
-    switched to mode = rclone. PN does not gather from a stack in this mode
-    (Seekr lists its offload_mode), and the move never touches a dot-folder, so
-    without a word they would sit in .pn-claim for good. Only said: PN may be
-    pulling one right now, and PN's own release logic belongs to PN.
+def _report_pn_leftovers(now):
+    """Say what a PN pipeline left on this stack before it switched to mode =
+    rclone, and nothing moves now. PN stops gathering from such a stack once its
+    last batch from it is done (Get-PnWorkingSources keeps it for that batch),
+    and the move never touches a dot-folder, so unsaid these would stay for good:
 
-    ONLY IN mode = rclone: an unknown mode is declared to Seekr as pn, so PN
-    still gathers from the stack and every claim there is live. And only once
-    the check-in has been answered, so Seekr already lists this stack as
-    rclone when the count is taken."""
-    if (_pn_claims_checked[0] or not soularr.processed_dir
-            or soularr.offload_mode != "rclone"
+    - .pn-claim: albums PN claimed and never committed. Counted only in a batch
+      folder older than STRANDED_AFTER -- a younger one PN may be pulling right
+      now, and moving it back would race that.
+    - .pn-failed: albums PN could not pull. PN expires them, but only on a stack
+      it visits.
+
+    Only said, never moved: PN's own release logic belongs to PN. Looked at
+    hourly, and said again only when a count changes. ONLY IN mode = rclone: an
+    unknown mode is declared to Seekr as pn, so PN still gathers from the stack
+    and every claim there is live. And only once the check-in has been
+    answered, so Seekr already lists this stack as rclone."""
+    if (not soularr.processed_dir or soularr.offload_mode != "rclone"
             or not soularr.registration.has_joined()):
         return
-    _pn_claims_checked[0] = True
-    root = os.path.join(soularr.processed_dir, ".pn-claim")
-    albums = 0
-    try:
-        for pipeline in _subdirs(root):
-            for batch in _subdirs(pipeline.path):
-                # a0, a1...: one album each. .committed holds what PN has
-                # already pulled, and PN deletes that itself.
-                albums += sum(1 for slot in _subdirs(batch.path)
-                              if re.fullmatch(r"a\d+", slot.name))
-    except OSError as exc:
-        logger.warning("offload: could not look in %s: %s", root, exc)
+    if _pn_leftovers["next"] is not None and now < _pn_leftovers["next"]:
         return
-    if albums:
+    _pn_leftovers["next"] = now + _PN_LEFTOVERS_EVERY
+    claims_root = os.path.join(soularr.processed_dir, ".pn-claim")
+    failed_root = os.path.join(soularr.processed_dir, ".pn-failed")
+    cutoff = time.time() - STRANDED_AFTER
+    try:
+        # a0, a1...: one album each. .committed holds what PN has already
+        # pulled, and PN deletes that itself.
+        claims = sum(1 for pipeline in _subdirs(claims_root)
+                     for batch in _subdirs(pipeline.path)
+                     if (_mtime(batch) or cutoff) < cutoff
+                     for slot in _subdirs(batch.path)
+                     if re.fullmatch(r"a\d+", slot.name))
+        failed = sum(len(_subdirs(day.path)) for day in _subdirs(failed_root))
+    except OSError as exc:
+        logger.warning("offload: could not look in %s: %s", soularr.processed_dir, exc)
+        return
+    if claims and claims != _pn_leftovers["claims"]:
         logger.warning(
-            "offload: %d album(s) a PN pipeline claimed before this stack switched to "
-            "[Offload] mode = rclone are still in %s. PN does not gather from a stack "
-            "in this mode, and this offload does not move them. Each a<N> folder there "
-            "is one album; move it back to the path in its a<N>.rel file, under "
-            "processed_dir, and the next move takes it.", albums, root)
+            "offload: %d album(s) a PN pipeline claimed and never finished are still "
+            "in %s. PN does not gather from a stack in [Offload] mode = rclone, and "
+            "this offload does not move them. Each a<N> folder there is one album; "
+            "move it back to the path in its a<N>.rel file, under processed_dir, and "
+            "the next move takes it.", claims, claims_root)
+    if failed and failed != _pn_leftovers["failed"]:
+        logger.warning(
+            "offload: %d album(s) PN could not pull wait in %s. PN expires them only "
+            "on a stack it gathers from, and not on one in [Offload] mode = rclone: "
+            "delete them, or move one back to the path in its .rel file, under "
+            "processed_dir, for the next move.", failed, failed_root)
+    _pn_leftovers.update(claims=claims, failed=failed)
+
+
+def _mtime(entry):
+    """entry's mtime, or None when it is gone (PN removed it meanwhile)."""
+    try:
+        return entry.stat(follow_symlinks=False).st_mtime
+    except FileNotFoundError:
+        return None
 
 
 def _subdirs(path):

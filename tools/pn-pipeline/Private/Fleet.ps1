@@ -33,7 +33,8 @@ function Get-PnFleet {
         it describes is the control.json hazard this codebase has already been
         bitten by.
 
-        Returns Ok / Present / Departed / Disabled / Rclone / Sources / FromCache / Error.
+        Returns Ok / Present / Departed / Disabled / Rclone / Sources / RcloneSources /
+        FromCache / Error.
         `Ok` is $false on any tick the registry could not be read, and nothing
         downstream may conclude anything about membership on such a tick.
     #>
@@ -98,6 +99,7 @@ function Get-PnFleet {
                           "there is no cache. No sources this tick.")
             return [PSCustomObject]@{ Ok = $false; Present = @()
                                       Departed = @(); Disabled = @(); Rclone = @(); Sources = @()
+                                      RcloneSources = @()
                                       FromCache = $false; Error = $err }
         }
         return (New-PnFleetResult -Config $Config -Workers $workers `
@@ -261,6 +263,7 @@ function New-PnFleetResult {
     $disabled = New-Object System.Collections.ArrayList
     $rclone   = New-Object System.Collections.ArrayList
     $sources  = New-Object System.Collections.ArrayList
+    $rcloneSources = New-Object System.Collections.ArrayList
     $seen     = @{}
 
     foreach ($w in @($Workers)) {
@@ -269,15 +272,18 @@ function New-PnFleetResult {
 
         # [Offload] mode = rclone: the stack's own rclone move empties it to a box
         # PN never sees, and the operator wants PN to leave such a stack alone. Not
-        # a source, and not Present or Departed either, so it is never drained or
-        # retired. A row with no offload_mode comes from a Seekr older than the
-        # column and is gathered as before.
-        if ([string]$w.offload_mode -eq 'rclone') {
+        # in Sources, and not Present or Departed either, so it is never drained or
+        # retired. Its source is still BUILT, into RcloneSources, for one reason: a
+        # batch already in flight from it when it switched still has to pull and
+        # commit there (Get-PnWorkingSources). Built quietly -- such a stack may well
+        # have no PN host key -- so none of the warnings below is said for it. A row
+        # with no offload_mode comes from a Seekr older than the column and is
+        # gathered as before.
+        $isRclone = ([string]$w.offload_mode -eq 'rclone')
+        if ($isRclone) {
             [void]$rclone.Add($name)
-            continue
         }
-
-        if ([string]::IsNullOrWhiteSpace([string]$w.departed_at)) {
+        elseif ([string]::IsNullOrWhiteSpace([string]$w.departed_at)) {
             [void]$present.Add($name)
         }
         else {
@@ -288,7 +294,7 @@ function New-PnFleetResult {
         # loud. `enabled` is read in db.list_workers and db.upsert_worker and
         # nowhere on the claim path, so a disabled, paused or disk-gated stack
         # still holds completed albums only PN can move.
-        if (-not [bool][int]$w.enabled) { [void]$disabled.Add($name) }
+        if (-not $isRclone -and -not [bool][int]$w.enabled) { [void]$disabled.Add($name) }
 
         # A Name BECOMES A DIRECTORY NAME -- albums stage under _src_<name>\ --
         # so the config-side rules apply unchanged to a name arriving from the
@@ -298,8 +304,10 @@ function New-PnFleetResult {
         # being drained.
         $problem = Get-PnSourceNameProblem -Name $name -Seen $seen
         if (-not [string]::IsNullOrWhiteSpace($problem)) {
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' `
-                -Message ("stack '$name' cannot be gathered from: $problem")
+            if (-not $isRclone) {
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' `
+                    -Message ("stack '$name' cannot be gathered from: $problem")
+            }
             continue
         }
 
@@ -313,9 +321,11 @@ function New-PnFleetResult {
         $sshHost = $null
         try { $sshHost = ([uri]$baseUrl).Host } catch { $sshHost = $null }
         if ([string]::IsNullOrWhiteSpace($sshHost)) {
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' `
-                -Message ("stack '$name' advertises '$baseUrl', which has no " +
-                          "host. Fix [Seekr] advertise_url in its config.ini.")
+            if (-not $isRclone) {
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' `
+                    -Message ("stack '$name' advertises '$baseUrl', which has no " +
+                              "host. Fix [Seekr] advertise_url in its config.ini.")
+            }
             continue
         }
 
@@ -324,12 +334,14 @@ function New-PnFleetResult {
         # redirected to a machine of someone else's choosing.
         $hostKey = [string]$w.host_key
         if ([string]::IsNullOrWhiteSpace($hostKey)) {
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' `
-                -Message ("stack '$name' has declared no SSH host key, so it " +
-                          "cannot be gathered from. Set [Seekr] " +
-                          "ssh_host_key_fingerprint in its config.ini -- get " +
-                          "the value from '.\pn-pipeline.ps1 scan-hostkey " +
-                          "-SshHost $sshHost'.")
+            if (-not $isRclone) {
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' `
+                    -Message ("stack '$name' has declared no SSH host key, so it " +
+                              "cannot be gathered from. Set [Seekr] " +
+                              "ssh_host_key_fingerprint in its config.ini -- get " +
+                              "the value from '.\pn-pipeline.ps1 scan-hostkey " +
+                              "-SshHost $sshHost'.")
+            }
             continue
         }
 
@@ -366,15 +378,18 @@ function New-PnFleetResult {
         # happened to default to -- a silent wrong answer rather than a loud
         # missing one.
         if ([string]::IsNullOrWhiteSpace([string]$source['CompletedPath'])) {
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' `
-                -Message ("stack '$name' has no CompletedPath and there is no " +
-                          "top-level CompletedPath to inherit, so it cannot be " +
-                          "gathered from.")
+            if (-not $isRclone) {
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' `
+                    -Message ("stack '$name' has no CompletedPath and there is no " +
+                              "top-level CompletedPath to inherit, so it cannot be " +
+                              "gathered from.")
+            }
             continue
         }
 
         $seen[$name.ToLowerInvariant()] = $true
-        [void]$sources.Add($source)
+        if ($isRclone) { [void]$rcloneSources.Add($source) }
+        else { [void]$sources.Add($source) }
     }
 
     # OVERFLOW STORAGE BOXES (overflow offload spec section 5). One source per
@@ -485,9 +500,35 @@ function New-PnFleetResult {
         Disabled  = @($disabled)
         Rclone    = @($rclone)
         Sources   = @($sources)
+        RcloneSources = @($rcloneSources)
         FromCache = $FromCache
         Error     = $FailureReason
     }
+}
+
+function Get-PnWorkingSources {
+    <#
+        The sources to build transfers from: the fleet's, plus any stack in
+        [Offload] mode = rclone that the batch in flight still names.
+
+        A stack that switches to rclone while PN holds claims there must not vanish
+        under that batch: Pull would skip it ("No download source named ..."), its
+        albums would never be committed, and they would sit in its .pn-claim for
+        good. Kept until the batch is done, then gone -- Assemble runs only with no
+        batch in flight, so no NEW batch ever takes from such a stack. The reserved
+        retry source is never in the fleet and needs no keeping.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$Fleet, [object]$Manifest)
+
+    $out = @($Fleet.Sources)
+    if ($null -eq $Manifest -or -not $Fleet.PSObject.Properties['RcloneSources']) { return $out }
+    $named = @{}
+    foreach ($a in @($Manifest.Albums)) { $named[[string]$a.Source] = $true }
+    foreach ($s in @($Fleet.RcloneSources)) {
+        if ($named.ContainsKey([string]$s.Name)) { $out += $s }
+    }
+    return $out
 }
 
 function Merge-PnSourceOverride {

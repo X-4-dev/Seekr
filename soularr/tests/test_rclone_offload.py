@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import types
 
 import pytest
@@ -1164,32 +1165,63 @@ def test_offload_shutdown_shares_one_timeout_between_both_workers(stack, monkeyp
 
 
 # --------------------------------------------------------------------------- #
-# Albums PN claimed before the stack switched to mode = rclone
+# What PN left on the stack before it switched to mode = rclone
 # --------------------------------------------------------------------------- #
-def _pn_claimed(stack, rel, slot="a0", pipeline="pnbox", batch="20261019-1200"):
+def _pn_claimed(stack, rel, slot="a0", pipeline="pnbox", batch="20261019-1200",
+                age_hours=48):
     # PN's layout: the slot IS the album folder, and <slot>.rel beside it names
-    # where in processed_dir it came from.
+    # where in processed_dir it came from. PN dates a claim by its BATCH folder.
     d = stack.completed / ".pn-claim" / pipeline / batch / slot
     d.mkdir(parents=True)
     (d / "01.flac").write_bytes(b"x")
     d.with_name(d.name + ".rel").write_text(rel)
+    old = time.time() - age_hours * 3600
+    os.utime(d.parent, (old, old))
     return d
 
 
-def _pn_claim_warnings(caplog):
-    return [r for r in caplog.records if ".pn-claim" in r.getMessage()]
+def _pn_failed(stack, name="pnbox+20261015-0900+a0", day="2026-10-15"):
+    d = stack.completed / ".pn-failed" / day / name
+    d.mkdir(parents=True)
+    (d / "01.flac").write_bytes(b"x")
+    return d
 
 
-def test_albums_pn_claimed_before_the_switch_are_reported_once(stack, caplog):
-    # PN no longer gathers from a stack in mode = rclone, and rclone never
-    # moves a dot-folder: without a word, these albums would sit there for good.
+def _said(caplog, folder):
+    return [r.getMessage() for r in caplog.records if folder in r.getMessage()]
+
+
+def test_albums_pn_left_claimed_are_reported_once(stack, caplog):
+    # PN does not gather from a stack in mode = rclone once its last batch from
+    # it is done, and rclone never moves a dot-folder: unsaid, these would sit
+    # there for good. Looked at hourly, said again only when the count changes.
     _pn_claimed(stack, "Artist A/Album 1")
     _pn_claimed(stack, "Artist B/Album 2", slot="a1")
     with caplog.at_level("WARNING", logger="soularr"):
         _run(now=1000)
-        _run(now=5000)
-    [warning] = _pn_claim_warnings(caplog)
-    assert "2 album(s)" in warning.getMessage()
+        _run(now=1000 + 2 * 3600)
+    [warning] = _said(caplog, ".pn-claim")
+    assert "2 album(s)" in warning
+
+
+def test_a_claim_a_batch_may_still_finish_is_not_reported(stack, caplog):
+    # PN finishes a batch in flight from a stack that switched (it keeps the
+    # source for that batch), and caps a batch at 12 hours: a younger claim is
+    # one PN may be pulling right now, and moving it back would race that.
+    _pn_claimed(stack, "Artist A/Album 1", age_hours=1)
+    with caplog.at_level("WARNING", logger="soularr"):
+        _run()
+    assert _said(caplog, ".pn-claim") == []
+
+
+def test_more_albums_left_claimed_are_said_again(stack, caplog):
+    _pn_claimed(stack, "Artist A/Album 1")
+    with caplog.at_level("WARNING", logger="soularr"):
+        _run(now=1000)
+        _pn_claimed(stack, "Artist B/Album 2", batch="20261019-1300")
+        _run(now=1000 + 2 * 3600)
+    assert ["1 album(s)" in m for m in _said(caplog, ".pn-claim")] == [True, False]
+    assert "2 album(s)" in _said(caplog, ".pn-claim")[1]
 
 
 def test_albums_pn_already_pulled_are_not_reported(stack, caplog):
@@ -1197,7 +1229,18 @@ def test_albums_pn_already_pulled_are_not_reported(stack, caplog):
     _pn_claimed(stack, "Artist A/Album 1", slot=".committed/a0")
     with caplog.at_level("WARNING", logger="soularr"):
         _run()
-    assert _pn_claim_warnings(caplog) == []
+    assert _said(caplog, ".pn-claim") == []
+
+
+def test_albums_pn_could_not_pull_are_reported(stack, caplog):
+    # PN expires .pn-failed after StackFailedRetentionDays -- on a stack it
+    # visits. Nothing expires them on this one now.
+    _pn_failed(stack)
+    _pn_failed(stack, name="pnbox+20261015-0900+a1")
+    with caplog.at_level("WARNING", logger="soularr"):
+        _run()
+    [warning] = _said(caplog, ".pn-failed")
+    assert "2 album(s)" in warning
 
 
 def test_pn_claims_never_move_with_the_offload(stack):
@@ -1215,7 +1258,7 @@ def test_pn_claims_are_not_reported_under_an_unknown_mode(s, stack, caplog, monk
     _pn_claimed(stack, "Artist A/Album 1")
     with caplog.at_level("WARNING", logger="soularr"):
         _run()
-    assert _pn_claim_warnings(caplog) == []
+    assert _said(caplog, ".pn-claim") == []
 
 
 def test_pn_claims_are_counted_once_the_checkin_is_answered(s, stack, caplog, monkeypatch):
@@ -1225,8 +1268,8 @@ def test_pn_claims_are_counted_once_the_checkin_is_answered(s, stack, caplog, mo
     _pn_claimed(stack, "Artist A/Album 1")
     with caplog.at_level("WARNING", logger="soularr"):
         _run(now=1000)
-        assert _pn_claim_warnings(caplog) == []
+        assert _said(caplog, ".pn-claim") == []
         joined[0] = True
         _run(now=5000)
-    [warning] = _pn_claim_warnings(caplog)
-    assert "1 album(s)" in warning.getMessage()
+    [warning] = _said(caplog, ".pn-claim")
+    assert "1 album(s)" in warning

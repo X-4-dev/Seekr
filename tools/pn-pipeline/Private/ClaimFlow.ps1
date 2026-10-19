@@ -1395,7 +1395,10 @@ function New-PnCommandTransferSet {
     param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][ValidateSet('Local', 'WinScp')][string]$Kind)
     if (-not [string]::IsNullOrWhiteSpace([string]$Config['SeekrUrl'])) {
         $fleet = Get-PnFleet -Config $Config
-        $Config['Sources'] = @($fleet.Sources)
+        # With the batch in flight, as the watcher does: a command run on it (retry,
+        # release) still reaches a stack that has since switched to mode = rclone.
+        $Config['Sources'] = @(Get-PnWorkingSources -Fleet $fleet `
+                                                     -Manifest (Get-PnActiveManifest -Config $Config))
     }
     return (New-PnTransferSet -Config $Config -Kind $Kind)
 }

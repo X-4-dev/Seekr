@@ -1368,11 +1368,14 @@ shell) and that **no PN pipeline gathers from**: you process what lands there by
 **PN leaves the stack itself alone too.** At check-in the stack tells Seekr its mode, and
 PN gathers only from stacks in `mode = pn` (a stack whose Soularr predates this counts as
 `pn`). A mistyped mode is sent as `pn`, so the stack keeps running and PN keeps gathering
-from it. Albums a PN pipeline had already claimed when the stack switched stay in
-`processed_dir/.pn-claim/`, and nothing moves them: the stack logs how many once at start.
-Each `a<N>` folder there is one album; move it back to the path in its `a<N>.rel` file,
-under `processed_dir`, and the next move takes it. To avoid that, switch a stack while PN
-is not running a batch.
+from it. A batch PN already had in flight from the stack when it switched still finishes
+there; no new batch takes from it. What PN leaves behind on the stack is never moved by the
+offload, so the stack checks hourly and logs it, again only when the count changes:
+- albums still in `processed_dir/.pn-claim/` a day after their batch began (PN caps a batch
+  at 12 hours, so no batch will finish them). Each `a<N>` folder there is one album; move it
+  back to the path in its `a<N>.rel` file, under `processed_dir`, and the next move takes it;
+- albums PN could not pull, in `processed_dir/.pn-failed/`. PN expires these only on a stack
+  it gathers from: delete them, or move one back the same way.
 
 While the disk-headroom pause is set, Soularr runs **one `rclone move`** that empties
 `processed_dir` into `path` on the box. Downloads stay paused until that move has finished,
