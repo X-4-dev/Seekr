@@ -252,6 +252,63 @@ Describe 'The transfer set is rebuilt only when the fleet changes' {
         $r | Should -Be @('1:s1,s2', '4:s2')
     }
 
+    It 'drops a kept rclone stack when its batch ends on a tick with no registry' {
+        # Seekr down and no cache on the tick the batch ends: the set must not stay as
+        # it was, or Assemble starts a NEW batch from the rclone stack.
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Initialize-PnDirectories -Config $c
+            Set-PnEnabled -Config $c -Enabled $true
+
+            $script:built = New-Object System.Collections.ArrayList
+            Mock New-PnTransferSet {
+                [void]$script:built.Add("$($script:tick):" + (@($Config.Sources | ForEach-Object { $_.Name }) -join ','))
+                $o = [PSCustomObject]@{}
+                $o | Add-Member -MemberType ScriptMethod -Name SourceNames -Value { @() }
+                $o | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+                $o
+            }
+            $script:s1 = @{ Name='s1'; SshHost='100.64.10.12'; SshPort=22; SshUser='u'
+                     CompletedPath='/completed'; SshHostKeyFingerprint='hk' }
+            $script:s2 = @{ Name='s2'; SshHost='100.64.10.13'; SshPort=22; SshUser='u'
+                     CompletedPath='/completed'; SshHostKeyFingerprint='hk' }
+            $script:tick = 0
+            Mock Get-PnFleet {
+                $script:tick++
+                if ($script:tick -eq 1) {
+                    return [PSCustomObject]@{ Ok = $true; Present = @('s2'); Departed = @()
+                        Disabled = @(); Rclone = @('s1'); FromCache = $false; Error = ''
+                        Sources = @($script:s2); RcloneSources = @($script:s1) }
+                }
+                [PSCustomObject]@{ Ok = $false; Present = @(); Departed = @(); Disabled = @()
+                    Rclone = @(); Sources = @(); RcloneSources = @(); FromCache = $false
+                    Error = 'down' }
+            }
+            $script:reads = 0
+            Mock Get-PnActiveManifest {
+                $script:reads++
+                if ($script:reads -ge 2) { return $null }
+                [PSCustomObject]@{ BatchId = 'B1'; Phase = 'pulling'; Albums = @(
+                    [PSCustomObject]@{ RelPath = 'A'; Source = 's1' }) }
+            }
+            Mock Invoke-PnBatchCycle {
+                [PSCustomObject]@{ Success = $false; Outcome = 'transient'; Message = 'pull pending' }
+            }
+            $script:assembled = New-Object System.Collections.ArrayList
+            Mock Invoke-PnAssemblePhase {
+                [void]$script:assembled.Add((@($Config.Sources | ForEach-Object { $_.Name }) -join ','))
+                New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'nothing to do'
+            }
+            Mock Write-PnLog { }
+
+            Start-PnPipeline -ConfigPath $p -TransferKind 'Local' -WorkerKind 'Mock' -MaxTicks 3
+            [PSCustomObject]@{ Built = @($script:built); Assembled = @($script:assembled) }
+        }
+        $r.Built | Should -Be @('1:s2,s1', '2:s2')
+        @($r.Assembled | Where-Object { $_ -match 's1' }).Count | Should -Be 0
+    }
+
     It 'a SECOND run in the same session builds its own set' {
         # The signature must not survive the run it describes. The plan called for a
         # module-scoped $script:PnFleetSignature reset "where the other watcher state

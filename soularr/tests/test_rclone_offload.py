@@ -1289,3 +1289,23 @@ def test_pn_claims_are_counted_once_the_checkin_is_answered(s, stack, caplog, mo
         _run(now=5000)
     [warning] = _said(caplog, ".pn-claim")
     assert "1 album(s)" in warning
+
+
+def test_pn_claims_wait_for_seekr_to_store_the_rclone_mode(s, stack, caplog, monkeypatch):
+    # In the fleet, joining is not enough: an old Seekr drops the mode and PN
+    # goes on gathering here, and a live reload to rclone reaches Seekr only at
+    # the next check-in. Until Seekr answers with rclone, every claim may be live.
+    ack = [""]
+    monkeypatch.setattr(s.registration, "is_configured", lambda: True)
+    monkeypatch.setattr(s.registration, "has_joined", lambda: True)
+    monkeypatch.setattr(s.registration, "offload_mode_acknowledged", lambda: ack[0])
+    _pn_claimed(stack, "Artist A/Album 1")
+    with caplog.at_level("WARNING", logger="soularr"):
+        _run(now=1000)
+        ack[0] = "pn"
+        _run(now=5000)
+        assert _said(caplog, ".pn-claim") == []
+        ack[0] = "rclone"
+        _run(now=9000)
+    [warning] = _said(caplog, ".pn-claim")
+    assert "1 album(s)" in warning

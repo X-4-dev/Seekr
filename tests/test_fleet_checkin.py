@@ -1163,6 +1163,12 @@ class TestCheckinOffloadModeEndpoint(_APIFixture):
     def test_an_unknown_mode_is_422(self):
         self.assertEqual(self._checkin("rsync").status_code, 422)
 
+    def test_the_stored_mode_is_echoed(self):
+        # Soularr reads only this echo as "PN leaves me alone": an OLD Seekr
+        # drops the field and goes on listing the stack as pn.
+        self.assertEqual(self._checkin("rclone").json()["offload_mode"], "rclone")
+        self.assertEqual(self._checkin(None).json()["offload_mode"], "pn")
+
 
 if __name__ == "__main__":
     unittest.main()

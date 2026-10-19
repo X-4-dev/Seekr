@@ -3009,8 +3009,11 @@ def checkin_download_worker(name: str, body: WorkerCheckinRequest):
     # overflow_registered is what Soularr gates offloading on. FastAPI silently
     # drops an unknown body field, so a new Soularr checking in to an OLD Seekr
     # would otherwise move albums to a box no PN can see.
+    # offload_mode the same way: an OLD Seekr drops it and goes on listing the
+    # stack as pn, so Soularr reads only this echo as "PN leaves me alone".
     return {"status": "ok", "name": worker, "outcome": outcome,
-            "overflow_registered": overflow is not None}
+            "overflow_registered": overflow is not None,
+            "offload_mode": body.offload_mode or "pn"}
 
 
 @app.post("/downloader/workers/{name}/checkout")

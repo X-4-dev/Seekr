@@ -812,10 +812,14 @@ def _report_pn_leftovers(now):
     Only said, never moved: PN's own release logic belongs to PN. Looked at
     hourly, and said again only when a count changes. ONLY IN mode = rclone: an
     unknown mode is declared to Seekr as pn, so PN still gathers from the stack
-    and every claim there is live. And only once the check-in has been
-    answered, so Seekr already lists this stack as rclone."""
+    and every claim there is live. And, on a stack in the fleet, only once
+    Seekr has ANSWERED a check-in with mode rclone: having joined is not
+    enough, since an old Seekr drops the mode (and PN still gathers here) and
+    a live reload to rclone is not in Seekr until the next check-in."""
+    reg = soularr.registration
     if (not soularr.processed_dir or soularr.offload_mode != "rclone"
-            or not soularr.registration.has_joined()):
+            or not reg.has_joined()
+            or (reg.is_configured() and reg.offload_mode_acknowledged() != "rclone")):
         return
     if _pn_leftovers["next"] is not None and now < _pn_leftovers["next"]:
         return

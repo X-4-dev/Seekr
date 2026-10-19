@@ -265,6 +265,12 @@ function New-PnFleetResult {
     $sources  = New-Object System.Collections.ArrayList
     $rcloneSources = New-Object System.Collections.ArrayList
     $seen     = @{}
+    # A stack's "cannot be gathered from" warning, unsaid for one in mode = rclone
+    # (reads the loop's $isRclone when called).
+    $warnUnlessRclone = {
+        param([string]$Message)
+        if (-not $isRclone) { Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' -Message $Message }
+    }
 
     foreach ($w in @($Workers)) {
         $name = [string]$w.name
@@ -304,10 +310,7 @@ function New-PnFleetResult {
         # being drained.
         $problem = Get-PnSourceNameProblem -Name $name -Seen $seen
         if (-not [string]::IsNullOrWhiteSpace($problem)) {
-            if (-not $isRclone) {
-                Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' `
-                    -Message ("stack '$name' cannot be gathered from: $problem")
-            }
+            & $warnUnlessRclone ("stack '$name' cannot be gathered from: $problem")
             continue
         }
 
@@ -321,11 +324,8 @@ function New-PnFleetResult {
         $sshHost = $null
         try { $sshHost = ([uri]$baseUrl).Host } catch { $sshHost = $null }
         if ([string]::IsNullOrWhiteSpace($sshHost)) {
-            if (-not $isRclone) {
-                Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' `
-                    -Message ("stack '$name' advertises '$baseUrl', which has no " +
-                              "host. Fix [Seekr] advertise_url in its config.ini.")
-            }
+            & $warnUnlessRclone ("stack '$name' advertises '$baseUrl', which has no " +
+                          "host. Fix [Seekr] advertise_url in its config.ini.")
             continue
         }
 
@@ -334,14 +334,11 @@ function New-PnFleetResult {
         # redirected to a machine of someone else's choosing.
         $hostKey = [string]$w.host_key
         if ([string]::IsNullOrWhiteSpace($hostKey)) {
-            if (-not $isRclone) {
-                Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' `
-                    -Message ("stack '$name' has declared no SSH host key, so it " +
-                              "cannot be gathered from. Set [Seekr] " +
-                              "ssh_host_key_fingerprint in its config.ini -- get " +
-                              "the value from '.\pn-pipeline.ps1 scan-hostkey " +
-                              "-SshHost $sshHost'.")
-            }
+            & $warnUnlessRclone ("stack '$name' has declared no SSH host key, so it " +
+                          "cannot be gathered from. Set [Seekr] " +
+                          "ssh_host_key_fingerprint in its config.ini -- get " +
+                          "the value from '.\pn-pipeline.ps1 scan-hostkey " +
+                          "-SshHost $sshHost'.")
             continue
         }
 
@@ -378,12 +375,9 @@ function New-PnFleetResult {
         # happened to default to -- a silent wrong answer rather than a loud
         # missing one.
         if ([string]::IsNullOrWhiteSpace([string]$source['CompletedPath'])) {
-            if (-not $isRclone) {
-                Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' `
-                    -Message ("stack '$name' has no CompletedPath and there is no " +
-                              "top-level CompletedPath to inherit, so it cannot be " +
-                              "gathered from.")
-            }
+            & $warnUnlessRclone ("stack '$name' has no CompletedPath and there is no " +
+                          "top-level CompletedPath to inherit, so it cannot be " +
+                          "gathered from.")
             continue
         }
 

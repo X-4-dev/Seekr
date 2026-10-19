@@ -444,6 +444,7 @@ def reset_state(monkeypatch, tmp_path):
     # Seekr's acknowledgement of the overflow box gates offloading; one test's
     # ack must not let a later test's offloader through.
     soularr.registration._state["overflow_ack"] = False
+    soularr.registration._state["mode_ack"] = ""
     # The refresher's "paused, not reading the wanted list" notice is latched per
     # pause, so a test that pauses would otherwise leave it armed and silence the
     # line in every later test that pauses.

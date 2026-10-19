@@ -738,3 +738,17 @@ class TestOffloadModeDeclaration:
         # treats as FATAL: a typo in [Offload] mode must not stop the stack.
         # As pn, PN goes on gathering from it, which is what it did before.
         assert self._mode_sent(monkeypatch, "rclon") == "pn"
+
+    def test_the_mode_seekr_stored_is_recorded(self, fleet_cfg, monkeypatch):
+        monkeypatch.setattr(soularr, "offload_mode", "rclone")
+        monkeypatch.setattr(registration.requests, "post",
+                            _Recorder(_FakeResponse(200, {"offload_mode": "rclone"})))
+        registration.check_in()
+        assert registration.offload_mode_acknowledged() == "rclone"
+
+    def test_an_old_seekr_that_says_nothing_acknowledges_no_mode(self, fleet_cfg, monkeypatch):
+        monkeypatch.setattr(soularr, "offload_mode", "rclone")
+        monkeypatch.setattr(registration.requests, "post",
+                            _Recorder(_FakeResponse(200, {"status": "ok"})))
+        registration.check_in()
+        assert registration.offload_mode_acknowledged() == ""

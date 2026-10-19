@@ -165,6 +165,8 @@ def check_in():
             body = {}
         _state["overflow_ack"] = bool(payload["overflow"]) and bool(
             body.get("overflow_registered"))
+        # Likewise the mode: '' from an old Seekr, which stores none.
+        _state["mode_ack"] = str(body.get("offload_mode") or "")
         return True
 
     if 400 <= response.status_code < 500:
@@ -229,7 +231,7 @@ REASSERT_INTERVAL_SECONDS = 300
 _BACKOFF_START = 5
 _BACKOFF_CAP = 60
 
-_state = {"joined": False, "fatal": None, "overflow_ack": False}
+_state = {"joined": False, "fatal": None, "overflow_ack": False, "mode_ack": ""}
 _stop = threading.Event()
 _thread = None
 
@@ -261,6 +263,15 @@ def overflow_acknowledged():
     """Whether Seekr stored this stack's overflow box at the last check-in.
     offload.validate() refuses to offload without it."""
     return bool(_state.get("overflow_ack"))
+
+
+def offload_mode_acknowledged():
+    """The [Offload] mode Seekr stored at the last answered check-in ('pn' or
+    'rclone'), or '' when it has not said: no check-in answered yet, or an OLD
+    Seekr that drops the field and goes on listing this stack as pn. A mode
+    changed by a live config reload reads as the OLD one until the next
+    check-in carries it."""
+    return _state.get("mode_ack") or ""
 
 
 def wait_until_joined(timeout_seconds):

@@ -410,6 +410,8 @@ function Start-PnPipeline {
         # The fleet's own part of it, so the rebuild line can say WHY: a batch that
         # ends drops an rclone stack it kept, with no change in the fleet at all.
         $fleetOnlySignature = ''
+        # The [Offload] mode = rclone stacks the set holds ONLY for the batch in flight.
+        $keptRclone = @()
         if (-not $fleetDriven) {
             $transferSet = New-PnTransferSet -Config $Config -Kind $TransferKind
         }
@@ -502,6 +504,22 @@ function Start-PnPipeline {
                     $Config['Sources'] = $working
                     $transferSet    = New-PnTransferSet -Config $Config -Kind $TransferKind
                     $fleetSignature = $signature
+                    $rcloneNames    = @($fleet.Rclone)
+                    $keptRclone     = @(@($working) | ForEach-Object { [string]$_.Name } |
+                                        Where-Object { $rcloneNames -contains $_ })
+                }
+                elseif ($null -eq $manifest -and $keptRclone.Count -gt 0) {
+                    # NO FACTS THIS TICK, and the batch that kept an rclone stack has ended.
+                    # Keeping the set as it is would hand that stack to the Assemble below,
+                    # and a NEW batch would gather from it. Dropping it needs no registry.
+                    Write-PnLog -Config $Config -Level 'INFO' -Event 'fleet' `
+                        -Message 'the batch in flight no longer needs a stack in [Offload] mode = rclone; rebuilding transfers'
+                    try { $transferSet.Dispose() } catch { }
+                    $drop = $keptRclone
+                    $Config['Sources'] = @(@($Config['Sources']) | Where-Object { $drop -notcontains [string]$_.Name })
+                    $transferSet    = New-PnTransferSet -Config $Config -Kind $TransferKind
+                    $fleetSignature = Get-PnFleetSignature -Sources $Config['Sources']
+                    $keptRclone     = @()
                 }
                 # Every read that happened, rebuild or not: a fleet change that needed no
                 # rebuild (the batch kept the stack) was not the cause of a later one.
