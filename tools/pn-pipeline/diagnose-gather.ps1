@@ -75,6 +75,7 @@ $pnModule = Get-Module PnPipeline
         Write-Host ("  Present   : {0}" -f ((@($fleet.Present) -join ', ')))
         Write-Host ("  Departed  : {0}" -f ((@($fleet.Departed) -join ', ')))
         Write-Host ("  Disabled  : {0}" -f ((@($fleet.Disabled) -join ', ')))
+        Write-Host ("  Rclone    : {0}   (not gathered from)" -f ((@($fleet.Rclone) -join ', ')))
         $sources = @($fleet.Sources)
     }
 

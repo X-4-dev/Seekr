@@ -140,6 +140,10 @@ def check_in():
         # whenever [Offload] names a host, REGARDLESS of `enabled`, so a retired
         # box keeps being drained by PN.
         "overflow": soularr.offload.declaration(),
+        # PN does not gather from a stack in mode = rclone. Anything but rclone
+        # is sent as pn: Seekr refuses an unknown mode with a 422, which is
+        # FATAL here, and a typo in [Offload] mode must not stop the stack.
+        "offload_mode": "rclone" if soularr.offload_mode == "rclone" else "pn",
     }
     try:
         response = _post(

@@ -1101,3 +1101,67 @@ class TestCheckinOverflowEndpoint(_APIFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestM051(unittest.TestCase):
+    def test_m051_adds_offload_mode_defaulting_to_pn(self):
+        # 'pn' for every row that exists today: every stack registered before
+        # this column was gathered from, and must go on being gathered from.
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        migrations.run(conn)
+        cols = {r["name"]: r for r in
+                conn.execute("PRAGMA table_info(download_workers)").fetchall()}
+        self.assertEqual(cols["offload_mode"]["notnull"], 1)
+        self.assertEqual(cols["offload_mode"]["dflt_value"], "'pn'")
+
+
+class TestCheckinOffloadMode(_DBFixture):
+    def _checkin(self, offload_mode, instance_id="uuid-a"):
+        return self.db.checkin_worker(
+            "stack1", instance_id=instance_id,
+            base_url="http://100.64.10.12:8265", api_key="k",
+            host_key="ssh-ed25519 255 SHA256:AAA", offload_mode=offload_mode)
+
+    def test_a_first_checkin_stores_the_mode(self):
+        self._checkin("rclone")
+        self.assertEqual(self.row()["offload_mode"], "rclone")
+
+    def test_a_checkin_without_a_mode_is_pn(self):
+        # An older Soularr sends no mode. It offloads the PN way, so PN gathers.
+        self._checkin("rclone")
+        self._checkin(None)
+        self.assertEqual(self.row()["offload_mode"], "pn")
+
+    def test_a_refused_checkin_writes_no_mode(self):
+        self._checkin("pn")
+        with self.assertRaises(db_module.WorkerIdentityConflict):
+            self._checkin("rclone", instance_id="uuid-b")
+        self.assertEqual(self.row()["offload_mode"], "pn")
+
+
+class TestCheckinOffloadModeEndpoint(_APIFixture):
+    def _checkin(self, offload_mode):
+        body = {"instance_id": "uuid-a", "base_url": "http://100.64.10.12:8265",
+                "api_key": "soularr-key", "host_key": _GOOD_KEY}
+        if offload_mode is not None:
+            body["offload_mode"] = offload_mode
+        return self.client.post("/downloader/workers/stack1/checkin",
+                                headers=_HEADERS, json=body)
+
+    def _listed(self):
+        rows = self.client.get("/downloader/workers",
+                               headers=_HEADERS).json()["workers"]
+        return [w for w in rows if w["name"] == "stack1"][0]
+
+    def test_the_listing_carries_the_mode_for_pn(self):
+        # PN skips a stack whose mode is rclone: its own offload empties it.
+        self.assertEqual(self._checkin("rclone").status_code, 200)
+        self.assertEqual(self._listed()["offload_mode"], "rclone")
+
+    def test_an_older_soularr_without_the_field_is_listed_as_pn(self):
+        self.assertEqual(self._checkin(None).status_code, 200)
+        self.assertEqual(self._listed()["offload_mode"], "pn")
+
+    def test_an_unknown_mode_is_422(self):
+        self.assertEqual(self._checkin("rsync").status_code, 422)

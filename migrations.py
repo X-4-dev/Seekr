@@ -2225,6 +2225,20 @@ def _m050_new_source_id_clears_checked_stamps(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m051_worker_offload_mode(conn: sqlite3.Connection) -> None:
+    """How a download stack offloads: 'pn' or 'rclone' ([Offload] mode).
+
+    Written by the STACK at check-in, like the overflow_* columns (m046), and
+    read by PN, which does not gather from a stack in mode = rclone: that
+    stack's own rclone move empties it. 'pn' for every existing row, because
+    every stack registered before this column was gathered from.
+    """
+    conn.execute(
+        "ALTER TABLE download_workers "
+        "ADD COLUMN offload_mode TEXT NOT NULL DEFAULT 'pn'"
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -2282,6 +2296,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
      False),
     ("050_new_source_id_clears_checked_stamps",
      _m050_new_source_id_clears_checked_stamps, False),
+    ("051_worker_offload_mode", _m051_worker_offload_mode, False),
 ]
 
 

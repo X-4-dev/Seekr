@@ -1365,6 +1365,15 @@ downloaded again.
 The alternative to everything above, for a box that allows **SFTP only** (a chroot with no
 shell) and that **no PN pipeline gathers from**: you process what lands there by hand.
 
+**PN leaves the stack itself alone too.** At check-in the stack tells Seekr its mode, and
+PN gathers only from stacks in `mode = pn` (a stack whose Soularr predates this counts as
+`pn`). A mistyped mode is sent as `pn`, so the stack keeps running and PN keeps gathering
+from it. Albums a PN pipeline had already claimed when the stack switched stay in
+`processed_dir/.pn-claim/`, and nothing moves them: the stack logs how many once at start.
+Each `a<N>` folder there is one album; move it back to the path in its `a<N>.rel` file,
+under `processed_dir`, and the next move takes it. To avoid that, switch a stack while PN
+is not running a batch.
+
 While the disk-headroom pause is set, Soularr runs **one `rclone move`** that empties
 `processed_dir` into `path` on the box. Downloads stay paused until that move has finished,
 even once enough space is free to resume (rclone frees space file by file, so the resume

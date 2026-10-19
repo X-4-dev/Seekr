@@ -2886,6 +2886,9 @@ class WorkerCheckinRequest(BaseModel):
     # is the normal case. None still MEANS something -- "no overflow" -- and
     # clears a stored one, so this stays a statement of everything at once.
     overflow: Optional[OverflowDeclaration] = None
+    # [Offload] mode. PN does not gather from a stack in mode = rclone. OPTIONAL
+    # for an older Soularr, which sends none and is stored as 'pn'.
+    offload_mode: Optional[Literal["pn", "rclone"]] = None
 
 
 class WorkerCheckoutRequest(BaseModel):
@@ -2987,7 +2990,8 @@ def checkin_download_worker(name: str, body: WorkerCheckinRequest):
     try:
         outcome = db.checkin_worker(worker, instance_id=instance_id,
                                     base_url=base_url, api_key=body.api_key,
-                                    host_key=host_key, overflow=overflow)
+                                    host_key=host_key, overflow=overflow,
+                                    offload_mode=body.offload_mode)
     except WorkerIdentityConflict as exc:
         message = (
             f"worker name {worker!r} is already held by a different "

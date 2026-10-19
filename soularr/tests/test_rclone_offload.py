@@ -1161,3 +1161,48 @@ def test_offload_shutdown_shares_one_timeout_between_both_workers(stack, monkeyp
     monkeypatch.setattr(offload, "join", lambda timeout=None: seen.update(t=timeout))
     offload.shutdown(timeout=10)
     assert seen["t"] == pytest.approx(2)
+
+
+# --------------------------------------------------------------------------- #
+# Albums PN claimed before the stack switched to mode = rclone
+# --------------------------------------------------------------------------- #
+def _pn_claimed(stack, rel, slot="a0", pipeline="pnbox", batch="20261019-1200"):
+    # PN's layout: the slot IS the album folder, and <slot>.rel beside it names
+    # where in processed_dir it came from.
+    d = stack.completed / ".pn-claim" / pipeline / batch / slot
+    d.mkdir(parents=True)
+    (d / "01.flac").write_bytes(b"x")
+    d.with_name(d.name + ".rel").write_text(rel)
+    return d
+
+
+def _pn_claim_warnings(caplog):
+    return [r for r in caplog.records if ".pn-claim" in r.getMessage()]
+
+
+def test_albums_pn_claimed_before_the_switch_are_reported_once(stack, caplog):
+    # PN no longer gathers from a stack in mode = rclone, and rclone never
+    # moves a dot-folder: without a word, these albums would sit there for good.
+    _pn_claimed(stack, "Artist A/Album 1")
+    _pn_claimed(stack, "Artist B/Album 2", slot="a1")
+    with caplog.at_level("WARNING", logger="soularr"):
+        _run(now=1000)
+        _run(now=5000)
+    [warning] = _pn_claim_warnings(caplog)
+    assert "2 album(s)" in warning.getMessage()
+
+
+def test_albums_pn_already_pulled_are_not_reported(stack, caplog):
+    # .committed holds what PN has already pulled; it deletes them itself.
+    _pn_claimed(stack, "Artist A/Album 1", slot=".committed/a0")
+    with caplog.at_level("WARNING", logger="soularr"):
+        _run()
+    assert _pn_claim_warnings(caplog) == []
+
+
+def test_pn_claims_never_move_with_the_offload(stack):
+    claimed = _pn_claimed(stack, "Artist A/Album 1")
+    _album(stack, "Artist B/Album 2")
+    _run()
+    assert _arrived(stack) == ["Artist B/Album 2/01.mp3"]
+    assert (claimed / "01.flac").exists()

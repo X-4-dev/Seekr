@@ -4992,7 +4992,8 @@ class Database:
 
     def checkin_worker(self, name: str, *, instance_id: str, base_url: str,
                        api_key: str, host_key: str,
-                       overflow: Optional[dict] = None, now=None) -> str:
+                       overflow: Optional[dict] = None,
+                       offload_mode: Optional[str] = None, now=None) -> str:
         """A stack registering itself. Design D7/D9. Returns what happened.
 
         The collision rule lives HERE rather than in the endpoint so it is
@@ -5026,8 +5027,12 @@ class Database:
         CLEARS them: a check-in states everything about the stack at once, so a
         stack that stopped declaring its storage box must not leave PN
         gathering from it on the strength of an old row.
+
+        AND offload_mode (m051), None meaning 'pn': an older Soularr sends no
+        mode, and it offloads the PN way.
         """
         stamp = now or _now()
+        mode = offload_mode or "pn"
         ov = overflow or {}
         ov_vals = (str(ov.get("host") or ""), int(ov.get("port") or 0),
                    str(ov.get("user") or ""), str(ov.get("path") or ""),
@@ -5043,11 +5048,11 @@ class Database:
                         (name, base_url, api_key, enabled, first_seen,
                          last_seen, instance_id, host_key, last_checkin,
                          overflow_host, overflow_port, overflow_user,
-                         overflow_path, overflow_host_key)
-                    VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         overflow_path, overflow_host_key, offload_mode)
+                    VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (name, base_url, api_key, stamp, stamp, instance_id,
-                     host_key, stamp, *ov_vals),
+                     host_key, stamp, *ov_vals, mode),
                 )
                 return "created"
 
@@ -5061,11 +5066,12 @@ class Database:
                    SET base_url = ?, api_key = ?, host_key = ?,
                        instance_id = ?, last_checkin = ?, departed_at = NULL,
                        overflow_host = ?, overflow_port = ?, overflow_user = ?,
-                       overflow_path = ?, overflow_host_key = ?
+                       overflow_path = ?, overflow_host_key = ?,
+                       offload_mode = ?
                  WHERE name = ?
                 """,
                 (base_url, api_key, host_key, instance_id, stamp, *ov_vals,
-                 name),
+                 mode, name),
             )
             return "adopted" if not held else "updated"
 

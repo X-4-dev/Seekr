@@ -714,3 +714,27 @@ class TestOverflowDeclaration:
         self._post(monkeypatch, _FakeResponse(200, {"status": "ok"}))
         registration.check_in()
         assert registration.overflow_acknowledged() is False
+
+
+class TestOffloadModeDeclaration:
+    """PN does not gather from a stack in [Offload] mode = rclone, so check-in
+    says which mode this stack runs."""
+
+    def _mode_sent(self, monkeypatch, mode):
+        monkeypatch.setattr(soularr, "offload_mode", mode)
+        rec = _Recorder(_FakeResponse(200, {"outcome": "created"}))
+        monkeypatch.setattr(registration.requests, "post", rec)
+        registration.check_in()
+        return rec.calls[0]["json"]["offload_mode"]
+
+    def test_rclone_is_declared(self, fleet_cfg, monkeypatch):
+        assert self._mode_sent(monkeypatch, "rclone") == "rclone"
+
+    def test_the_default_is_pn(self, fleet_cfg, monkeypatch):
+        assert self._mode_sent(monkeypatch, "pn") == "pn"
+
+    def test_an_unknown_mode_is_sent_as_pn(self, fleet_cfg, monkeypatch):
+        # Seekr answers anything but pn/rclone with a 422, which registration
+        # treats as FATAL: a typo in [Offload] mode must not stop the stack.
+        # As pn, PN goes on gathering from it, which is what it did before.
+        assert self._mode_sent(monkeypatch, "rclon") == "pn"

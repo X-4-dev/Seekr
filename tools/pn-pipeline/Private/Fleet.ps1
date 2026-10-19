@@ -259,12 +259,23 @@ function New-PnFleetResult {
     $present  = New-Object System.Collections.ArrayList
     $departed = New-Object System.Collections.ArrayList
     $disabled = New-Object System.Collections.ArrayList
+    $rclone   = New-Object System.Collections.ArrayList
     $sources  = New-Object System.Collections.ArrayList
     $seen     = @{}
 
     foreach ($w in @($Workers)) {
         $name = [string]$w.name
         if ([string]::IsNullOrWhiteSpace($name)) { continue }
+
+        # [Offload] mode = rclone: the stack's own rclone move empties it to a box
+        # PN never sees, and the operator wants PN to leave such a stack alone. Not
+        # a source, and not Present or Departed either, so it is never drained or
+        # retired. A row with no offload_mode comes from a Seekr older than the
+        # column and is gathered as before.
+        if ([string]$w.offload_mode -eq 'rclone') {
+            [void]$rclone.Add($name)
+            continue
+        }
 
         if ([string]::IsNullOrWhiteSpace([string]$w.departed_at)) {
             [void]$present.Add($name)
@@ -455,11 +466,24 @@ function New-PnFleetResult {
         [void]$sources.Add($source)
     }
 
+    # Said once per change rather than every Assemble: it is the operator's choice,
+    # not a fault.
+    $said = (@($rclone) | Sort-Object) -join ', '
+    if ($said -ne [string]$script:PnRcloneLogged) {
+        $script:PnRcloneLogged = $said
+        if ($said) {
+            Write-PnLog -Config $Config -Level 'INFO' -Event 'fleet' -Message (
+                "not gathering from $said ([Offload] mode = rclone): each stack's " +
+                "own rclone move empties it.")
+        }
+    }
+
     return [PSCustomObject]@{
         Ok        = $Ok
         Present   = @($present)
         Departed  = @($departed)
         Disabled  = @($disabled)
+        Rclone    = @($rclone)
         Sources   = @($sources)
         FromCache = $FromCache
         Error     = $FailureReason

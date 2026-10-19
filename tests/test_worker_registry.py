@@ -36,7 +36,7 @@ class MigrationTest(_DBFixture):
                 "PRAGMA table_info(download_workers)").fetchall()}
         self.assertEqual(
             cols,
-            # m037's six, m039's four, m046's five. Deliberately still an EXHAUSTIVE
+            # m037's six, m039's four, m046's five, m051's one. Deliberately still an EXHAUSTIVE
             # equality rather than a subset check: this test's whole job is to
             # notice a column arriving or leaving, and relaxing it to
             # assertLessEqual on the day m039 was written would have retired
@@ -45,7 +45,7 @@ class MigrationTest(_DBFixture):
              "first_seen", "last_seen",
              "instance_id", "departed_at", "host_key", "last_checkin",
              "overflow_host", "overflow_port", "overflow_user",
-             "overflow_path", "overflow_host_key"},
+             "overflow_path", "overflow_host_key", "offload_mode"},
         )
 
     def test_the_migration_is_idempotent(self):

@@ -1,4 +1,4 @@
-<#
+﻿<#
     PN reads the fleet from Seekr. Design D11/D12/D14/D17.
 
     PN holds NO per-stack configuration: every source is built from the registry,
@@ -147,6 +147,54 @@ Describe 'Get-PnFleet' {
             # draining it is the whole of D14 -- and only Task 14 decides
             # whether to visit it.
             @($fleet.Sources).Count | Should -Be 2
+        }
+    }
+
+    It 'does not gather from a stack in offload mode rclone, and says so once' {
+        # [Offload] mode = rclone: the stack's own rclone move empties it, and
+        # the operator wants PN to leave it alone. A row with no offload_mode
+        # comes from a Seekr older than the column and is gathered as before.
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $script:PnRcloneLogged = $null
+            $script:lines = New-Object System.Collections.ArrayList
+            Mock Write-PnLog { [void]$script:lines.Add($Message) }
+            Mock Invoke-RestMethod {
+                @{ workers = @(
+                    @{ name = 'stack1'; base_url = 'http://100.64.10.12:8265'
+                       host_key = 'hk'; enabled = 1; departed_at = $null
+                       offload_mode = 'rclone' }
+                    @{ name = 'stack2'; base_url = 'http://100.64.10.13:8265'
+                       host_key = 'hk'; enabled = 1; departed_at = $null
+                       offload_mode = 'pn' }
+                    @{ name = 'stack3'; base_url = 'http://100.64.10.14:8265'
+                       host_key = 'hk'; enabled = 1; departed_at = $null }
+                ) } }
+            $fleet = Get-PnFleet -Config $c
+            Get-PnFleet -Config $c | Out-Null
+            @($fleet.Sources | ForEach-Object { $_.Name }) | Should -Be @('stack2', 'stack3')
+            $fleet.Present | Should -Not -Contain 'stack1'
+            $fleet.Rclone | Should -Be @('stack1')
+            @($script:lines | Where-Object { $_ -match 'stack1' }).Count | Should -Be 1
+        }
+    }
+
+    It 'does not drain a departed stack in offload mode rclone' {
+        # Departed rows are drained, then retired. One in mode = rclone has its
+        # own offload, so it is not on the drain list either.
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $script:PnRcloneLogged = $null
+            Mock Write-PnLog {}
+            Mock Invoke-RestMethod {
+                @{ workers = @(
+                    @{ name = 'stack1'; base_url = 'http://100.64.10.12:8265'
+                       host_key = 'hk'; enabled = 1
+                       departed_at = '2026-10-19T10:00:00Z'; offload_mode = 'rclone' }
+                ) } }
+            $fleet = Get-PnFleet -Config $c
+            $fleet.Departed | Should -Not -Contain 'stack1'
+            @($fleet.Sources).Count | Should -Be 0
         }
     }
 

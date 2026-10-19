@@ -4,8 +4,9 @@ empty processed_dir onto an SFTP storage box with one `rclone move`.
 
 The alternative to offload.py's PN overflow box, for a box that only speaks SFTP
 (a chroot, no shell) and that no PN pipeline gathers from. No helper on the box,
-no claims or receipts there, nothing declared to Seekr. The operator processes
-what lands on the box by hand.
+no claims or receipts there, no box declared to Seekr. Check-in sends the mode,
+so PN does not gather from this stack either. The operator processes what lands
+on the box by hand.
 
 THE CLAIM IS A RENAME, under _beets_lock: every top-level entry of processed_dir
 is renamed into processed_dir/.pn-rclone/<batch>/ before rclone starts, so a
@@ -54,6 +55,8 @@ _last_failed = [False]
 _invalid_logged = [""]
 # Whether "the box is below remote_min_free_gb" has been logged for this spell.
 _full_logged = [False]
+# Whether processed_dir/.pn-claim has been looked at by this process.
+_pn_claims_checked = [False]
 _stop = threading.Event()
 
 
@@ -67,6 +70,7 @@ def reset():
     _last_failed[0] = False
     _invalid_logged[0] = ""
     _full_logged[0] = False
+    _pn_claims_checked[0] = False
     _stop.clear()
 
 
@@ -703,6 +707,7 @@ def service(now=None):
     """Start a move if one is due. Non-blocking; never raises."""
     global _worker, _last_run_at
     try:
+        _report_pn_claims()
         if not soularr.offload_sftp_host:
             _report_stranded()
             return False
@@ -777,6 +782,43 @@ def _report_stranded():
         _invalid_logged[0] = problem
         logger.error("offload is OFF: %s", problem)
     offload._set_status(state="invalid", detail=problem)
+
+
+def _report_pn_claims():
+    """Once per process: albums a PN pipeline claimed on this stack before it
+    switched to mode = rclone. PN does not gather from a stack in this mode
+    (Seekr lists its offload_mode), and the move never touches a dot-folder, so
+    without a word they would sit in .pn-claim for good. Only said: PN may be
+    pulling one right now, and PN's own release logic belongs to PN."""
+    if _pn_claims_checked[0] or not soularr.processed_dir:
+        return
+    _pn_claims_checked[0] = True
+    root = os.path.join(soularr.processed_dir, ".pn-claim")
+    albums = 0
+    try:
+        for pipeline in os.scandir(root):
+            if not pipeline.is_dir(follow_symlinks=False):
+                continue
+            for batch in os.scandir(pipeline.path):
+                if not batch.is_dir(follow_symlinks=False):
+                    continue
+                # a0, a1...: one album each. .committed holds what PN has
+                # already pulled, and PN deletes that itself.
+                albums += sum(1 for slot in os.scandir(batch.path)
+                              if re.fullmatch(r"a\d+", slot.name)
+                              and slot.is_dir(follow_symlinks=False))
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        logger.warning("offload: could not look in %s: %s", root, exc)
+        return
+    if albums:
+        logger.warning(
+            "offload: %d album(s) a PN pipeline claimed before this stack switched to "
+            "[Offload] mode = rclone are still in %s. PN does not gather from a stack "
+            "in this mode, and this offload does not move them. Each a<N> folder there "
+            "is one album; move it back to the path in its a<N>.rel file, under "
+            "processed_dir, and the next move takes it.", albums, root)
 
 
 def join(timeout=None):
