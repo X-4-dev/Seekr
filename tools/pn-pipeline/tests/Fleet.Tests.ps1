@@ -1,4 +1,4 @@
-﻿<#
+<#
     PN reads the fleet from Seekr. Design D11/D12/D14/D17.
 
     PN holds NO per-stack configuration: every source is built from the registry,

@@ -1206,3 +1206,27 @@ def test_pn_claims_never_move_with_the_offload(stack):
     _run()
     assert _arrived(stack) == ["Artist B/Album 2/01.mp3"]
     assert (claimed / "01.flac").exists()
+
+
+def test_pn_claims_are_not_reported_under_an_unknown_mode(s, stack, caplog, monkeypatch):
+    # An unknown mode is declared to Seekr as pn, so PN still gathers from this
+    # stack: its claims are live, and moving one back would race PN's pull.
+    monkeypatch.setattr(s, "offload_mode", "rclon")
+    _pn_claimed(stack, "Artist A/Album 1")
+    with caplog.at_level("WARNING", logger="soularr"):
+        _run()
+    assert _pn_claim_warnings(caplog) == []
+
+
+def test_pn_claims_are_counted_once_the_checkin_is_answered(s, stack, caplog, monkeypatch):
+    # Before that, Seekr still lists this stack as pn and PN may claim more.
+    joined = [False]
+    monkeypatch.setattr(s.registration, "has_joined", lambda: joined[0])
+    _pn_claimed(stack, "Artist A/Album 1")
+    with caplog.at_level("WARNING", logger="soularr"):
+        _run(now=1000)
+        assert _pn_claim_warnings(caplog) == []
+        joined[0] = True
+        _run(now=5000)
+    [warning] = _pn_claim_warnings(caplog)
+    assert "1 album(s)" in warning.getMessage()

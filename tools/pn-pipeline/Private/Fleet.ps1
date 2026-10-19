@@ -33,7 +33,7 @@ function Get-PnFleet {
         it describes is the control.json hazard this codebase has already been
         bitten by.
 
-        Returns Ok / Present / Departed / Disabled / Sources / FromCache / Error.
+        Returns Ok / Present / Departed / Disabled / Rclone / Sources / FromCache / Error.
         `Ok` is $false on any tick the registry could not be read, and nothing
         downstream may conclude anything about membership on such a tick.
     #>
@@ -97,7 +97,7 @@ function Get-PnFleet {
                 -Message ("could not read the fleet from Seekr ($err) and " +
                           "there is no cache. No sources this tick.")
             return [PSCustomObject]@{ Ok = $false; Present = @()
-                                      Departed = @(); Disabled = @(); Sources = @()
+                                      Departed = @(); Disabled = @(); Rclone = @(); Sources = @()
                                       FromCache = $false; Error = $err }
         }
         return (New-PnFleetResult -Config $Config -Workers $workers `

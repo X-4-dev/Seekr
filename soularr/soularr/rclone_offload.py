@@ -789,26 +789,26 @@ def _report_pn_claims():
     switched to mode = rclone. PN does not gather from a stack in this mode
     (Seekr lists its offload_mode), and the move never touches a dot-folder, so
     without a word they would sit in .pn-claim for good. Only said: PN may be
-    pulling one right now, and PN's own release logic belongs to PN."""
-    if _pn_claims_checked[0] or not soularr.processed_dir:
+    pulling one right now, and PN's own release logic belongs to PN.
+
+    ONLY IN mode = rclone: an unknown mode is declared to Seekr as pn, so PN
+    still gathers from the stack and every claim there is live. And only once
+    the check-in has been answered, so Seekr already lists this stack as
+    rclone when the count is taken."""
+    if (_pn_claims_checked[0] or not soularr.processed_dir
+            or soularr.offload_mode != "rclone"
+            or not soularr.registration.has_joined()):
         return
     _pn_claims_checked[0] = True
     root = os.path.join(soularr.processed_dir, ".pn-claim")
     albums = 0
     try:
-        for pipeline in os.scandir(root):
-            if not pipeline.is_dir(follow_symlinks=False):
-                continue
-            for batch in os.scandir(pipeline.path):
-                if not batch.is_dir(follow_symlinks=False):
-                    continue
+        for pipeline in _subdirs(root):
+            for batch in _subdirs(pipeline.path):
                 # a0, a1...: one album each. .committed holds what PN has
                 # already pulled, and PN deletes that itself.
-                albums += sum(1 for slot in os.scandir(batch.path)
-                              if re.fullmatch(r"a\d+", slot.name)
-                              and slot.is_dir(follow_symlinks=False))
-    except FileNotFoundError:
-        return
+                albums += sum(1 for slot in _subdirs(batch.path)
+                              if re.fullmatch(r"a\d+", slot.name))
     except OSError as exc:
         logger.warning("offload: could not look in %s: %s", root, exc)
         return
@@ -819,6 +819,17 @@ def _report_pn_claims():
             "in this mode, and this offload does not move them. Each a<N> folder there "
             "is one album; move it back to the path in its a<N>.rel file, under "
             "processed_dir, and the next move takes it.", albums, root)
+
+
+def _subdirs(path):
+    """The directories directly under `path`, symlinks excluded; none when it
+    is gone. PN removes a finished batch while this looks, and that one
+    vanishing must not cost the count of the rest."""
+    try:
+        with os.scandir(path) as entries:
+            return [e for e in entries if e.is_dir(follow_symlinks=False)]
+    except FileNotFoundError:
+        return []
 
 
 def join(timeout=None):

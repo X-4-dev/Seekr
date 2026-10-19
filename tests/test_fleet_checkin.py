@@ -1099,9 +1099,6 @@ class TestCheckinOverflowEndpoint(_APIFixture):
         self.assertNotIn("warning", r.json())
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class TestM051(unittest.TestCase):
     def test_m051_adds_offload_mode_defaulting_to_pn(self):
@@ -1165,3 +1162,7 @@ class TestCheckinOffloadModeEndpoint(_APIFixture):
 
     def test_an_unknown_mode_is_422(self):
         self.assertEqual(self._checkin("rsync").status_code, 422)
+
+
+if __name__ == "__main__":
+    unittest.main()
