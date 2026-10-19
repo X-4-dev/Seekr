@@ -1420,16 +1420,17 @@ path = /upload/downloader2
   name Windows cannot hold (`< > : " \ | ? *`, a trailing dot or space, `CON`, `NUL`, …) or a
   path too long. "Too long" is measured in UTF-8 **bytes** of the SFTP path, about 260, not in
   characters: a Japanese character is 3 bytes, so a 135-character path was refused at 263
-  bytes. A path past Windows' own 260-character limit, which also counts the box's chroot
-  folder, comes back as the catch-all `SSH_FX_FAILURE` instead (a 249-character path was
-  refused). Because that code can mean anything, it only counts on a path of at least 200
-  characters. Either code counts only when rclone failed to *create* the file or a folder
-  above it, never for a failed write. Soularr then renames on the stack and tries the batch
+  bytes. A slightly shorter path, presumably because the box's own chroot folder counts
+  too, comes back as the catch-all `SSH_FX_FAILURE` instead: a 249-character and a
+  119-character path were refused, both 251 bytes. Because that code can mean anything, it
+  only counts on a path of at least 200 bytes. Either code counts only when rclone failed
+  to *create* the file or a folder above it, never for a failed write. Soularr then renames on the stack and tries the batch
   again at once, one step per round:
   1. every name Windows cannot hold is made Windows-safe (each bad character becomes `_`,
      trailing dots and spaces go);
-  2. a long file name is cut to 40 characters plus its extension;
-  3. the longest folder over 40 characters that the box does not have yet is cut to 40.
+  2. a long file name is cut to 40 bytes plus its extension (40 Latin characters, 13
+     Japanese ones);
+  3. the longest folder over 40 bytes that the box does not have yet is cut to 40.
      Only one the box does not have: if it is there, some of the album already is, and
      renaming it would split the album across two folders. A folder rclone could not create
      is never on the box, so a too-long album folder is always fixed;

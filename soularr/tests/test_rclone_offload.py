@@ -30,9 +30,9 @@ class FakeRclone:
         self.refuse = refuse
         # The longest SFTP path, in UTF-8 bytes, the box will create.
         self.max_path_bytes = 10 ** 6
-        # The longest SFTP path in characters (Windows' MAX_PATH less the box's
-        # chroot folder); past it the box answers the catch-all SSH_FX_FAILURE.
-        self.max_path_chars = 10 ** 6
+        # Past this many UTF-8 bytes of SFTP path (a lower limit, which counts the
+        # box's chroot folder too) the box answers the catch-all SSH_FX_FAILURE.
+        self.failure_path_bytes = 10 ** 6
         self.calls = []
         self.lookups = []
         self.lookup_rc = None       # force lsjson's exit code (None: look at the box)
@@ -92,7 +92,7 @@ class FakeRclone:
                                     f'Put mkParentDir failed: mkdir "{folder}" failed: '
                                     f'sftp: "Failure" (SSH_FX_FAILURE)'))
                     continue
-                if len(remote) > self.max_path_chars:
+                if len(remote.encode("utf-8")) > self.failure_path_bytes:
                     # As real rclone does: Put made the folder, then the box
                     # refused the file in it.
                     os.makedirs(os.path.join(target, os.path.dirname(rel)), exist_ok=True)
@@ -450,8 +450,8 @@ def test_a_name_too_long_for_the_box_is_shortened(stack):
     stack.rclone.refuse = _windows_box(max_len=60)
     _run()
     [arrived] = _arrived(stack)
-    stem = os.path.splitext(long_name)[0][:rclone_offload.SHORT_STEM]
-    assert arrived == f"Artist A/Album 1/{stem}.mp3"
+    # Cut to SHORT_STEM UTF-8 bytes: 13 characters of 3 bytes each.
+    assert arrived == "Artist A/Album 1/07 人にやさしく〜ダンス・ミ.mp3"
     assert _status()["state"] == "idle"
 
 
@@ -466,8 +466,8 @@ def test_the_blue_hearts_medley_that_stuck_downloader2(stack):
     _bad_name(stack, album, medley)
     stack.rclone.max_path_bytes = 260
     _run()
-    # Cut to 40 characters, then the trailing space dropped (Windows refuses it).
-    shortened = "14 メドレー：未来は僕等の手の中〜爆弾が落っこちる時〜ロクデナシ〜NO NO.mp3"
+    # Cut to 40 UTF-8 bytes: "14 " and 12 characters of 3 bytes.
+    shortened = "14 メドレー：未来は僕等の手.mp3"
     assert _arrived(stack) == [f"{album}/13 TRAIN-TRAIN.mp3", f"{album}/{shortened}"]
     assert len(f"/upload/downloader2/{album}/{shortened}".encode()) <= 260
     assert _status()["state"] == "idle"
@@ -485,17 +485,44 @@ def test_the_hong_kong_express_track_past_max_path_is_shortened(stack):
     # chroot folder too, which this stack cannot see.
     _bad_name(stack, _HKE_ALBUM, "01 Short.flac")
     _bad_name(stack, _HKE_ALBUM, _HKE_TRACK)
-    stack.rclone.max_path_chars = 240
+    stack.rclone.failure_path_bytes = 240
     _run()
     shortened = _HKE_TRACK[:rclone_offload.SHORT_STEM].rstrip(" .") + ".flac"
     assert _arrived(stack) == [f"{_HKE_ALBUM}/01 Short.flac", f"{_HKE_ALBUM}/{shortened}"]
     assert _status()["state"] == "idle"
 
 
+_IOSYS_ALBUM = "IOSYS/チルノのパーフェクトさんすう教室 ⑨周年記念コンピレーションアルバム 東方氷雪大感謝"
+_IOSYS_TRACK = "12 チルノのパーフェクトさんすう教室 オリジナルバージョン (instrumental).flac"
+
+
+def test_the_iosys_track_past_the_byte_limit_is_shortened(stack):
+    # Prod, 2026-10-19: only 119 characters as an SFTP path but 251 UTF-8
+    # bytes -- exactly the Hong Kong Express track's bytes -- and the box
+    # answered SSH_FX_FAILURE. Its limit is in bytes, not characters. The
+    # album's first track is on the box, so its folder cannot be cut.
+    _bad_name(stack, _IOSYS_ALBUM, "01 Short.flac")
+    _bad_name(stack, _IOSYS_ALBUM, _IOSYS_TRACK)
+    stack.rclone.max_path_bytes = 260
+    stack.rclone.failure_path_bytes = 240
+    _run()
+    shortened = "12 チルノのパーフェクトさん.flac"  # the stem cut to SHORT_STEM bytes
+    assert _arrived(stack) == [f"{_IOSYS_ALBUM}/01 Short.flac", f"{_IOSYS_ALBUM}/{shortened}"]
+    assert _status()["state"] == "idle"
+    assert len(stack.rclone.calls) == 2         # the cut was enough at once
+
+
+def test_a_cut_keeps_whole_characters_and_drops_a_trailing_space():
+    assert rclone_offload._cut("ab" + "あ" * 20) == "ab" + "あ" * 12      # 38 bytes
+    assert rclone_offload._cut("a" * 39 + "あ") == "a" * 39              # not half of it
+    assert rclone_offload._cut("x" * 39 + " yz") == "x" * 39
+    assert rclone_offload._cut("short") == "short"
+
+
 def test_a_failure_on_a_short_path_renames_nothing(stack):
     # SSH_FX_FAILURE is the catch-all: on a path this short it is not the name.
     _bad_name(stack, "Artist A/Album 1", "01 Song.flac")
-    stack.rclone.max_path_chars = 10
+    stack.rclone.failure_path_bytes = 10
     _run()
     assert len(stack.rclone.calls) == 1
     assert _status()["state"] == "stuck"
@@ -540,7 +567,7 @@ def test_a_folder_already_on_the_box_is_never_renamed(stack):
     _bad_name(stack, album, "1.flac")
     _bad_name(stack, album, "02 A Longer Name.flac")
     # Room for "02 <hash>.flac" (16 characters) where "1.flac" is, not more.
-    stack.rclone.max_path_chars = len(f"/upload/downloader2/{album}/1.flac") + 10
+    stack.rclone.failure_path_bytes = len(f"/upload/downloader2/{album}/1.flac") + 10
     _run()
     arrived = _arrived(stack)
     assert len(arrived) == 2
@@ -554,7 +581,7 @@ def test_an_album_folder_left_empty_on_the_box_is_shortened(stack):
     album = "Artist A/" + "B" * 180         # past LONG_PATH with any file name
     _bad_name(stack, album, "01.flac")
     _bad_name(stack, album, "02.flac")
-    stack.rclone.max_path_chars = len(f"/upload/downloader2/{album}")
+    stack.rclone.failure_path_bytes = len(f"/upload/downloader2/{album}")
     _run()
     short = "B" * rclone_offload.SHORT_STEM
     assert _arrived(stack) == [f"Artist A/{short}/01.flac", f"Artist A/{short}/02.flac"]

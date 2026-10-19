@@ -186,16 +186,18 @@ def _drop_skipped_links(batch):
 # --------------------------------------------------------------------------- #
 # The box's sftp-server answers SSH_FX_BAD_MESSAGE when it cannot create a path
 # under that name: on Windows (Win32-OpenSSH) EINVAL for a character Windows
-# refuses or a trailing dot or space, ENAMETOOLONG for a path too long. rclone
+# refuses or a trailing dot or space, ENAMETOOLONG for a path past about 260
+# UTF-8 bytes (prod: 263 bytes, only 135 characters). rclone
 # retries it 3 times and fails the batch, and every later run fails it the same
 # way. So a refused file or folder is renamed HERE, on the stack, to a name the
 # box can take, and the batch is tried again at once. Only what the box refused:
 # no name is changed on a guess.
 #
-# A path past Windows' MAX_PATH -- 260 UTF-16 characters, counting the box's
+# A slightly shorter path -- a lower limit, which presumably counts the box's
 # own chroot folder in front of `path` -- comes back as the catch-all
-# SSH_FX_FAILURE instead (prod, 2026-10-18: a 249-character path). That code
-# means anything at all, so it counts only for a path of LONG_PATH characters.
+# SSH_FX_FAILURE instead. Also in BYTES: prod refused a 249-character and a
+# 119-character path with it, both 251 UTF-8 bytes (2026-10-18 and -19). That
+# code means anything at all, so it counts only for a path of LONG_PATH bytes.
 #
 # Either code counts only when rclone failed to CREATE something: the file
 # ("Update Create failed") or a folder above it ("Put mkParentDir failed",
@@ -208,8 +210,9 @@ LONG_PATH = 200
 _WINDOWS_BAD = re.compile(r'[<>:"\\|?*\x00-\x1f]')
 _WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL",
                      *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
-# A refused name with nothing Windows rejects is cut to this many characters
-# (a file keeps its extension), for a path the box found too long.
+# A refused name with nothing Windows rejects is cut to this many UTF-8 bytes
+# (a file keeps its extension), for a path the box found too long: 40 ASCII
+# characters, 13 Japanese ones.
 SHORT_STEM = 40
 # Renaming rounds per batch per run. One step per refused path per round: the
 # Windows-safe names, then the file cut, then each long folder the box does not
@@ -219,10 +222,26 @@ _RENAME_ROUNDS = 5
 _HASHED = re.compile(r"[\d\s._-]*[0-9a-f]{8}")
 
 
-def _sftp_chars(rel):
-    """The length Windows sees, in UTF-16 units, of rel's path on the box."""
-    full = f"{offload.normalise_path(soularr.offload_path)}/{rel}"
-    return len(full.encode("utf-16-le")) // 2
+def _size(name):
+    """name's length in UTF-8 bytes, the unit the box's limits are in."""
+    return len(name.encode("utf-8", "surrogateescape"))
+
+
+def _cut(name):
+    """name cut to at most SHORT_STEM UTF-8 bytes, on a character boundary,
+    without the trailing dots and spaces Windows refuses."""
+    size = 0
+    for i, ch in enumerate(name):
+        size += _size(ch)
+        if size > SHORT_STEM:
+            name = name[:i]
+            break
+    return name.rstrip(" .")
+
+
+def _sftp_bytes(rel):
+    """The length, in UTF-8 bytes, of rel's path on the box."""
+    return _size(f"{offload.normalise_path(soularr.offload_path)}/{rel}")
 
 
 def _refusals(output):
@@ -233,7 +252,7 @@ def _refusals(output):
         if not m:
             continue
         rel, cause, code = m.groups()
-        if code == "SSH_FX_FAILURE" and _sftp_chars(rel) < LONG_PATH:
+        if code == "SSH_FX_FAILURE" and _sftp_bytes(rel) < LONG_PATH:
             continue
         found[rel] = (code, cause == "Put mkParentDir failed")
     return found
@@ -258,8 +277,8 @@ def _shortened(name):
     the stem cut to SHORT_STEM, then its leading track number and a hash. None
     when it already is the hashed form: nothing shorter is left to try."""
     stem, ext = os.path.splitext(name)
-    if len(stem) > SHORT_STEM:
-        return stem[:SHORT_STEM].rstrip(" .") + ext
+    if _size(stem) > SHORT_STEM:
+        return _cut(stem) + ext
     if _HASHED.fullmatch(stem):
         return None
     prefix = re.match(r"[\d\s._-]*", stem).group(0)
@@ -368,13 +387,13 @@ def _plan(parts, folder_failed):
         return unsafe
     last = len(parts) - 1
     stem = os.path.splitext(parts[last])[0]
-    if not folder_failed and len(stem) > SHORT_STEM:
+    if not folder_failed and _size(stem) > SHORT_STEM:
         return [(last, _shortened(parts[last]))]
-    folders = sorted(((len(parts[i].encode("utf-8")), i) for i in range(last)
-                      if len(parts[i]) > SHORT_STEM), reverse=True)
-    for _size, i in folders:
+    folders = sorted(((_size(parts[i]), i) for i in range(last)
+                      if _size(parts[i]) > SHORT_STEM), reverse=True)
+    for _bytes, i in folders:
         if _box_holds_files("/".join(parts[:i + 1])) is False:
-            return [(i, parts[i][:SHORT_STEM].rstrip(" .") or "_")]
+            return [(i, _cut(parts[i]) or "_")]
     if not folder_failed:
         hashed = _shortened(parts[last])
         if hashed:
