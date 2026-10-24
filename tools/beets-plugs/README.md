@@ -839,6 +839,17 @@ docstring):
    write failed, and embedart's `compare_threshold` or `clearart_on_import`
    leave it to embedart, as before. The `fastart:` summary line counts
    "covers written with the tags".
+9. **Discogs images of any shape** (`discogs_min_edge: 150`, and `discogssearch`
+   last in `sources`). Of the 368 albums the 2026-10-24 backfill found no art
+   for, 68 had a Discogs image by release ID that `enforce_ratio` turned away
+   (photos and scans of sleeves, 5-52% off square) and 15 one under 300px; a
+   Discogs search found a fitting release for 42 more. A Discogs image is now
+   made square before fetchart's checks: padded on its own border colour,
+   upscaled first when even its long side is under `minwidth`; a short side
+   under `discogs_min_edge` is refused. A padded image is a last resort: a real
+   cover from any later source (iTunes, Deezer ...) wins over it.
+   Albums get `art_padded` / `art_upscaled` (`beet ls -a art_padded:1`) and
+   `art_match:discogs-search` for the search. Other sources keep the 5% rule.
 
 fetchart itself: `minwidth: 300` (the old `midwidth: 400` was a typo, so no
 minimum applied, and Amazon's 1x1 placeholder for an unknown ASIN would pass),

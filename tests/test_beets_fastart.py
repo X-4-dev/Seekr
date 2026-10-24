@@ -1019,6 +1019,205 @@ def test_discogs_is_unavailable_without_the_discogs_plugin(fa):
     from beets import config
     cls = _custom(fa)["discogs"]
     assert not cls.available(None, config)
+    assert not _custom(fa)["discogssearch"].available(None, config)
+
+
+# --- Discogs images of any shape (2026-10-24) ------------------------------------
+
+def _image(tmp_path, size, colour=(200, 0, 0), name="img.jpg", border=None):
+    from PIL import Image
+    im = Image.new("RGB", size, colour)
+    if border:
+        for x in range(size[0]):
+            for y in (0, size[1] - 1):
+                im.putpixel((x, y), border)
+        for y in range(size[1]):
+            for x in (0, size[0] - 1):
+                im.putpixel((x, y), border)
+    path = tmp_path / name
+    im.save(path)
+    return path
+
+
+def test_a_wide_image_is_padded_to_square_on_its_border_colour(fa, tmp_path):
+    from PIL import Image
+    # PNG: a JPEG would blur the 1px border into the red.
+    path = _image(tmp_path, (600, 450), border=(10, 20, 30), name="wide.png")
+    assert fa.square_image(str(path).encode(), min_edge=300, floor=150) == ((600, 600), True, False)
+    im = Image.open(path).convert("RGB")
+    assert im.size == (600, 600)
+    pad = im.getpixel((300, 5))  # above the original, in the padding
+    assert all(abs(a - b) <= 12 for a, b in zip(pad, (10, 20, 30)))
+    assert im.getpixel((300, 300))[0] > 150  # the original, centred
+
+
+def test_a_small_image_is_upscaled_to_the_minimum_then_padded(fa, tmp_path):
+    from PIL import Image
+    # The square is the long side once padded: that is what must reach 300.
+    path = _image(tmp_path, (200, 250), name="small.png")
+    assert fa.square_image(str(path).encode(), min_edge=300, floor=150) == ((300, 300), True, True)
+    assert Image.open(path).size == (300, 300)
+    square = _image(tmp_path, (240, 240), name="sq.jpg")
+    assert fa.square_image(str(square).encode(), min_edge=300, floor=150) == ((300, 300), False, True)
+    # Phuture's 563x270 label photo: padding alone makes 563x563, no resampling.
+    wide = _image(tmp_path, (563, 270), name="wide.jpg")
+    assert fa.square_image(str(wide).encode(), min_edge=300, floor=150) == ((563, 563), True, False)
+
+
+def test_an_image_under_the_floor_or_unreadable_is_refused(fa, tmp_path):
+    tiny = _image(tmp_path, (140, 140))
+    assert fa.square_image(str(tiny).encode(), min_edge=300, floor=150) is None
+    junk = tmp_path / "junk.jpg"
+    junk.write_bytes(b"not an image")
+    assert fa.square_image(str(junk).encode(), min_edge=300, floor=150) is None
+
+
+def _plugin_checks(**over):
+    # The fetchart settings the music server runs with (minwidth 300, 5%).
+    checks = dict(minwidth=300, enforce_ratio=True, margin_px=0, margin_percent=0.05,
+                  maxwidth=1200, max_filesize=0, deinterlace=False, cover_format=None)
+    checks.update(over)
+    return SimpleNamespace(**checks)
+
+
+def test_a_discogs_candidate_passes_fetchart_s_checks_after_shaping(fa, tmp_path):
+    from beets import logging
+    from beetsplug import fetchart
+    plugin = _plugin_checks()
+    wide = _image(tmp_path, (600, 450))
+    plain = fetchart.Candidate(logging.getLogger("beets"), "itunes", path=str(wide).encode())
+    assert plain.validate(plugin) == fetchart.ImageAction.BAD  # other sources: unchanged
+
+    cls = fa.shaped_candidate_class(fetchart, floor=150)
+    shaped = cls(logging.getLogger("beets"), "discogs", path=str(wide).encode())
+    assert shaped.validate(plugin) == fetchart.ImageAction.EXACT
+    assert shaped.size == (600, 600) and shaped._fastart_padded and not shaped._fastart_upscaled
+    # A second validate (fetchart's resize loop) does not shape it again.
+    assert shaped.validate(plugin) == fetchart.ImageAction.EXACT
+
+    tiny = cls(logging.getLogger("beets"), "discogs",
+               path=str(_image(tmp_path, (120, 90), name="t.jpg")).encode())
+    assert tiny.validate(plugin) == fetchart.ImageAction.BAD
+
+
+def test_both_discogs_sources_yield_shaped_candidates(fa, monkeypatch):
+    import discogs_client
+
+    class FakeRelease:
+        def __init__(self, client, data):
+            self.images = [{"type": "primary", "uri": "http://d/front.jpg"}]
+
+    monkeypatch.setattr(discogs_client, "Release", FakeRelease)
+    source = _instance(fa, _custom(fa, discogs=lambda: "client")["discogs"])
+    album = _album()
+    album.get = lambda key, default=None: "478237" if key == "discogs_album_id" else default
+    (candidate,) = source.get(album, None, None)
+    assert getattr(candidate, "_fastart_shapes", False)
+
+
+class _DiscogsResult:
+    def __init__(self, rid, title):
+        self.id = rid
+        self.data = {"title": title}
+
+
+class _DiscogsClient:
+    def __init__(self, results):
+        self.results = results
+        self.searches = []
+
+    def search(self, **fields):
+        self.searches.append(fields)
+        return SimpleNamespace(page=lambda n: list(self.results))
+
+
+def _fake_releases(monkeypatch, releases):
+    import discogs_client
+    fetched = []
+
+    class FakeRelease:
+        def __init__(self, client, data):
+            fetched.append(data["id"])
+            rel = releases[data["id"]]
+            self.id = data["id"]
+            self.title = rel["title"]
+            self.images = rel.get("images", [{"type": "primary", "uri": f"http://d/{data['id']}.jpg"}])
+            self.data = {"tracklist": [{"type_": "track"}] * rel["tracks"] +
+                         [{"type_": "heading"}]}
+
+    monkeypatch.setattr(discogs_client, "Release", FakeRelease)
+    return fetched
+
+
+def test_discogs_search_takes_the_release_that_is_this_album(fa, monkeypatch):
+    client = _DiscogsClient([
+        _DiscogsResult(1, "Other Artist - The Album"),     # wrong artist: never fetched
+        _DiscogsResult(2, "Artist (2) - The Album"),       # Discogs' "(2)": 4 tracks, no fit
+        _DiscogsResult(3, "Artist - The Album (Deluxe)"),  # the album, 10 tracks
+    ])
+    fetched = _fake_releases(monkeypatch, {2: {"title": "The Album", "tracks": 4},
+                                           3: {"title": "The Album (Deluxe)", "tracks": 10}})
+    source = _instance(fa, _custom(fa, discogs=lambda: client)["discogssearch"])
+    album = _album()
+    album.get = lambda key, default=None: default
+    urls = [c.url for c in source.get(album, None, None)]
+    assert urls == ["http://d/3.jpg"]
+    assert sorted(fetched) == [2, 3]
+    assert client.searches == [{"type": "release", "artist": "Artist", "release_title": "The Album"}]
+
+
+def test_discogs_search_skips_an_album_with_a_release_id_or_no_fit(fa, monkeypatch):
+    client = _DiscogsClient([_DiscogsResult(2, "Artist - The Album")])
+    _fake_releases(monkeypatch, {2: {"title": "The Album", "tracks": 3}})
+    source = _instance(fa, _custom(fa, discogs=lambda: client)["discogssearch"])
+    linked = _album()
+    linked.get = lambda key, default=None: "99" if key == "discogs_albumid" else default
+    assert list(source.get(linked, None, None)) == []
+    assert client.searches == []  # the ID source covers it
+    unlinked = _album()
+    unlinked.get = lambda key, default=None: default
+    assert list(source.get(unlinked, None, None)) == []  # 3 tracks against 10
+
+
+def test_discogs_search_survives_a_failing_client(fa):
+    class Broken:
+        def search(self, **fields):
+            raise RuntimeError("429")
+
+    source = _instance(fa, _custom(fa, discogs=lambda: Broken())["discogssearch"])
+    album = _album()
+    album.get = lambda key, default=None: default
+    assert list(source.get(album, None, None)) == []
+
+
+def test_record_art_stores_the_match_and_how_the_cover_was_shaped(fa):
+    album = {}
+    candidate = SimpleNamespace(source_name="discogssearch", match=None,
+                                _fastart_padded=True, _fastart_upscaled=False)
+    fa.record_art(album, candidate)
+    assert album == {"art_match": "discogs-search", "art_padded": 1}
+    plain = {}
+    fa.record_art(plain, SimpleNamespace(source_name="deezer", match=None))
+    assert plain == {"art_match": "deezer-validated"}
+    # A new cover from elsewhere clears the old one's shaping flags.
+    fa.record_art(album, SimpleNamespace(source_name="deezer", match=None))
+    assert album == {"art_match": "deezer-validated"}
+
+
+def test_a_shaped_webp_stays_webp(fa, tmp_path):
+    from PIL import Image
+    path = tmp_path / "wide.webp"
+    Image.new("RGB", (600, 450), (200, 0, 0)).save(path, format="WEBP")
+    assert fa.square_image(str(path).encode(), min_edge=300, floor=150)[0] == (600, 600)
+    with Image.open(path) as im:
+        assert im.format == "WEBP"
+
+
+def test_discogs_track_count_includes_index_sub_tracks(fa):
+    release = SimpleNamespace(data={"tracklist": [
+        {"type_": "track"}, {"type_": "heading"},
+        {"type_": "index", "sub_tracks": [{"type_": "track"}] * 3}]})
+    assert fa._discogs_tracks(release) == 4
 
 
 def test_deezer_search_is_validated(fa, monkeypatch):
@@ -1245,6 +1444,24 @@ def test_without_prefer_width_the_first_fitting_cover_wins(fa):
     first, second = _SizedSource([(600, 600)]), _SizedSource([(1200, 1200)])
     fetchart = SimpleNamespace(sources=[first, second])
     assert fa.best_art(fetchart, None, None, prefer_width=0).size == (600, 600)
+
+
+class _PaddedSource(_SizedSource):
+    def get(self, album, plugin, paths):
+        for candidate in super().get(album, plugin, paths):
+            candidate._fastart_padded = True
+            yield candidate
+
+
+def test_a_padded_discogs_image_is_only_held_and_a_real_cover_replaces_it(fa):
+    padded, real = _PaddedSource([(1200, 1200)]), _SizedSource([(600, 600)])
+    fetchart = SimpleNamespace(sources=[padded, real])
+    got = fa.best_art(fetchart, None, None, prefer_width=1000)
+    assert got.size == (600, 600) and not getattr(got, "_fastart_padded", False)
+    assert padded.cleaned == [(1200, 1200)]
+    alone = _PaddedSource([(1200, 1200)])
+    got = fa.best_art(SimpleNamespace(sources=[alone]), None, None, prefer_width=1000)
+    assert got._fastart_padded  # nothing else: the padded one is used
 
 
 # --- a small embedded cover asks the sources for a bigger one ----------------------

@@ -111,6 +111,22 @@ its original download behind in beets' temp dir.
    failed, or an embedart setting this doesn't mirror (`compare_threshold`,
    `clearart_on_import`) leaves it to embedart, as before.
 
+9. Discogs images of any shape (`discogs_min_edge`). Discogs often has the only
+   image of an obscure release, but as a photo or scan of the sleeve: of 368
+   albums no source had art for (2026-10-24 backfill), 68 had a Discogs image by
+   release ID that fetchart turned away as not square (5-52% off) and 15 as
+   under 300px. A Discogs image, by release ID or from `discogssearch` (a
+   release search checked by name, then by the release's own track count; for
+   albums without a release ID; up to four Discogs requests, so it goes last),
+   is made square before fetchart's checks: padded to square on its own border
+   colour, after upscaling it (Lanczos) when even its long side is under
+   fetchart's `minwidth`. A short side under `discogs_min_edge` is refused. A
+   shaped image is only held, whatever `prefer_width`: a real cover from any
+   later source wins over it. The album
+   gets `art_padded` / `art_upscaled`; `art_match` is discogs-id or
+   discogs-search. Every other source keeps `enforce_ratio`: there an odd shape
+   is a back cover or a gatefold.
+
 With beettiming loaded, each album gets an `art` span `fetch` (on the pool
 thread: which source won, how) and `wait` (how long the file stage waited for the
 art). If `wait` stays near zero, art no longer holds up the import.
@@ -134,6 +150,7 @@ Config (all optional):
         host_failures: 3        # failed requests in a row before a host is skipped
         host_cooldown: 300      # seconds it is skipped for
         embed_at_write: yes     # see 8.
+        discogs_min_edge: 150   # see 9.
 
 Needs discogspacer.py in the same pluginpath when `itunes_proxy` is set (it
 need not be in `plugins:`).
@@ -750,8 +767,110 @@ def _flex_int(album, *names):
     return None
 
 
+def _border_colour(img):
+    """The average colour of `img`'s outermost pixels (every 4th): what padding it
+    to square is filled with, so the bars continue the sleeve's own edge."""
+    w, h = img.size
+    edge = ([img.getpixel((x, y)) for x in range(0, w, 4) for y in (0, h - 1)]
+            + [img.getpixel((x, y)) for y in range(0, h, 4) for x in (0, w - 1)])
+    return tuple(sum(p[i] for p in edge) // len(edge) for i in range(3))
+
+
+def square_image(path, min_edge, floor):
+    """Make the image file at `path` square, in place: one whose long side is
+    under `min_edge` is first upscaled until it reaches it (Lanczos, proportions
+    kept), then the image is padded to square on its border colour. Returns
+    (size, padded, upscaled), or None when the short side is under `floor` or
+    the file can't be read or written (it is refused)."""
+    from beets import util
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(util.syspath(path)) as im:
+            fmt = im.format
+            # The saved copy has no EXIF: a photo's orientation goes into the pixels.
+            img = ImageOps.exif_transpose(im).convert("RGB")
+    except Exception:
+        return None
+    w, h = img.size
+    if min(w, h) < floor:
+        return None
+    padded = upscaled = False
+    # Padded, the square is the long side: only that has to reach `min_edge`.
+    if min_edge and max(w, h) < min_edge:
+        scale = min_edge / max(w, h)
+        img = img.resize((round(w * scale), round(h * scale)), Image.LANCZOS)
+        w, h = img.size
+        upscaled = True
+    if w != h:
+        side = max(w, h)
+        canvas = Image.new("RGB", (side, side), _border_colour(img))
+        canvas.paste(img, ((side - w) // 2, (side - h) // 2))
+        img = canvas
+        padded = True
+    if padded or upscaled:
+        # Kept in its own format: fetchart named the download by it (.png, .webp).
+        try:
+            img.save(util.syspath(path), format=fmt if fmt in ("PNG", "WEBP") else "JPEG",
+                     quality=92)
+        except Exception:
+            return None  # a half-written file: refused, so fetchart moves on
+    return img.size, padded, upscaled
+
+
+def shaped_candidate_class(module, floor=150):
+    """A fetchart Candidate for a Discogs image (exact release, or a checked
+    search): its download is made square (padded, a small one upscaled to
+    fetchart's `minwidth` first) before fetchart's own checks, so those pass
+    whatever shape Discogs has. Discogs serves photos and scans of sleeves,
+    LP shots and die-cut 12"s; for every other source an odd shape still means
+    a back cover or a gatefold, so they keep `enforce_ratio`."""
+    Candidate, ImageAction = module.Candidate, module.ImageAction
+
+    class ShapedCandidate(Candidate):
+        _fastart_shapes = True
+        _fastart_shaped = False
+        _fastart_refused = False
+        _fastart_padded = False
+        _fastart_upscaled = False
+
+        def validate(self, plugin, skip_check_for=None):
+            if self.path and not self._fastart_shaped:
+                self._fastart_shaped = True
+                shaped = square_image(self.path, plugin.minwidth or 0, floor)
+                if shaped is None:
+                    self._fastart_refused = True
+                else:
+                    self.size, self._fastart_padded, self._fastart_upscaled = shaped
+            if self._fastart_refused:
+                self._check = ImageAction.BAD
+                return self._check
+            return super().validate(plugin, skip_check_for)
+
+    return ShapedCandidate
+
+
+def _discogs_name(text):
+    """A Discogs artist name without its disambiguation ("Artist (2)") or the
+    variant-name asterisk."""
+    return re.sub(r"\s*\(\d+\)$", "", (text or "").strip().rstrip("*")).strip()
+
+
+def _discogs_tracks(release):
+    """A Discogs release's track count: an "index" entry (a suite, a medley)
+    counts its sub-tracks, as beets' discogs plugin imports them."""
+    count = 0
+    for t in (release.data or {}).get("tracklist", []):
+        kind = t.get("type_", "track")
+        if kind == "track":
+            count += 1
+        elif kind == "index":
+            count += len(t.get("sub_tracks") or [])
+    return count
+
+
 def custom_sources(module, max_distance, itunes_request=None, countries=("us",),
-                   max_storefronts=1, discogs=None, mb_root=None):
+                   max_storefronts=1, discogs=None, mb_root=None, discogs_floor=150):
     """fastart's own art sources, as fetchart source classes by ID.
 
     - upc: the album's barcode looked up on Deezer (one catalogue, every country)
@@ -764,11 +883,16 @@ def custom_sources(module, max_distance, itunes_request=None, countries=("us",),
     - mbsearch: for an album without a MusicBrainz release group (Deezer or
       Discogs matched it), the mirror is searched for its release group and Cover
       Art Archive asked for that group's front cover.
+    - discogssearch: for an album without a Discogs release ID, a Discogs release
+      search, checked by name and then by the release's own track count. Up to
+      four Discogs requests an album: put it last.
+    Both Discogs sources' images are made square (shaped_candidate_class).
     """
     import requests
 
     Remote = module.RemoteArtSource
     Match = module.MetadataMatch
+    Shaped = shaped_candidate_class(module, discogs_floor)
 
     class Upc(Remote):
         NAME = "Barcode (Deezer, iTunes)"
@@ -830,7 +954,58 @@ def custom_sources(module, max_distance, itunes_request=None, countries=("us",),
                 return
             primary = [i for i in images if i.get("type") == "primary" and i.get("uri")]
             for image in primary[:1]:
-                yield self._candidate(url=image["uri"], match=Match.EXACT)
+                yield Shaped(self._log, self.ID, url=image["uri"], match=Match.EXACT)
+
+    class DiscogsSearch(Remote):
+        NAME = "Discogs (search)"
+        ID = "discogssearch"
+
+        @classmethod
+        def available(cls, log, config):
+            return discogs is not None
+
+        def get(self, album, plugin, paths):
+            if _flex_int(album, "discogs_albumid", "discogs_album_id"):
+                return  # the release-ID source has asked already
+            client = discogs() if discogs else None
+            if not (client and album.albumartist and album.album):
+                return
+            try:
+                from discogs_client import Release
+                results = list(client.search(type="release", artist=album.albumartist,
+                                             release_title=album.album).page(1))[:15]
+
+                def split(result):  # a search result's title: "Artist - Title"
+                    artist, _, title = result.data.get("title", "").partition(" - ")
+                    return _discogs_name(artist), title.strip()
+
+                named = rank_matches(results, album.albumartist, album.album, None,
+                                     max_distance, lambda r: split(r)[0],
+                                     lambda r: split(r)[1], lambda r: None, lambda r: r.id)
+            except Exception as exc:  # discogs_client raises its own HTTP errors
+                self._log.debug("discogssearch: {} - {} failed: {}", album.albumartist,
+                                album.album, exc)
+                return
+            checked = []
+            for _id, result in named[:3]:
+                try:
+                    release = Release(client, {"id": result.id})
+                    primary = [i for i in (release.images or [])
+                               if i.get("type") == "primary" and i.get("uri")]
+                    if primary:
+                        checked.append({"artist": split(result)[0], "title": release.title,
+                                        "tracks": _discogs_tracks(release),
+                                        "uri": primary[0]["uri"]})
+                except Exception as exc:
+                    # A 429 on the second release keeps the first one checked.
+                    self._log.debug("discogssearch: release {} failed: {}", result.id, exc)
+                    break
+            fits = rank_matches(checked, album.albumartist, album.album,
+                                getattr(album, "_fastart_n_items", None), max_distance,
+                                lambda c: c["artist"], lambda c: c["title"],
+                                lambda c: c["tracks"], lambda c: c["uri"])
+            for url, _ in fits[:1]:
+                yield Shaped(self._log, self.ID, url=url, match=Match.EXACT)
 
     class Deezer(Remote):
         NAME = "Deezer (search)"
@@ -885,7 +1060,7 @@ def custom_sources(module, max_distance, itunes_request=None, countries=("us",),
             for url, _ in ranked[:2]:
                 yield self._candidate(url=url, match=Match.FALLBACK)
 
-    return {cls.ID: cls for cls in (Upc, Discogs, Deezer, MBSearch)}
+    return {cls.ID: cls for cls in (Upc, Discogs, Deezer, MBSearch, DiscogsSearch)}
 
 
 def build_sources(fetchart, module, spec, custom):
@@ -953,6 +1128,18 @@ def embedded_candidate(plugin, items):
     return candidate
 
 
+def record_art(album, candidate):
+    """Note on `album` how its cover was found (`art_match`), and, for a Discogs
+    image made square, that it was padded (`art_padded`) or upscaled
+    (`art_upscaled`): `beet ls -a art_padded:1` lists them."""
+    album["art_match"] = art_match(candidate)
+    for flag in ("padded", "upscaled"):
+        if getattr(candidate, f"_fastart_{flag}", False):
+            album[f"art_{flag}"] = 1
+        elif f"art_{flag}" in album:
+            del album[f"art_{flag}"]  # a new cover: the old one's shaping is gone
+
+
 def art_match(candidate):
     """How `candidate` was found, for the album's `art_match` field."""
     from beetsplug.fetchart import MetadataMatch
@@ -963,7 +1150,8 @@ def art_match(candidate):
     return {"embedded": "embedded", "itunes": "itunes-validated",
             "lastfm": "lastfm-validated", "spotify": "spotify-id",
             "cover_art_url": "matched-source", "upc": "barcode",
-            "discogs": "discogs-id", "deezer": "deezer-validated",
+            "discogs": "discogs-id", "discogssearch": "discogs-search",
+            "deezer": "deezer-validated",
             "mbsearch": "mb-search", "amazon": "amazon-asin",
             "fanarttv": "fanart-release-group",
             "wikipedia": "wikipedia"}.get(source, source)
@@ -1053,7 +1241,7 @@ class Candidates(dict):
             mark_reembed(task.album, value)
             if self._validated:
                 # Stored by fetchart's _set_art, which stores the album.
-                task.album["art_match"] = art_match(value)
+                record_art(task.album, value)
         return value
 
     def __contains__(self, task):
@@ -1216,7 +1404,7 @@ class Overlap:
                 album, future = pending.popleft()
                 candidate = future.result()
                 if candidate:
-                    album["art_match"] = art_match(candidate)
+                    record_art(album, candidate)
                     mark_reembed(album, candidate)
                     if self.fetchart._set_art(album, candidate):
                         message = colorize("text_success", "found album art")
@@ -1511,6 +1699,12 @@ class _EmbeddedSource:
 _EMBEDDED_SOURCE = _EmbeddedSource()
 
 
+def _shaped(candidate):
+    """Whether `candidate` is a Discogs image fastart padded or upscaled."""
+    return bool(getattr(candidate, "_fastart_padded", False)
+                or getattr(candidate, "_fastart_upscaled", False))
+
+
 def best_art(fetchart, album, paths, local_only=False, prefer_width=0,
              held=None, held_source=None):
     """fetchart's art_for_album, but a fitting cover narrower than
@@ -1532,7 +1726,10 @@ def best_art(fetchart, album, paths, local_only=False, prefer_width=0,
                 if candidate.validate(fetchart) == ImageAction.BAD:
                     source.cleanup(candidate)
                     continue
-                width = min(candidate.size) if candidate.size else None
+                # A padded or upscaled Discogs image's size is the shaping's: it
+                # is only held, so a later source's real cover still wins.
+                width = (min(candidate.size) if candidate.size and not _shaped(candidate)
+                         else None)
                 if not prefer_width or (width and width >= prefer_width):
                     if held is not None:
                         # Dropped before its cleanup: a cleanup that raises must
@@ -1543,6 +1740,9 @@ def best_art(fetchart, album, paths, local_only=False, prefer_width=0,
                     return candidate
                 if held is None:
                     held, held_source = candidate, source
+                elif _shaped(held) and not _shaped(candidate):
+                    old, old_source, held, held_source = held, held_source, candidate, source
+                    old_source.cleanup(old)  # a real small cover over a shaped one
                 else:
                     source.cleanup(candidate)
                 break  # this source's best fit is small: try the next source
@@ -1690,6 +1890,9 @@ class FastArt(BeetsPlugin):
             "host_failures": 3,
             "host_cooldown": 300,
             "embed_at_write": True,
+            # A Discogs image's short side under this (px) is refused; one whose
+            # long side is under fetchart's minwidth is upscaled (see 9.).
+            "discogs_min_edge": 150,
         })
         self.overlap = None
         self.embedder = None
@@ -1749,7 +1952,8 @@ class FastArt(BeetsPlugin):
                 max_storefronts=max_storefronts,
                 discogs=((lambda: getattr(discogs_plugin, "discogs_client", None))
                          if discogs_plugin is not None else None),
-                mb_root=_musicbrainz_root())
+                mb_root=_musicbrainz_root(),
+                discogs_floor=self.config["discogs_min_edge"].get(int))
             sources = build_sources(fetchart, module, spec, custom)
             if sources:
                 fetchart.sources = sources
