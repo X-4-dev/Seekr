@@ -610,6 +610,50 @@ def test_a_real_import_places_the_right_cover_and_trusts_embedded_art(tmp_path):
     assert len(waits) == 1 and waits[0]["album"].endswith("Album 101")
 
 
+def test_a_real_batch_finds_the_embedded_art_of_a_library_album(tmp_path):
+    # The music server, 2026-10-24: `beet fetchart` / importcheck's backfill read
+    # the album's items on a pool thread, where beets 2.14 left their (relative)
+    # paths unexpanded, so the embedded cover was never found ("no art found").
+    from PIL import Image
+
+    beetsdir = tmp_path / "beetsdir"
+    beetsdir.mkdir()
+    lib = tmp_path / "lib.db"
+    (beetsdir / "config.yaml").write_text(
+        f"directory: {(tmp_path / 'music').as_posix()}\n"
+        f"library: {lib.as_posix()}\n"
+        f"pluginpath: [{PLUGS.as_posix()}]\n"
+        "plugins: fetchart embedart fastart\n"
+        # No art at import: the album enters the library without a cover file.
+        "fetchart:\n  auto: no\n  sources: [filesystem]\n  store_source: yes\n"
+        "embedart:\n  auto: yes\n  ifempty: yes\n"
+        "fastart:\n  workers: 2\n  prefer_width: 0\n"
+        "import:\n  move: yes\n  write: yes\n  quiet: yes\n  autotag: no\n"
+        "  resume: no\n  incremental: no\n",
+        encoding="utf-8")
+    stage = tmp_path / "stage"
+    _wav(stage / "Album 303" / "01.wav", album="Album 303",
+         art=_png((500, 500), (0, 0, 200)))
+    env = {**os.environ, "BEETSDIR": str(beetsdir), "PYTHONUTF8": "1"}
+    imported = subprocess.run([sys.executable, "-m", "beets", "import", str(stage)],
+                              env=env, capture_output=True, text=True, timeout=180)
+    assert imported.returncode == 0, imported.stderr
+    with sqlite3.connect(lib) as db:
+        assert db.execute("SELECT artpath FROM albums").fetchone()[0] in (None, b"", "")
+
+    fetched = subprocess.run([sys.executable, "-m", "beets", "fetchart"],
+                             env=env, capture_output=True, text=True, timeout=180)
+    assert fetched.returncode == 0, fetched.stderr
+    assert "found album art" in fetched.stdout, fetched.stdout + fetched.stderr
+    with sqlite3.connect(lib) as db:
+        artpath = db.execute("SELECT artpath FROM albums").fetchone()[0]
+        match = db.execute("SELECT value FROM album_attributes "
+                           "WHERE key = 'art_match'").fetchone()
+    assert match == ("embedded",)
+    cover = Image.open(tmp_path / "music" / os.fsdecode(artpath)).convert("RGB")
+    assert cover.getpixel((0, 0)) == (0, 0, 200)
+
+
 def _big_itunes(album, image, delay=0.0):
     """iTunes search answering `album` with `image`, and serving it, each
     answer `delay` seconds late."""
@@ -1126,6 +1170,34 @@ def test_batch_fetches_in_parallel_and_places_art_in_order(fa, capsys):
     assert albums[-1]["art_tried"] > 0 and albums[-1].stored == 1
     out = capsys.readouterr().out
     assert out.index("A0") < out.index("A5") < out.index("None")
+
+
+def test_a_batch_reads_track_paths_in_the_callers_context(fa, monkeypatch):
+    # beets 2.14 stores paths relative to the library and expands them through
+    # a ContextVar (beets.context's music_dir). A pool thread starts with an
+    # empty context: there the paths came back relative, so on the music server
+    # (2026-10-24) every backfilled album's embedded art read failed with ENOENT.
+    import contextvars
+
+    music_dir = contextvars.ContextVar("music_dir", default=b"")
+    seen = []
+
+    def embedded_candidate(plugin, items):
+        seen.append(items[0].path)
+        return None
+
+    monkeypatch.setattr(fa, "embedded_candidate", embedded_candidate)
+    overlap = fa.Overlap(_fetchart(lambda album, paths, local_only=False: None),
+                         workers=2, embedded=True, validated=True)
+    overlap.install()
+    album = _BatchAlbum("A")
+    album.items = lambda: [SimpleNamespace(path=music_dir.get() + b"/A/01.flac")]
+    token = music_dir.set(b"/mnt/data/music")
+    try:
+        overlap.batch_fetch_art(None, [album], force=False, quiet=True)
+    finally:
+        music_dir.reset(token)
+    assert seen == [b"/mnt/data/music/A/01.flac"]
 
 
 class _SizedSource:

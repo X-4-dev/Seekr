@@ -138,6 +138,7 @@ Config (all optional):
 Needs discogspacer.py in the same pluginpath when `itunes_proxy` is set (it
 need not be in `plugins:`).
 """
+import contextvars
 import functools
 import importlib
 import os
@@ -971,6 +972,14 @@ def art_match(candidate):
 # ------------------------------------------------------- overlapping the fetch
 
 
+def _submit(pool, fn, *args):
+    """pool.submit, run in a copy of the caller's context. beets 2.14 expands the
+    library's relative paths through a ContextVar (beets.context's music_dir),
+    and a pool thread starts with an empty context: there an item's path came
+    back relative, so reading its embedded art failed with ENOENT."""
+    return pool.submit(contextvars.copy_context().run, fn, *args)
+
+
 class Pending:
     """Stands in for a candidate in fetchart's `art_candidates` until it's known."""
 
@@ -1154,9 +1163,8 @@ class Overlap:
                     else self._inner(album, paths, local_only, held))
         snapshot = album.copy()
         snapshot._fastart_n_items = n_items
-        return Pending(self.pool.submit(self._fetch, snapshot,
-                                        list(paths) if paths else paths, local_only,
-                                        held))
+        return Pending(_submit(self.pool, self._fetch, snapshot,
+                               list(paths) if paths else paths, local_only, held))
 
     def _small(self, candidate):
         """True for a cover not known to be `prefer_width` wide: it is only held,
@@ -1196,7 +1204,7 @@ class Overlap:
                 for album in albums:
                     if needs_art(album):
                         paths = None if force else [album.path]
-                        pending.append((album, pool.submit(self._batch_one, album, paths)))
+                        pending.append((album, _submit(pool, self._batch_one, album, paths)))
                         return True
                     if not quiet:
                         ui.print_(f"{album}: {colorize('text_highlight_minor', 'has album art')}")
