@@ -70,7 +70,7 @@ fastart:
       - coverart: release        # Cover Art Archive, by release MBID
       - cover_art_url            # the matched source's own cover (Deezer, Discogs)
       - upc                      # the barcode on Deezer, then the iTunes store
-      - discogs                  # the linked Discogs release's primary image
+      - discogs                  # the linked Discogs release's primary image (padded to square)
       - itunes                   # checked search, store by store
       - deezer                   # checked search
       - amazon                   # by ASIN
@@ -80,6 +80,12 @@ fastart:
       - mbsearch                 # no release group: search the mirror for one
       - fanarttv                 # by release group
       - wikipedia                # by exact album and artist name
+      # 2026-10-24: last on purpose (up to 4 Discogs requests an album). A
+      # checked Discogs release search, for albums without a Discogs release ID.
+      - discogssearch
+    # 2026-10-24: Discogs images are padded to square (any shape), and upscaled
+    # to fetchart's minwidth when smaller; under this short side they're refused.
+    discogs_min_edge: 150
     # iTunes: the release country's store, the stores for the names' script,
     # then these; at most itunes_max_storefronts searches an album.
     itunes_countries: [us, gb, de, fr, jp, br, it, es, nl, se]
