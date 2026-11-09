@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import smtplib
+import ssl
 import unittest
 from unittest.mock import patch
 
@@ -27,6 +28,8 @@ class _FakeSMTP:
 
     def __init__(self, host, port, timeout=None, **kw):
         self.host, self.port, self.timeout = host, port, timeout
+        self.init_context = kw.get("context")
+        self.starttls_context = None
         self.calls = []
         self.messages = []
         _FakeSMTP.last = self
@@ -38,6 +41,7 @@ class _FakeSMTP:
         return False
 
     def starttls(self, *a, **kw):
+        self.starttls_context = kw.get("context")
         self.calls.append(("starttls",))
 
     def login(self, user, pw):
@@ -137,6 +141,21 @@ class SendTest(unittest.TestCase):
         self.assertIsInstance(_FakeSMTP.last, _FakeSMTPSSL)
         self.assertNotIn(("starttls",), _FakeSMTP.last.calls)
         self.assertEqual(_FakeSMTP.last.port, 465)
+
+    def _assert_verifying(self, ctx):
+        self.assertIsNotNone(ctx)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+
+    def test_starttls_passes_verifying_context(self):
+        with patch("smtplib.SMTP", _FakeSMTP):
+            mailer.send(_cfg(), "b@example.com", "S", "B")
+        self._assert_verifying(_FakeSMTP.last.starttls_context)
+
+    def test_ssl_passes_verifying_context(self):
+        with patch("smtplib.SMTP_SSL", _FakeSMTPSSL):
+            mailer.send(_cfg(security="ssl", port=465), "b@example.com", "S", "B")
+        self._assert_verifying(_FakeSMTP.last.init_context)
 
     def test_send_none_security_neither_starttls_nor_ssl(self):
         with patch("smtplib.SMTP", _FakeSMTP):

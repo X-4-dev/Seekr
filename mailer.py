@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import smtplib
+import ssl
 import threading
 from dataclasses import dataclass
 from email.message import EmailMessage
@@ -114,9 +115,15 @@ def send(cfg: MailConfig, to: str, subject: str, body: str, *,
     factory = smtp_factory
     if factory is None:
         factory = smtplib.SMTP_SSL if cfg.security == "ssl" else smtplib.SMTP
-    with factory(cfg.host, cfg.port, timeout=_TIMEOUT_SECONDS) as smtp:
+    # smtplib's own default context verifies nothing; pass a verifying one so
+    # a network attacker cannot read the SMTP password or the reset links.
+    ctx = ssl.create_default_context()
+    kwargs = {"timeout": _TIMEOUT_SECONDS}
+    if cfg.security == "ssl":
+        kwargs["context"] = ctx
+    with factory(cfg.host, cfg.port, **kwargs) as smtp:
         if cfg.security == "starttls":
-            smtp.starttls()
+            smtp.starttls(context=ctx)
         if cfg.username:
             smtp.login(cfg.username, cfg.password)
         smtp.send_message(msg)
