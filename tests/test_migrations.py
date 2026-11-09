@@ -415,5 +415,26 @@ class M047UnindexedScanSignaturesTest(unittest.TestCase):
         self.assertEqual(left, {"Radiohead/Kid A"})
 
 
+class M052PasswordResetTest(unittest.TestCase):
+    def test_052_adds_reset_columns_and_leaves_users_untouched(self):
+        conn = _conn()
+        before = [m for m in migrations.MIGRATIONS
+                  if m[0] != "052_password_reset"]
+        with patch.object(migrations, "MIGRATIONS", before):
+            migrations.run(conn)
+        with conn:
+            conn.execute(
+                "INSERT INTO users (username, password_hash, role, name, "
+                "created_at) VALUES ('bob', 'h', 'user', 'Bob', 't')")
+        migrations.run(conn)
+        row = conn.execute("SELECT * FROM users WHERE username='bob'").fetchone()
+        self.assertIsNone(row["email"])
+        self.assertEqual(row["must_change_password"], 0)
+        self.assertIsNone(row["temp_password_set_at"])
+        self.assertIsNotNone(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='password_reset_tokens'"
+        ).fetchone())
+
+
 if __name__ == "__main__":
     unittest.main()

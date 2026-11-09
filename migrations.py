@@ -2239,6 +2239,45 @@ def _m051_worker_offload_mode(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m052_password_reset(conn: sqlite3.Connection) -> None:
+    """Email password reset, temporary passwords, My account.
+
+    users.email is optional and unique case-insensitively (partial index, so
+    any number of NULLs). must_change_password / temp_password_set_at mark an
+    admin-issued temporary password. Reset tokens store only a SHA-256 hex and
+    use epoch-second REALs: db._now() isoformat strings are not fixed width
+    and cannot be compared as text. Invalidated tokens keep their row (used_at
+    set) because the per-hour issue cap counts them.
+    """
+    conn.execute("ALTER TABLE users ADD COLUMN email TEXT")
+    conn.execute(
+        "ALTER TABLE users ADD COLUMN must_change_password "
+        "INTEGER NOT NULL DEFAULT 0"
+    )
+    conn.execute("ALTER TABLE users ADD COLUMN temp_password_set_at TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX users_email_nocase "
+        "ON users(email COLLATE NOCASE) WHERE email IS NOT NULL"
+    )
+    conn.execute(
+        """
+        CREATE TABLE password_reset_tokens (
+            id          INTEGER PRIMARY KEY,
+            user_id     INTEGER NOT NULL
+                        REFERENCES users(id) ON DELETE CASCADE,
+            token_hash  TEXT NOT NULL UNIQUE,
+            created_at  REAL NOT NULL,
+            expires_at  REAL NOT NULL,
+            used_at     REAL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX idx_reset_tokens_user_created "
+        "ON password_reset_tokens(user_id, created_at)"
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -2297,6 +2336,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("050_new_source_id_clears_checked_stamps",
      _m050_new_source_id_clears_checked_stamps, False),
     ("051_worker_offload_mode", _m051_worker_offload_mode, False),
+    ("052_password_reset", _m052_password_reset, False),
 ]
 
 

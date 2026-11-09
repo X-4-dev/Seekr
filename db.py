@@ -18,6 +18,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Iterator, Mapping, Optional
@@ -6199,27 +6200,134 @@ class Database:
                 ("admin",),
             ).fetchone()[0]
 
+    def get_user_by_login(self, identifier: str) -> Optional[dict]:
+        """Look up by username first, then by email (both NOCASE). A username
+        always beats an email that happens to spell the same."""
+        with self._ro() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE username = ?", (identifier,)
+            ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT * FROM users WHERE email = ? COLLATE NOCASE",
+                    (identifier,),
+                ).fetchone()
+            return dict(row) if row else None
+
     def create_user(
-        self, username: str, password_hash: str, role: str, name: str
+        self, username: str, password_hash: str, role: str, name: str,
+        *, email: Optional[str] = None, temporary: bool = False,
     ) -> int:
         """Insert a user and return its id. Raises sqlite3.IntegrityError if
-        the username already exists (UNIQUE COLLATE NOCASE)."""
+        the username (or email, case-insensitively) already exists.
+        `temporary` marks the password as one the user must replace."""
+        now = _now()
         with self._tx() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO users (username, password_hash, role, name, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO users (username, password_hash, role, name,
+                                   created_at, email, must_change_password,
+                                   temp_password_set_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (username, password_hash, role, name, _now()),
+                (username, password_hash, role, name, now, email,
+                 1 if temporary else 0, now if temporary else None),
             )
             return int(cur.lastrowid)
 
-    def update_user_password(self, user_id: int, password_hash: str) -> None:
+    @staticmethod
+    def _invalidate_reset_tokens(conn, user_id: int, now: float) -> None:
+        """Retire the user's unused tokens. Rows stay (used_at is set), so the
+        per-hour issue count survives."""
+        conn.execute(
+            "UPDATE password_reset_tokens SET used_at = ? "
+            "WHERE user_id = ? AND used_at IS NULL",
+            (now, user_id),
+        )
+
+    def _write_password(self, conn, user_id: int, password_hash: str,
+                        temporary: bool) -> None:
+        conn.execute(
+            "UPDATE users SET password_hash = ?, must_change_password = ?, "
+            "temp_password_set_at = ? WHERE id = ?",
+            (password_hash, 1 if temporary else 0,
+             _now() if temporary else None, user_id),
+        )
+        self._invalidate_reset_tokens(conn, user_id, time.time())
+
+    def update_user_password(self, user_id: int, password_hash: str,
+                             *, temporary: bool = False) -> None:
+        """The only way a password gets written. Any outstanding reset link
+        dies in the same transaction."""
+        with self._tx() as conn:
+            self._write_password(conn, user_id, password_hash, temporary)
+
+    def update_user_email(self, user_id: int, email: Optional[str]) -> None:
+        """Store the email as given (callers normalise). Raises
+        sqlite3.IntegrityError on a case-insensitive duplicate."""
         with self._tx() as conn:
             conn.execute(
-                "UPDATE users SET password_hash = ? WHERE id = ?",
-                (password_hash, user_id),
+                "UPDATE users SET email = ? WHERE id = ?", (email, user_id)
             )
+
+    def issue_reset_token(self, user_id: int, token_hash: str, *,
+                          ttl_seconds: int = 3600, max_per_hour: int = 3,
+                          now: Optional[float] = None) -> bool:
+        """Store a new reset token. False (nothing written) when the user
+        already has `max_per_hour` tokens created within the last hour."""
+        now = time.time() if now is None else now
+        with self._tx() as conn:
+            recent = conn.execute(
+                "SELECT COUNT(*) FROM password_reset_tokens "
+                "WHERE user_id = ? AND created_at > ?",
+                (user_id, now - 3600),
+            ).fetchone()[0]
+            if recent >= max_per_hour:
+                return False
+            self._invalidate_reset_tokens(conn, user_id, now)
+            conn.execute(
+                "INSERT INTO password_reset_tokens "
+                "(user_id, token_hash, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?)",
+                (user_id, token_hash, now, now + ttl_seconds),
+            )
+            conn.execute(
+                "DELETE FROM password_reset_tokens WHERE created_at < ?",
+                (now - 86400,),
+            )
+            return True
+
+    def get_valid_reset_token(self, token_hash: str, *,
+                              now: Optional[float] = None) -> Optional[dict]:
+        """The token row, only if unused and unexpired."""
+        now = time.time() if now is None else now
+        with self._ro() as conn:
+            row = conn.execute(
+                "SELECT * FROM password_reset_tokens "
+                "WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+                (token_hash, now),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def consume_reset_token(self, token_hash: str, password_hash: str, *,
+                            now: Optional[float] = None) -> Optional[int]:
+        """Atomically spend a token and set the (non-temporary) password.
+        Returns the user id, or None when the token is not valid."""
+        now = time.time() if now is None else now
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT id, user_id FROM password_reset_tokens "
+                "WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+                (token_hash, now),
+            ).fetchone()
+            if row is None:
+                return None
+            self._write_password(conn, row["user_id"], password_hash, False)
+            conn.execute(
+                "UPDATE password_reset_tokens SET used_at = ? WHERE id = ?",
+                (now, row["id"]),
+            )
+            return int(row["user_id"])
 
     def update_user_username(self, user_id: int, username: str) -> None:
         """Rename a user's login handle. Raises sqlite3.IntegrityError if the
