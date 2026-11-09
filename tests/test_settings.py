@@ -71,6 +71,20 @@ class CatalogTest(unittest.TestCase):
                         s.editable, f"{s.name} is sensitive yet editable",
                     )
 
+    def test_mail_keys_are_env_only(self):
+        names = ("SEEKR_SMTP_HOST", "SEEKR_SMTP_PORT", "SEEKR_SMTP_SECURITY",
+                 "SEEKR_SMTP_USERNAME", "SEEKR_SMTP_PASSWORD",
+                 "SEEKR_SMTP_FROM", "SEEKR_BASE_URL",
+                 "SEEKR_TEMP_PASSWORD_DAYS")
+        for name in names:
+            self.assertFalse(settings.get(name).editable, name)
+            self.assertNotIn(name, settings.EDITABLE_NAMES)
+        pw = settings.get("SEEKR_SMTP_PASSWORD")
+        self.assertEqual(pw.kind, settings.KIND_SECRET)
+        self.assertTrue(pw.sensitive)
+        self.assertEqual(settings.get("SEEKR_BASE_URL").kind, settings.KIND_URL)
+        self.assertIn("public", settings.get("SEEKR_BASE_URL").desc.lower())
+
     def test_live_keys_are_not_restart_flagged(self):
         for name in (
             "SEEKR_GENRE_MIN_SHARE", "SEEKR_GENRE_MIN_ALBUMS_FOR_AGG",

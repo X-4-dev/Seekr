@@ -70,7 +70,7 @@ RUN /opt/venv/bin/playwright install --with-deps --only-shell chromium \
 # parses what it sends back, so the two must be one file copied twice rather
 # than two files kept in step by hand.
 WORKDIR /app
-COPY --chown=seekr:seekr matching.py dedupe.py artistmerge.py artistresolve.py artistsplit.py identityproof.py referenceset.py trackbridge.py migrations.py settings.py db.py sync.py webauth.py web.py main.py serve.py art_cache.py art_migrate.py zipstream.py downloader.py fleet.py notify.py storage.py pathsafe.py collectioninv.py collectionscan.py sourcelookup.py artistquery.py ./
+COPY --chown=seekr:seekr matching.py dedupe.py artistmerge.py artistresolve.py artistsplit.py identityproof.py referenceset.py trackbridge.py migrations.py settings.py db.py sync.py webauth.py web.py main.py serve.py art_cache.py art_migrate.py zipstream.py downloader.py fleet.py notify.py mailer.py storage.py pathsafe.py collectioninv.py collectionscan.py sourcelookup.py artistquery.py ./
 COPY --chown=seekr:seekr sources/ ./sources/
 COPY --chown=seekr:seekr templates/ ./templates/
 COPY --chown=seekr:seekr static/ ./static/

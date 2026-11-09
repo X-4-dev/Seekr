@@ -321,6 +321,49 @@ SECTIONS = (
                 "secret is generated on first run and reused across restarts.",
                 sensitive=True,
             ),
+            Setting(
+                "SEEKR_SMTP_HOST", KIND_PLAIN, "e-mail disabled",
+                "SMTP server used to send password-reset and account-change "
+                "e-mail. Blank (with SEEKR_SMTP_FROM and SEEKR_BASE_URL) "
+                "disables e-mail reset. Environment only.",
+            ),
+            Setting(
+                "SEEKR_SMTP_PORT", KIND_PLAIN, "587",
+                "SMTP server port. 587 suits STARTTLS, 465 implicit TLS "
+                "(SEEKR_SMTP_SECURITY=ssl).",
+            ),
+            Setting(
+                "SEEKR_SMTP_SECURITY", KIND_PLAIN, "starttls",
+                "Transport security: starttls (default), ssl (implicit TLS) "
+                "or none. Anything else is treated as starttls.",
+            ),
+            Setting(
+                "SEEKR_SMTP_USERNAME", KIND_PLAIN, "no login",
+                "SMTP login name. Blank sends without authenticating.",
+            ),
+            Setting(
+                "SEEKR_SMTP_PASSWORD", KIND_SECRET, "no password",
+                "SMTP login password. Never shown, never stored in the "
+                "database, and never logged.",
+                sensitive=True,
+            ),
+            Setting(
+                "SEEKR_SMTP_FROM", KIND_PLAIN, "e-mail disabled",
+                "Sender address on outgoing e-mail, e.g. "
+                "seekr@example.com. Required for e-mail reset.",
+            ),
+            Setting(
+                "SEEKR_BASE_URL", KIND_URL, "e-mail disabled",
+                "The PUBLIC-LISTENER address used to build password-reset "
+                "links, e.g. https://seekr.example.com (no trailing slash). "
+                "Must be reachable by the people who receive the e-mail. "
+                "Required for e-mail reset.",
+            ),
+            Setting(
+                "SEEKR_TEMP_PASSWORD_DAYS", KIND_PLAIN, "7",
+                "Days an admin-issued temporary password stays valid before "
+                "the account must be reset again. Whole number, 1 or more.",
+            ),
         ),
     },
     {
