@@ -42,7 +42,7 @@ import sourcelookup
 import storage
 from db import Database, LastAdminError, WorkerIdentityConflict
 from matching import normalize_title, strip_disambiguation
-from web import artist_rewrite_guard, router as web_router
+from web import _notify_email_change, artist_rewrite_guard, router as web_router
 from webauth import (
     MIN_PASSWORD_LEN,
     MUST_CHANGE_PATH,
@@ -60,7 +60,9 @@ from webauth import (
     is_public_listener,
     is_ui_path,
     must_change_allows,
+    normalize_email,
     public_port_from_env,
+    valid_email,
     valid_name,
     valid_username,
 )
@@ -748,6 +750,8 @@ class UserCreateRequest(BaseModel):
     # A temporary password must be replaced at first sign-in. Default True:
     # a password someone else chose shouldn't stay the account's password.
     temporary: bool = True
+    # Optional; used for password-reset links. Blank is the same as None.
+    email: str | None = None
 
 
 class UserPasswordRequest(BaseModel):
@@ -761,6 +765,11 @@ class UserRoleRequest(BaseModel):
 
 class UserNameRequest(BaseModel):
     name: str
+
+
+class UserEmailRequest(BaseModel):
+    """Set or clear an account's email. Blank or null clears it."""
+    email: str | None = None
 
 
 class UserDisabledRequest(BaseModel):
@@ -2771,6 +2780,9 @@ def _clean_user(u: dict) -> dict:
         "role": u["role"],
         "disabled": bool(u["disabled"]),
         "created_at": u["created_at"],
+        "email": u.get("email"),
+        "must_change_password": bool(u.get("must_change_password")),
+        "temp_password_set_at": u.get("temp_password_set_at"),
     }
 
 
@@ -2795,14 +2807,20 @@ def create_user(body: UserCreateRequest):
         raise HTTPException(
             400, f"password must be at least {MIN_PASSWORD_LEN} characters"
         )
+    email = normalize_email(body.email)
+    if email is not None and not valid_email(email):
+        raise HTTPException(400, "email is not a valid address")
     # No look-before-insert: the UNIQUE COLLATE NOCASE constraint is the
     # arbiter, so two concurrent creates can't slip past a pre-check.
     try:
         user_id = db.create_user(
             username, hash_password(body.password), body.role, name,
-            temporary=body.temporary,
+            email=email, temporary=body.temporary,
         )
     except sqlite3.IntegrityError:
+        # Either UNIQUE can trip: the username or the (case-insensitive) email.
+        if email is not None and db.get_user_by_username(username) is None:
+            raise HTTPException(409, "that email is already used by another account")
         raise HTTPException(409, f"user '{username}' already exists")
     return _clean_user(db.get_user(user_id))
 
@@ -2845,6 +2863,22 @@ def set_user_name(user_id: int, body: UserNameRequest):
         raise HTTPException(400, NAME_RULE)
     db.update_user_name(user_id, name)
     return {"status": "ok", "id": user_id, "name": name}
+
+
+@app.put("/users/{user_id}/email")
+def set_user_email(user_id: int, body: UserEmailRequest):
+    user = db.get_user(user_id)
+    if user is None:
+        raise HTTPException(404, "User not found")
+    email = normalize_email(body.email)
+    if email is not None and not valid_email(email):
+        raise HTTPException(400, "email is not a valid address")
+    try:
+        db.update_user_email(user_id, email)
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "that email is already used by another account")
+    _notify_email_change(db, user, email)
+    return {"status": "ok", "id": user_id, "email": email}
 
 
 @app.delete("/users/{user_id}")

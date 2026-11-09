@@ -27,6 +27,10 @@
       <input type="text" name="name" autocomplete="off" required
              maxlength="64" title="Display name (max 64 characters)">
     </label>
+    <label>Email (optional)
+      <input type="email" name="email" autocomplete="off" maxlength="254"
+             title="Used for password-reset links">
+    </label>
     <label>Password
       <input type="password" name="password" autocomplete="new-password"
              minlength="8" required>
@@ -52,6 +56,7 @@
       <tr>
         <th>Username</th>
         <th>Name</th>
+        <th>Email</th>
         <th>Role</th>
         <th>Created</th>
         <th>Reset password</th>
@@ -82,6 +87,15 @@
           </form>
         </td>
         <td>
+          <form method="post" action="/ui/users/{{ u.id }}/email" class="inline-form">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="email" name="email" value="{{ u.email or '' }}"
+                   placeholder="none" autocomplete="off" maxlength="254"
+                   aria-label="Email for {{ u.username }}">
+            <button type="submit" class="link">set</button>
+          </form>
+        </td>
+        <td>
           <form method="post" action="/ui/users/{{ u.id }}/role" class="inline-form">
             <input type="hidden" name="csrf" value="{{ csrf }}">
             <select name="role" onchange="this.form.submit()">
@@ -100,6 +114,9 @@
                    autocomplete="new-password" minlength="8" required>
             <button type="submit" class="link">set</button>
           </form>
+          {% if u.id != current_user_id %}<small class="muted">They must choose their own password at next sign-in.</small>{% endif %}
+          {% if u.temp_expired %}<span class="badge" title="The temporary password was not used in time and no longer works. Set a new one or let them reset by email.">temporary password expired</span>
+          {% elif u.must_change_password %}<span class="badge" title="Signs in with a temporary password and is asked to pick a new one.">must change password</span>{% endif %}
         </td>
         <td class="actions">
           {# data-confirm, resolved by the shared #modal dialog in base.html.

@@ -7679,13 +7679,17 @@ def _users_page(
     status_code: int = status.HTTP_200_OK,
 ) -> Response:
     db = request.app.state.db
+    temp_days = mailer.temp_password_days(db)
+    users = db.list_users()
+    for u in users:
+        u["temp_expired"] = webauth.temp_password_expired(u, temp_days)
     return templates.TemplateResponse(
         request,
         "users.html",
         _ctx(
             request,
             nav_active="users",
-            users=db.list_users(),
+            users=users,
             roles=sorted(ROLES),
             current_user_id=request.session.get("user_id"),
             error=error,
@@ -7808,6 +7812,7 @@ def users_create(
     name: str = Form(""),
     password: str = Form(""),
     role: str = Form(""),
+    email: str = Form(""),
 ):
     if not _require_admin(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
@@ -7816,7 +7821,11 @@ def users_create(
     db = request.app.state.db
     username = username.strip()
     name = name.strip()
+    email_n = webauth.normalize_email(email)
     _BAD = status.HTTP_400_BAD_REQUEST
+    if email_n is not None and not webauth.valid_email(email_n):
+        return _users_page(request, error="Enter a valid email address.",
+                           status_code=_BAD)
     if not username:
         return _users_page(request, error="Username is required.", status_code=_BAD)
     if not webauth.valid_username(username):
@@ -7837,11 +7846,50 @@ def users_create(
         # The admin chose this password, so it is temporary: the new account
         # must pick its own at first sign-in.
         db.create_user(username, webauth.hash_password(password), role, name,
-                       temporary=True)
+                       email=email_n, temporary=True)
     except sqlite3.IntegrityError:
+        # Either UNIQUE can trip: the username or the (case-insensitive) email.
+        if email_n is not None and db.get_user_by_username(username) is None:
+            return _users_page(
+                request, error="That email is already used by another account.",
+                status_code=_BAD)
         return _users_page(
             request, error=f"User “{username}” already exists.", status_code=_BAD
         )
+    return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
+
+
+@router.post("/ui/users/{user_id}/email", include_in_schema=False)
+def users_set_email(
+    request: Request,
+    user_id: int,
+    csrf: str = Form(""),
+    email: str = Form(""),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    target = db.get_user(user_id)
+    if target is None:
+        return _users_page(
+            request, error="No such user.", status_code=status.HTTP_404_NOT_FOUND
+        )
+    new_email = webauth.normalize_email(email)
+    if new_email is not None and not webauth.valid_email(new_email):
+        return _users_page(
+            request, error="Enter a valid email address.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    try:
+        db.update_user_email(user_id, new_email)
+    except sqlite3.IntegrityError:
+        return _users_page(
+            request, error="That email is already used by another account.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    _notify_email_change(db, target, new_email)
     return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
 
 

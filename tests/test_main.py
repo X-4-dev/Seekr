@@ -1298,6 +1298,77 @@ class UsersApiTest(_MainFixture):
             self._create(name="   ")
         self.assertEqual(cm.exception.status_code, 400)
 
+    def test_put_email_sets_clears_and_409_on_duplicate(self):
+        uid = self._create()["id"]
+        other = self._create(username="carol", name="Carol")["id"]
+        res = main.set_user_email(
+            uid, main.UserEmailRequest(email=" Bob@Example.COM "))
+        self.assertEqual(res["email"], "Bob@Example.COM")
+        self.assertEqual(self.db.get_user(uid)["email"], "Bob@Example.COM")
+        with self.assertRaises(HTTPException) as cm:
+            main.set_user_email(
+                other, main.UserEmailRequest(email="bob@example.com"))
+        self.assertEqual(cm.exception.status_code, 409)
+        self.assertIsNone(self.db.get_user(other)["email"])
+        res = main.set_user_email(uid, main.UserEmailRequest(email=None))
+        self.assertIsNone(res["email"])
+        self.assertIsNone(self.db.get_user(uid)["email"])
+        main.set_user_email(uid, main.UserEmailRequest(email="  "))
+        self.assertIsNone(self.db.get_user(uid)["email"])
+        with self.assertRaises(HTTPException) as cm:
+            main.set_user_email(9999, main.UserEmailRequest(email="a@b.co"))
+        self.assertEqual(cm.exception.status_code, 404)
+
+    def test_put_email_notifies_old_address(self):
+        uid = self._create()["id"]
+        self.db.update_user_email(uid, "old@example.com")
+        import mailer
+        cfg = object()
+        with patch.object(mailer, "load_config", return_value=cfg), \
+                patch.object(mailer, "send_in_background") as send:
+            main.set_user_email(
+                uid, main.UserEmailRequest(email="new@example.com"))
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[1], "old@example.com")
+
+    def test_put_email_invalid_400(self):
+        uid = self._create()["id"]
+        with self.assertRaises(HTTPException) as cm:
+            main.set_user_email(uid, main.UserEmailRequest(email="nope"))
+        self.assertEqual(cm.exception.status_code, 400)
+        self.assertIsNone(self.db.get_user(uid)["email"])
+
+    def test_create_with_email_invalid_400_duplicate_409(self):
+        created = main.create_user(main.UserCreateRequest(
+            username="bob", password="bobpass1234", role="user", name="Bob",
+            email=" Bob@Example.com "))
+        self.assertEqual(created["email"], "Bob@Example.com")
+        with self.assertRaises(HTTPException) as cm:
+            main.create_user(main.UserCreateRequest(
+                username="x", password="bobpass1234", role="user", name="X",
+                email="bad"))
+        self.assertEqual(cm.exception.status_code, 400)
+        with self.assertRaises(HTTPException) as cm:
+            main.create_user(main.UserCreateRequest(
+                username="y", password="bobpass1234", role="user", name="Y",
+                email="bob@example.COM"))
+        self.assertEqual(cm.exception.status_code, 409)
+        self.assertIsNone(self.db.get_user_by_username("y"))
+
+    def test_get_users_includes_email_and_flag_not_hash(self):
+        self._create()
+        main.create_user(main.UserCreateRequest(
+            username="tmp", password="bobpass1234", role="user", name="T",
+            email="t@example.com", temporary=True))
+        listed = {u["username"]: u for u in main.list_users()}
+        for u in listed.values():
+            self.assertNotIn("password_hash", u)
+            self.assertIn("email", u)
+            self.assertIn("must_change_password", u)
+            self.assertIn("temp_password_set_at", u)
+        self.assertEqual(listed["tmp"]["email"], "t@example.com")
+        self.assertTrue(listed["tmp"]["must_change_password"])
+
     def test_set_name_ok(self):
         uid = self._create()["id"]
         res = main.set_user_name(uid, main.UserNameRequest(name="  New Name  "))

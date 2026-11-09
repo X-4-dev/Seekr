@@ -8187,6 +8187,100 @@ class UserManagementTest(_RouteFixture):
         self.assertEqual(r.status_code, 400)
         self.assertIsNone(self.db.get_user_by_username("bob"))
 
+    def _post_email(self, csrf, uid, email):
+        return self.client.post(
+            f"/ui/users/{uid}/email", data={"csrf": csrf, "email": email},
+            follow_redirects=False)
+
+    def test_admin_sets_and_clears_user_email(self):
+        csrf = self._login_admin()
+        uid = self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "downloader", "Bob")
+        r = self._post_email(csrf, uid, " Bob@Example.COM ")
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui/users")
+        self.assertEqual(self.db.get_user(uid)["email"], "Bob@Example.COM")
+        self.assertIn("Bob@Example.COM", self.client.get("/ui/users").text)
+        r = self._post_email(csrf, uid, "   ")
+        self.assertEqual(r.status_code, 303)
+        self.assertIsNone(self.db.get_user(uid)["email"])
+        # Invalid: error shown, nothing saved.
+        r = self._post_email(csrf, uid, "not-an-email")
+        self.assertEqual(r.status_code, 400)
+        self.assertIsNone(self.db.get_user(uid)["email"])
+        # Bad CSRF refused.
+        self.assertEqual(self._post_email("nope", uid, "a@b.co").status_code, 403)
+        # Unknown user.
+        self.assertEqual(self._post_email(csrf, 9999, "a@b.co").status_code, 404)
+
+    def test_admin_email_duplicate_shows_error(self):
+        csrf = self._login_admin()
+        self.db.create_user("other", webauth.hash_password("pw123456"),
+                            "user", "Other", email="Bob@Example.com")
+        uid = self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "downloader", "Bob")
+        r = self._post_email(csrf, uid, "bob@EXAMPLE.com")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("That email is already used by another account.", r.text)
+        self.assertIsNone(self.db.get_user(uid)["email"])
+
+    def test_create_with_optional_email(self):
+        csrf = self._login_admin()
+        base = {"csrf": csrf, "name": "Bob", "password": "bobpass1234",
+                "role": "downloader"}
+        r = self.client.post("/ui/users/create", follow_redirects=False,
+                             data={**base, "username": "bob",
+                                   "email": " Bob@Example.com "})
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(self.db.get_user_by_username("bob")["email"],
+                         "Bob@Example.com")
+        r = self.client.post("/ui/users/create", follow_redirects=False,
+                             data={**base, "username": "carol"})
+        self.assertEqual(r.status_code, 303)
+        self.assertIsNone(self.db.get_user_by_username("carol")["email"])
+        r = self.client.post("/ui/users/create", follow_redirects=False,
+                             data={**base, "username": "dave", "email": "bad"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIsNone(self.db.get_user_by_username("dave"))
+        r = self.client.post("/ui/users/create", follow_redirects=False,
+                             data={**base, "username": "erin",
+                                   "email": "bob@example.COM"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("That email is already used by another account.", r.text)
+        self.assertIsNone(self.db.get_user_by_username("erin"))
+
+    def test_users_page_shows_must_change_and_expired_badges(self):
+        self._login_admin()
+        fresh = self.db.create_user(
+            "fresh", webauth.hash_password("pw123456"), "user", "Fresh",
+            temporary=True)
+        stale = self.db.create_user(
+            "stale", webauth.hash_password("pw123456"), "user", "Stale",
+            temporary=True)
+        old = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+        with self.db._tx() as conn:
+            conn.execute("UPDATE users SET temp_password_set_at = ? "
+                         "WHERE id = ?", (old, stale))
+        page = self.client.get("/ui/users").text
+        self.assertIn("must change password", page)
+        self.assertIn("temporary password expired", page)
+        self.assertEqual(page.count("must change password"), 1)
+        self.assertEqual(page.count("temporary password expired"), 1)
+
+    def test_admin_email_change_notifies_old_address(self):
+        csrf = self._login_admin()
+        uid = self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "downloader", "Bob",
+            email="old@example.com")
+        cfg = object()
+        with patch.object(mailer, "load_config", return_value=cfg), \
+                patch.object(mailer, "send_in_background") as send:
+            r = self._post_email(csrf, uid, "new@example.com")
+            self.assertEqual(r.status_code, 303)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], cfg)
+        self.assertEqual(send.call_args.args[1], "old@example.com")
+
     def test_set_name(self):
         csrf = self._login_admin()
         uid = self.db.create_user(
@@ -8457,6 +8551,11 @@ class ProtectedUsersApiTest(_RouteFixture):
 
     def test_open_api_still_serves_data(self):
         self.assertEqual(self.client.get("/artists").status_code, 200)
+
+    def test_users_email_not_on_open_api(self):
+        self.assertTrue(webauth.is_protected_api("/users/2/email"))
+        r = self.client.put("/users/1/email", json={"email": "a@b.co"})
+        self.assertEqual(r.status_code, 403)
 
     def test_users_endpoints_refused_anonymously(self):
         self.assertEqual(self.client.get("/users").status_code, 403)
