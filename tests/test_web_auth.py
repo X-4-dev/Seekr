@@ -701,3 +701,72 @@ class StreamProbeMethodTest(unittest.TestCase):
         js = Path("static", "player.js").read_text(encoding="utf-8")
         self.assertNotIn('method: "HEAD"', js)
         self.assertIn('"Range": "bytes=0-0"', js)
+
+
+class PasswordResetRulesTest(unittest.TestCase):
+    def test_valid_email(self):
+        self.assertTrue(webauth.valid_email("a@b.co"))
+        for bad in ("", "a@b", "a@@b.co", "a b@c.co", "a@b.co\n", "@b.co",
+                    "a@.co", "a@b.", "a" * 250 + "@b.co"):
+            with self.subTest(bad=bad):
+                self.assertFalse(webauth.valid_email(bad))
+        self.assertEqual(webauth.EMAIL_MAX_LEN, 254)
+
+    def test_normalize_email(self):
+        self.assertEqual(webauth.normalize_email(" Bob@X.COM "), "Bob@X.COM")
+        self.assertIsNone(webauth.normalize_email("  "))
+
+    def test_temp_password_expired(self):
+        from datetime import datetime, timedelta, timezone
+        now = datetime(2026, 11, 9, tzinfo=timezone.utc)
+
+        def user(days, flag=1):
+            return {"must_change_password": flag,
+                    "temp_password_set_at": (now - timedelta(days=days)).isoformat()}
+        self.assertFalse(webauth.temp_password_expired(user(6), 7, now))
+        self.assertTrue(webauth.temp_password_expired(user(8), 7, now))
+        self.assertFalse(webauth.temp_password_expired(user(8, 0), 7, now))
+        self.assertFalse(webauth.temp_password_expired(
+            {"must_change_password": 1, "temp_password_set_at": None}, 7, now))
+
+    def test_hash_reset_token(self):
+        import hashlib
+        self.assertEqual(webauth.hash_reset_token("x"),
+                         hashlib.sha256(b"x").hexdigest())
+
+    def test_must_change_allows(self):
+        p = webauth.MUST_CHANGE_PATH
+        self.assertEqual(p, "/ui/account/set-password")
+        self.assertFalse(webauth.must_change_allows("GET", "/ui"))
+        self.assertTrue(webauth.must_change_allows("GET", p))
+        self.assertTrue(webauth.must_change_allows("POST", p))
+        self.assertTrue(webauth.must_change_allows("POST", "/logout"))
+        self.assertTrue(webauth.must_change_allows("GET", "/static/app.css"))
+        self.assertTrue(webauth.must_change_allows("GET", "/forgot-password"))
+        self.assertFalse(webauth.must_change_allows("POST", "/ui/account/email"))
+
+    def test_reset_request_limiter(self):
+        t = [0.0]
+        lim = webauth.ResetRequestLimiter(
+            global_max=2, window=10, clock=lambda: t[0])
+        self.assertTrue(lim.allow())
+        self.assertTrue(lim.allow())
+        self.assertFalse(lim.allow())
+        t[0] = 11.0
+        self.assertTrue(lim.allow())
+
+    def test_account_routes_open_to_non_admin_roles(self):
+        routes = [("GET", "/ui/account"), ("POST", "/ui/account/email"),
+                  ("POST", "/ui/account/password"),
+                  ("GET", "/ui/account/set-password"),
+                  ("POST", "/ui/account/set-password")]
+        for role in ("downloader", "user"):
+            for m, p in routes:
+                with self.subTest(role=role, m=m, p=p):
+                    self.assertTrue(webauth.can_access(role, m, p))
+
+    def test_public_and_ui_paths(self):
+        for p in ("/forgot-password", "/reset-password"):
+            self.assertTrue(webauth.is_public(p))
+            self.assertTrue(webauth.is_ui_path(p))
+        self.assertTrue(webauth.is_ui_path("/ui/account"))

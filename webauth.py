@@ -16,12 +16,15 @@ import secrets
 import threading
 import time
 from collections import deque
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 # Paths reachable without any authentication. /health stays open for
 # orchestrator probes; /login must be reachable to establish a session;
 # /favicon.ico is requested by browsers before login.
-PUBLIC_PATHS = frozenset({"/health", "/login", "/favicon.ico"})
+PUBLIC_PATHS = frozenset({
+    "/health", "/login", "/favicon.ico", "/forgot-password", "/reset-password",
+})
 PUBLIC_PREFIXES = ("/static/",)
 
 Outcome = Literal["allow", "login", "deny"]
@@ -227,6 +230,88 @@ class LoginThrottle:
             self._user_failures.pop(_throttle_key(username), None)
 
 
+EMAIL_MAX_LEN = 254
+_EMAIL_BAD_CHARS = re.compile(r"[\s\x00-\x1f\x7f]")
+
+
+def normalize_email(s: str) -> str | None:
+    """Strip an email; None when blank. Case is kept (stored as typed,
+    compared case-insensitively elsewhere)."""
+    s = (s or "").strip()
+    return s or None
+
+
+def valid_email(s: str) -> bool:
+    """Deliberately loose shape check on an already-normalised address."""
+    if not s or len(s) > EMAIL_MAX_LEN or _EMAIL_BAD_CHARS.search(s):
+        return False
+    if s.count("@") != 1:
+        return False
+    local, domain = s.split("@")
+    if not local or not domain:
+        return False
+    return "." in domain and not domain.startswith(".") and not domain.endswith(".")
+
+
+def temp_password_expired(user: dict, days: int, now: datetime | None = None) -> bool:
+    """True iff the user still holds a temporary password older than `days`.
+    A NULL (or unparseable) timestamp counts as not expired."""
+    if not user.get("must_change_password"):
+        return False
+    raw = user.get("temp_password_set_at")
+    if not raw:
+        return False
+    try:
+        set_at = datetime.fromisoformat(raw)
+    except (TypeError, ValueError):
+        return False
+    if set_at.tzinfo is None:
+        set_at = set_at.replace(tzinfo=timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    return now - set_at > timedelta(days=days)
+
+
+def hash_reset_token(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+MUST_CHANGE_PATH = "/ui/account/set-password"
+
+
+def must_change_allows(method: str, path: str) -> bool:
+    """What a session flagged must-change-password may still reach."""
+    method = method.upper()
+    if path == MUST_CHANGE_PATH and method in ("GET", "POST"):
+        return True
+    if method == "POST" and path == "/logout":
+        return True
+    return is_public(path) or path.startswith("/static/")
+
+
+class ResetRequestLimiter:
+    """Global sliding-window cap on forgot-password requests (in-memory,
+    per-process). Only allowed calls are recorded, so memory stays bounded."""
+
+    def __init__(self, *, global_max: int = 30, window: float = 900.0,
+                 clock=time.monotonic) -> None:
+        self._global_max = global_max
+        self._window = window
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._times: deque[float] = deque()
+
+    def allow(self) -> bool:
+        now = self._clock()
+        with self._lock:
+            cutoff = now - self._window
+            while self._times and self._times[0] <= cutoff:
+                self._times.popleft()
+            if len(self._times) >= self._global_max:
+                return False
+            self._times.append(now)
+            return True
+
+
 def hash_fingerprint(stored: str) -> str:
     """Short fingerprint of a stored password hash. Saved into the session at
     login and re-checked by the middleware on every request, so resetting a
@@ -295,6 +380,12 @@ _DOWNLOADER_ALLOW = [
     _compile("GET", r"/ui/art/artist/{id}/[a-z]+"),   # Artist artwork
     _compile("GET", r"/ui/art/album/{id}"),           # Album artwork
     _compile("POST", r"/logout"),                     # Sign out
+    # My account: every signed-in role manages its own email and password.
+    _compile("GET", r"/ui/account"),
+    _compile("POST", r"/ui/account/email"),
+    _compile("POST", r"/ui/account/password"),
+    _compile("GET", r"/ui/account/set-password"),     # Forced password change
+    _compile("POST", r"/ui/account/set-password"),
 ]
 
 # The "user" group is a superset of the downloader: it additionally sees all
@@ -463,6 +554,7 @@ def is_ui_path(path: str) -> bool:
         path == "/"
         or path == "/ui"
         or path == "/logout"
+        or path in ("/forgot-password", "/reset-password")
         or path.startswith("/ui/")
     )
 
