@@ -9,6 +9,7 @@
       on the server and restart.
     </p>
   {% else %}
+    {% if reset_done and not error %}<p class="notice">Password changed, please sign in.</p>{% endif %}
     {% if error %}<p class="error">{{ error }}</p>{% endif %}
     {# Not boosted, for the same reason Sign Out isn't. Two ways this breaks
        under hx-boost: htmx only swaps 2xx/3xx, so a wrong password (401) or
@@ -28,6 +29,7 @@
       </label>
       <button type="submit">Sign in</button>
     </form>
+    {% if mail_enabled %}<p><a href="/forgot-password">Forgot password?</a></p>{% endif %}
   {% endif %}
 </div>
 {% endblock %}

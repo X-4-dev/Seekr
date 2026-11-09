@@ -129,6 +129,12 @@ _login_throttle = webauth.LoginThrottle()
 # tailnet's admins out of signing in, and per-name guessing of "admin" there
 # can't throttle the real admin's tailnet login.
 _public_login_throttle = webauth.LoginThrottle()
+# Forgot-password request caps, one per listener for the same reason: an
+# internet flood must not stop the tailnet from asking for a link. Global
+# windows, deliberately not keyed by client IP (every peer is the Docker
+# bridge; per-IP blocking is the edge's job).
+_reset_limiter = webauth.ResetRequestLimiter()
+_public_reset_limiter = webauth.ResetRequestLimiter()
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 
@@ -1062,10 +1068,13 @@ def root() -> RedirectResponse:
 def login_form(request: Request):
     if request.session.get("authed"):
         return RedirectResponse("/ui", status_code=_SEE_OTHER)
+    db = request.app.state.db
     return templates.TemplateResponse(
         request,
         "login.html",
-        {"ui_enabled": _ui_enabled(request.app.state.db), "error": None},
+        {"ui_enabled": _ui_enabled(db), "error": None,
+         "mail_enabled": _mail_enabled(db),
+         "reset_done": request.query_params.get("reset") == "done"},
     )
 
 
@@ -1095,6 +1104,7 @@ def login_submit(
                 "ui_enabled": True,
                 "error": "Too many failed attempts — try again in "
                          f"{retry} seconds.",
+                "mail_enabled": _mail_enabled(db),
             },
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             headers={"Retry-After": str(retry)},
@@ -1139,7 +1149,8 @@ def login_submit(
         return templates.TemplateResponse(
             request,
             "login.html",
-            {"ui_enabled": True, "error": "Incorrect username or password."},
+            {"ui_enabled": True, "error": "Incorrect username or password.",
+             "mail_enabled": _mail_enabled(db)},
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
     throttle.record_success(username)
@@ -1351,6 +1362,184 @@ def logout(request: Request, csrf: str = Form("")):
         return RedirectResponse("/ui", status_code=_SEE_OTHER)
     request.session.clear()
     return RedirectResponse("/login", status_code=_SEE_OTHER)
+
+
+# ---------------------------------------------------------------------------
+# Forgot password / reset link
+#
+# Unauthenticated and reachable from the internet (both are PUBLIC_PATHS), so
+# the rules are: the forgot response never depends on the account (same body,
+# same status, and no lookup on the request thread, so the same timing); a GET
+# of the link never spends the token (mail scanners prefetch links); and the
+# pages carrying a token can't leak it through a Referer header or a cache.
+# No session CSRF on these forms: the emailed token is the secret.
+# ---------------------------------------------------------------------------
+
+_FORGOT_SENT = ("If that account has an email address on file, a reset link "
+                "is on its way. It works for 60 minutes.")
+_RESET_TOKEN_MINUTES = 60
+# Longest identifier worth looking up: a username or an RFC 5321 address.
+_MAX_IDENTIFIER_LEN = 320
+
+
+def _mail_enabled(db) -> bool:
+    return mailer.load_config(db) is not None
+
+
+def _guarded(fn: Callable[[], None]) -> Callable[[], None]:
+    """`fn` wrapped so an exception is logged, never raised: the background
+    work of a request must not die silently or take anything down with it.
+    The log carries the exception text only; nothing here holds the SMTP
+    password (MailConfig's repr omits it)."""
+    def run() -> None:
+        try:
+            fn()
+        except Exception:                                # noqa: BLE001
+            log.exception("background task failed")
+    return run
+
+
+def _run_in_background(fn: Callable[[], None]) -> threading.Thread:
+    """Run `fn` on a daemon thread, exceptions logged (see _guarded). The
+    route tests replace this with a synchronous runner."""
+    t = threading.Thread(target=_guarded(fn), name="seekr-reset", daemon=True)
+    t.start()
+    return t
+
+
+def _no_leak(response: Response) -> Response:
+    """Headers for every page of the reset flow: the token in the URL or the
+    form must not travel in a Referer or sit in a shared/browser cache."""
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _forgot_page(request: Request, *, sent: bool = False,
+                 error: Optional[str] = None,
+                 status_code: int = status.HTTP_200_OK):
+    return _no_leak(templates.TemplateResponse(
+        request, "forgot_password.html", {"sent": sent, "error": error},
+        status_code=status_code))
+
+
+def _reset_page(request: Request, *, token: str = "", invalid: bool = False,
+                error: Optional[str] = None,
+                status_code: int = status.HTTP_200_OK):
+    return _no_leak(templates.TemplateResponse(
+        request, "reset_password.html",
+        {"token": token, "invalid": invalid, "error": error,
+         "min_len": _MIN_PASSWORD_LEN},
+        status_code=status_code))
+
+
+def _reset_invalid(request: Request):
+    return _reset_page(request, invalid=True,
+                       status_code=status.HTTP_400_BAD_REQUEST)
+
+
+def _send_reset_link(db, cfg, identifier: str) -> None:
+    """The account-dependent half of a forgot request. Runs off the request
+    thread; every way it can end (no such account, no email, disabled, a role
+    that can't sign in publicly, the per-account hourly cap, an SMTP failure)
+    is invisible to the requester."""
+    if not identifier or len(identifier) > _MAX_IDENTIFIER_LEN:
+        return
+    user = db.get_user_by_login(identifier)
+    if (user is None or user["disabled"] or not user.get("email")
+            or user["role"] not in webauth.PUBLIC_LISTENER_ROLES):
+        return
+    raw = secrets.token_urlsafe(32)
+    if not db.issue_reset_token(user["id"], webauth.hash_reset_token(raw),
+                                ttl_seconds=_RESET_TOKEN_MINUTES * 60):
+        log.info("reset link for %r not sent: hourly cap reached",
+                 user["username"])
+        return
+    subject, body = mailer.reset_message(
+        user["username"], f"{cfg.base_url}/reset-password?token={raw}",
+        minutes=_RESET_TOKEN_MINUTES)
+    mailer.send_in_background(cfg, user["email"], subject, body)
+    log.info("reset link sent for %r", user["username"])
+
+
+@router.get("/forgot-password", include_in_schema=False)
+def forgot_password_form(request: Request):
+    if mailer.load_config(request.app.state.db) is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    return _forgot_page(request)
+
+
+@router.post("/forgot-password", include_in_schema=False)
+def forgot_password_submit(request: Request, identifier: str = Form("")):
+    db = request.app.state.db
+    cfg = mailer.load_config(db)
+    if cfg is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    limiter = (_public_reset_limiter if webauth.is_public_listener(request)
+               else _reset_limiter)
+    if not limiter.allow():
+        return _forgot_page(
+            request, error="Too many requests, try again in a few minutes.",
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS)
+    # Nothing account-dependent happens on this thread -- not even the
+    # lookup -- so the response time says nothing about the account.
+    ident = identifier.strip()
+    _run_in_background(lambda: _send_reset_link(db, cfg, ident))
+    return _forgot_page(request, sent=True)
+
+
+@router.get("/reset-password", include_in_schema=False)
+def reset_password_form(request: Request, token: str = ""):
+    db = request.app.state.db
+    if mailer.load_config(db) is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    # Read-only check: a link scanner's prefetch must leave the token usable.
+    if not token or db.get_valid_reset_token(
+            webauth.hash_reset_token(token)) is None:
+        return _reset_invalid(request)
+    return _reset_page(request, token=token)
+
+
+@router.post("/reset-password", include_in_schema=False)
+def reset_password_submit(
+    request: Request,
+    token: str = Form(""),
+    password: str = Form(""),
+    confirm: str = Form(""),
+):
+    db = request.app.state.db
+    if mailer.load_config(db) is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    token_hash = webauth.hash_reset_token(token) if token else ""
+    row = db.get_valid_reset_token(token_hash) if token else None
+    if row is None:
+        return _reset_invalid(request)
+    _BAD = status.HTTP_400_BAD_REQUEST
+    if len(password) < _MIN_PASSWORD_LEN:
+        return _reset_page(
+            request, token=token, status_code=_BAD,
+            error=f"Password must be at least {_MIN_PASSWORD_LEN} characters.")
+    if password != confirm:
+        return _reset_page(request, token=token, status_code=_BAD,
+                           error="The two passwords don't match.")
+    # Re-check the account as it is NOW: disabled, or promoted out of a
+    # public-listener role since the link was issued, and the link is dead.
+    user = db.get_user(row["user_id"])
+    if (user is None or user["disabled"]
+            or user["role"] not in webauth.PUBLIC_LISTENER_ROLES):
+        return _reset_invalid(request)
+    new_hash = webauth.hash_password(password)
+    # Atomic: a concurrent second submit of the same token gets None here.
+    if db.consume_reset_token(token_hash, new_hash) is None:
+        return _reset_invalid(request)
+    # The reset does not sign anyone in. If this browser was signed in as the
+    # account, drop that session too (the pwfp check would anyway), so the
+    # notice below never refreshes a fingerprint for it.
+    if request.session.get("user_id") == user["id"]:
+        request.session.clear()
+    _after_password_change(request, user, new_hash)
+    return _no_leak(RedirectResponse("/login?reset=done",
+                                     status_code=_SEE_OTHER))
 
 
 # ---------------------------------------------------------------------------

@@ -12583,5 +12583,373 @@ class MyAccountTest(_RouteFixture):
         self.assertIsNone(self.db.get_valid_reset_token(th))
 
 
+class PasswordResetFlowTest(_RouteFixture):
+    """Forgot password -> emailed one-time link -> new password. The flow is
+    unauthenticated and internet-facing, so the anti-goals are the contract:
+    no account enumeration (same body, same status, no lookup on the request
+    thread), single-use tokens a GET never spends, and no Referer/caching
+    leak of the token.
+
+    The background work runs synchronously here: web._run_in_background is
+    replaced by a runner that calls the same exception guard the real one
+    uses. Mail is captured by replacing web.mailer.send_in_background."""
+
+    GENERIC = ("If that account has an email address on file, a reset link "
+               "is on its way. It works for 60 minutes.")
+    SMTP_PW = "s3cret-smtp-pw"
+
+    def setUp(self):
+        super().setUp()
+        self.client.base_url = "https://testserver"
+        web._reset_limiter = webauth.ResetRequestLimiter()
+        web._public_reset_limiter = webauth.ResetRequestLimiter()
+        self.cfg = mailer.MailConfig(
+            host="smtp.test", port=587, security="starttls", username="u",
+            password=self.SMTP_PW, sender="Seekr <seekr@test>",
+            base_url="https://seekr.example")
+        self.sent = []
+        self._mail_patches = [
+            patch.object(web.mailer, "load_config", return_value=self.cfg),
+            patch.object(web.mailer, "send_in_background",
+                         side_effect=self._capture),
+            patch.object(web, "_run_in_background",
+                         side_effect=lambda fn: web._guarded(fn)()),
+        ]
+        for p in self._mail_patches:
+            p.start()
+        self.dl_id = self.db.create_user(
+            "dl", webauth.hash_password("oldpass123"), "downloader", "DL",
+            email="dl@example.com")
+
+    def tearDown(self):
+        for p in reversed(self._mail_patches):
+            p.stop()
+        super().tearDown()
+
+    def _capture(self, cfg, to, subject, body):
+        self.sent.append((to, subject, body))
+
+    def _forgot(self, identifier, client=None):
+        return (client or self.client).post(
+            "/forgot-password", data={"identifier": identifier},
+            follow_redirects=False)
+
+    def _token_from_mail(self, index=-1):
+        body = self.sent[index][2]
+        m = re.search(r"https://seekr\.example/reset-password\?token=(\S+)",
+                      body)
+        self.assertIsNotNone(m, body)
+        return m.group(1)
+
+    def _reset(self, token, new="newpass123", confirm=None):
+        return self.client.post(
+            "/reset-password",
+            data={"token": token, "password": new,
+                  "confirm": new if confirm is None else confirm},
+            follow_redirects=False)
+
+    def _login(self, username, password, client=None):
+        return (client or self.client).post(
+            "/login", data={"username": username, "password": password},
+            follow_redirects=False)
+
+    def _request_link(self, identifier="dl"):
+        self.assertEqual(self._forgot(identifier).status_code, 200)
+        return self._token_from_mail()
+
+    @staticmethod
+    def _is_invalid_page(r):
+        return "This link is invalid or has expired." in r.text
+
+    # --- visibility ------------------------------------------------------
+
+    def test_routes_404_and_no_link_when_mail_unconfigured(self):
+        with patch.object(web.mailer, "load_config", return_value=None):
+            self.assertEqual(self.client.get("/forgot-password").status_code,
+                             404)
+            self.assertEqual(self._forgot("dl").status_code, 404)
+            self.assertEqual(
+                self.client.get("/reset-password?token=x").status_code, 404)
+            self.assertEqual(self._reset("x").status_code, 404)
+            self.assertNotIn("/forgot-password",
+                             self.client.get("/login").text)
+        self.assertEqual(self.sent, [])
+        # And with mail configured the link appears.
+        self.assertIn('href="/forgot-password"', self.client.get("/login").text)
+
+    # --- forgot: no enumeration -----------------------------------------
+
+    def test_forgot_response_identical_for_all_cases(self):
+        self.db.create_user("noemail", webauth.hash_password("pw123456"),
+                            "downloader", "NoEmail")
+        off = self.db.create_user("off", webauth.hash_password("pw123456"),
+                                  "downloader", "Off", email="off@example.com")
+        self.db.set_user_disabled(off, True)
+        self.db.create_user("usr", webauth.hash_password("pw123456"),
+                            "user", "Usr", email="usr@example.com")
+        responses = {}
+        for ident in ("nobody-here", "noemail", "off", "usr", "dl"):
+            r = self._forgot(ident)
+            responses[ident] = (r.status_code, r.text)
+        first = responses["nobody-here"]
+        self.assertEqual(first[0], 200)
+        self.assertIn(self.GENERIC, first[1])
+        for ident, resp in responses.items():
+            self.assertEqual(resp, first, ident)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][0], "dl@example.com")
+        self.assertEqual(self.sent[0][1], "Reset your Seekr password")
+
+    def test_forgot_does_no_lookup_on_request_thread(self):
+        deferred = []
+        with patch.object(web, "_run_in_background",
+                          side_effect=deferred.append), \
+                patch.object(self.db, "get_user_by_login") as lookup, \
+                patch.object(self.db, "issue_reset_token") as issue:
+            r = self._forgot("dl")
+            self.assertEqual(r.status_code, 200)
+            lookup.assert_not_called()
+            issue.assert_not_called()
+        self.assertEqual(len(deferred), 1)
+        self.assertEqual(self.sent, [])
+
+    def test_forgot_by_email_case_insensitive(self):
+        uid = self.db.create_user("bob", webauth.hash_password("pw123456"),
+                                  "downloader", "Bob")
+        self.db.update_user_email(uid, webauth.normalize_email(
+            " Bob@Example.COM "))
+        r = self._forgot("bob@example.com")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][0], "Bob@Example.COM")
+        # Surrounding whitespace in the form field is ignored too.
+        self._forgot("  BOB@EXAMPLE.COM  ")
+        self.assertEqual(len(self.sent), 2)
+
+    def test_forgot_get_renders_form(self):
+        r = self.client.get("/forgot-password")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('name="identifier"', r.text)
+
+    # --- the link --------------------------------------------------------
+
+    def test_link_flow_end_to_end(self):
+        token = self._request_link()
+        r = self.client.get(f"/reset-password?token={token}")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('name="token"', r.text)
+        self.assertIn(token, r.text)
+        r = self._reset(token)
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/login?reset=done")
+        # Not signed in by the reset.
+        self.assertIsNone(self.client.cookies.get("session"))
+        page = self.client.get("/login?reset=done").text
+        self.assertIn("Password changed, please sign in", page)
+        self.assertEqual(self._login("dl", "oldpass123").status_code, 401)
+        self.assertEqual(self._login("dl", "newpass123").status_code, 303)
+        # The password-changed notice followed the reset mail.
+        self.assertEqual(self.sent[-1][1], "Your Seekr password was changed")
+
+    def test_get_does_not_consume_token(self):
+        token = self._request_link()
+        for _ in range(3):
+            r = self.client.get(f"/reset-password?token={token}")
+            self.assertEqual(r.status_code, 200)
+            self.assertFalse(self._is_invalid_page(r))
+        self.assertEqual(self._reset(token).status_code, 303)
+
+    def test_get_without_or_with_bad_token_is_invalid_page(self):
+        for url in ("/reset-password", "/reset-password?token=",
+                    "/reset-password?token=not-a-real-token"):
+            r = self.client.get(url)
+            self.assertEqual(r.status_code, 400, url)
+            self.assertTrue(self._is_invalid_page(r), url)
+            self.assertIn('href="/forgot-password"', r.text)
+
+    def test_token_single_use(self):
+        token = self._request_link()
+        self.assertEqual(self._reset(token).status_code, 303)
+        r = self._reset(token, new="another123")
+        self.assertEqual(r.status_code, 400)
+        self.assertTrue(self._is_invalid_page(r))
+        self.assertTrue(webauth.verify_password(
+            "newpass123", self.db.get_user(self.dl_id)["password_hash"]))
+
+    def test_password_rules_rerender_form(self):
+        token = self._request_link()
+        r = self._reset(token, new="short")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("at least", r.text)
+        self.assertIn('name="token"', r.text)
+        r = self._reset(token, new="newpass123", confirm="newpass124")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("The two passwords don't match.", html.unescape(r.text))
+        # Neither attempt spent the token.
+        self.assertEqual(self._reset(token).status_code, 303)
+
+    def test_reset_signs_out_existing_sessions(self):
+        other = TestClient(main.app, base_url="https://testserver")
+        other.__enter__()
+        try:
+            self.assertEqual(self._login("dl", "oldpass123", other)
+                             .status_code, 303)
+            self.assertEqual(other.get("/ui/account").status_code, 200)
+            token = self._request_link()
+            self.assertEqual(self._reset(token).status_code, 303)
+            r = other.get("/ui/account", follow_redirects=False)
+            self.assertEqual(r.status_code, 303)
+            self.assertIn("/login", r.headers["location"])
+        finally:
+            other.__exit__(None, None, None)
+
+    def test_reset_from_own_signed_in_browser_signs_it_out(self):
+        self.assertEqual(self._login("dl", "oldpass123").status_code, 303)
+        token = self._request_link()
+        self.assertEqual(self._reset(token).status_code, 303)
+        r = self.client.get("/ui/account", follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("/login", r.headers["location"])
+
+    def test_reset_clears_must_change_and_works_with_expired_temp(self):
+        uid = self.db.create_user(
+            "tmp", webauth.hash_password("temppass1"), "downloader", "Tmp",
+            email="tmp@example.com", temporary=True)
+        old = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+        with self.db._tx() as conn:
+            conn.execute(
+                "UPDATE users SET temp_password_set_at = ? WHERE id = ?",
+                (old, uid))
+        self.assertEqual(self._login("tmp", "temppass1").status_code, 401)
+        token = self._request_link("tmp")
+        self.assertEqual(self.sent[-1][0], "tmp@example.com")
+        self.assertEqual(self._reset(token, new="mychoice123").status_code,
+                         303)
+        row = self.db.get_user(uid)
+        self.assertEqual(row["must_change_password"], 0)
+        self.assertIsNone(row["temp_password_set_at"])
+        r = self._login("tmp", "mychoice123")
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui")
+
+    def test_old_link_dead_after_admin_sets_password(self):
+        token = self._request_link()
+        with patch.multiple(web, _csrf_header_ok=lambda request: True,
+                            _csrf_value_ok=lambda request, token: True):
+            r = self.client.post(
+                f"/ui/users/{self.dl_id}/password", headers=_HEADERS,
+                data={"password": "adminset123"}, follow_redirects=False)
+        self.assertIn(r.status_code, (200, 303))
+        r = self.client.get(f"/reset-password?token={token}")
+        self.assertTrue(self._is_invalid_page(r))
+        r = self._reset(token)
+        self.assertEqual(r.status_code, 400)
+        self.assertTrue(self._is_invalid_page(r))
+        self.assertTrue(webauth.verify_password(
+            "adminset123", self.db.get_user(self.dl_id)["password_hash"]))
+
+    def test_promoted_after_issue_refused(self):
+        token = self._request_link()
+        self.db.update_user_role(self.dl_id, "user")
+        r = self._reset(token)
+        self.assertEqual(r.status_code, 400)
+        self.assertTrue(self._is_invalid_page(r))
+        self.assertTrue(webauth.verify_password(
+            "oldpass123", self.db.get_user(self.dl_id)["password_hash"]))
+
+    def test_disabled_after_issue_refused(self):
+        token = self._request_link()
+        self.db.set_user_disabled(self.dl_id, True)
+        r = self._reset(token)
+        self.assertEqual(r.status_code, 400)
+        self.assertTrue(self._is_invalid_page(r))
+
+    def test_reset_page_headers(self):
+        token = self._request_link()
+        responses = [
+            self.client.get(f"/reset-password?token={token}"),
+            self.client.get("/reset-password?token=bogus"),
+            self._reset(token, new="short"),
+            self._reset("bogus"),
+            self._reset(token),
+            self.client.get("/forgot-password"),
+            self._forgot("dl"),
+        ]
+        for r in responses:
+            self.assertEqual(r.headers.get("referrer-policy"), "no-referrer",
+                             r.request.url)
+            self.assertIn("no-store", r.headers.get("cache-control", ""),
+                          r.request.url)
+
+    def test_reset_pages_load_nothing_third_party(self):
+        token = self._request_link()
+        for r in (self.client.get(f"/reset-password?token={token}"),
+                  self.client.get("/forgot-password")):
+            for url in re.findall(r'(?:src|href)="([^"]+)"', r.text):
+                self.assertFalse(url.startswith(("http:", "https:", "//")),
+                                 url)
+
+    # --- limits and failures --------------------------------------------
+
+    def test_forgot_limiter_429(self):
+        web._reset_limiter = webauth.ResetRequestLimiter(global_max=1)
+        self.assertEqual(self._forgot("dl").status_code, 200)
+        r = self._forgot("dl")
+        self.assertEqual(r.status_code, 429)
+        self.assertIn("Too many requests, try again in a few minutes.", r.text)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_per_account_cap_is_silent(self):
+        for _ in range(5):
+            r = self._forgot("dl")
+            self.assertEqual(r.status_code, 200)
+            self.assertIn(self.GENERIC, r.text)
+        self.assertEqual(len(self.sent), 3)
+
+    def test_smtp_failure_still_generic(self):
+        def boom(cfg, to, subject, body):
+            raise RuntimeError("smtp relay down")
+        with patch.object(web.mailer, "send_in_background", side_effect=boom), \
+                self.assertLogs(web.log, level="ERROR") as logs:
+            r = self._forgot("dl")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(self.GENERIC, r.text)
+        joined = "\n".join(logs.output)
+        self.assertIn("smtp relay down", joined)
+        self.assertNotIn(self.SMTP_PW, joined)
+
+    def test_public_listener_paths_reachable(self):
+        saved = main.app.state.public_port
+        main.app.state.public_port = 8080
+        try:
+            self.client.base_url = "https://testserver:8080"
+            self.assertEqual(self.client.get("/forgot-password").status_code,
+                             200)
+            r = self._forgot("dl")
+            self.assertEqual(r.status_code, 200)
+            token = self._token_from_mail()
+            self.assertEqual(
+                self.client.get(f"/reset-password?token={token}").status_code,
+                200)
+            self.assertEqual(self._reset(token).status_code, 303)
+            self.assertEqual(self._login("dl", "newpass123").status_code, 303)
+        finally:
+            main.app.state.public_port = saved
+
+    def test_public_listener_has_its_own_limiter(self):
+        saved = main.app.state.public_port
+        main.app.state.public_port = 8080
+        web._public_reset_limiter = webauth.ResetRequestLimiter(global_max=1)
+        try:
+            self.client.base_url = "https://testserver:8080"
+            self.assertEqual(self._forgot("dl").status_code, 200)
+            self.assertEqual(self._forgot("dl").status_code, 429)
+            # The tailnet listener is unaffected by the public spray.
+            self.client.base_url = "https://testserver"
+            self.assertEqual(self._forgot("dl").status_code, 200)
+        finally:
+            main.app.state.public_port = saved
+
+
 if __name__ == "__main__":
     unittest.main()
