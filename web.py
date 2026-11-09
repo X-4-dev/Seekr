@@ -69,6 +69,7 @@ import artistsplit
 import downloader
 import fleet
 import collectionscan
+import mailer
 import settings as settings_catalog
 import storage
 import webauth
@@ -1120,7 +1121,20 @@ def login_submit(
         log.warning(
             "refused public-listener sign-in for %r: role %r may only sign "
             "in over the private listener", user["username"], user["role"])
-    if not password_ok or user is None or user["disabled"] or role_refused:
+    # A temporary password left unused past its lifetime stops working. Same
+    # generic refusal as a wrong password (the caller might not be its owner);
+    # the operator gets the reason in the log, the owner asks for a new one
+    # or resets by email.
+    temp_expired = (
+        password_ok and user is not None and not user["disabled"]
+        and not role_refused
+        and webauth.temp_password_expired(user, mailer.temp_password_days(db))
+    )
+    if temp_expired:
+        log.warning("refused sign-in for %r: temporary password expired",
+                    username)
+    if (not password_ok or user is None or user["disabled"] or role_refused
+            or temp_expired):
         throttle.record_failure(username)
         return templates.TemplateResponse(
             request,
@@ -1138,6 +1152,92 @@ def login_submit(
     # request, so a password reset revokes this session immediately.
     request.session["pwfp"] = webauth.hash_fingerprint(user["password_hash"])
     request.session["csrf"] = secrets.token_urlsafe(32)
+    if user["must_change_password"]:
+        return RedirectResponse(webauth.MUST_CHANGE_PATH, status_code=_SEE_OTHER)
+    return RedirectResponse("/ui", status_code=_SEE_OTHER)
+
+
+def _after_password_change(request: Request, user: dict, new_hash: str) -> None:
+    """Bookkeeping after `user`'s password became `new_hash`.
+
+    Refreshes this session's fingerprint when the account is the session's
+    own, so changing your password doesn't sign you out mid-page (every
+    OTHER session of the account is revoked on its next request by the
+    middleware's check). Then sends the password-changed notice, when mail is
+    configured and the account has an email on file -- in the background, so
+    a slow relay never holds up the response."""
+    if user["id"] == request.session.get("user_id"):
+        request.session["pwfp"] = webauth.hash_fingerprint(new_hash)
+    email = user.get("email")
+    if not email:
+        return
+    cfg = mailer.load_config(request.app.state.db)
+    if cfg is None:
+        return
+    subject, body = mailer.password_changed_message(user["username"])
+    mailer.send_in_background(cfg, email, subject, body)
+
+
+def _session_user(request: Request) -> Optional[dict]:
+    """The signed-in account's live row, or None for no session (an API-key
+    caller) or a vanished row."""
+    user_id = request.session.get("user_id")
+    if user_id is None:
+        return None
+    return request.app.state.db.get_user(user_id)
+
+
+def _set_password_page(request: Request, error: Optional[str] = None,
+                       status_code: int = status.HTTP_200_OK):
+    return templates.TemplateResponse(
+        request,
+        "set_password.html",
+        {"csrf": request.session.get("csrf", ""), "error": error,
+         "min_len": _MIN_PASSWORD_LEN},
+        status_code=status_code,
+    )
+
+
+@router.get(webauth.MUST_CHANGE_PATH, include_in_schema=False)
+def set_password_form(request: Request):
+    user = _session_user(request)
+    if user is None or not user["must_change_password"]:
+        return RedirectResponse("/ui", status_code=_SEE_OTHER)
+    return _set_password_page(request)
+
+
+@router.post(webauth.MUST_CHANGE_PATH, include_in_schema=False)
+def set_password_submit(
+    request: Request,
+    password: str = Form(""),
+    confirm: str = Form(""),
+    csrf: str = Form(""),
+):
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    user = _session_user(request)
+    if user is None or not user["must_change_password"]:
+        return RedirectResponse("/ui", status_code=_SEE_OTHER)
+    _BAD = status.HTTP_400_BAD_REQUEST
+    if len(password) < _MIN_PASSWORD_LEN:
+        return _set_password_page(
+            request,
+            error=f"Password must be at least {_MIN_PASSWORD_LEN} characters.",
+            status_code=_BAD,
+        )
+    if password != confirm:
+        return _set_password_page(
+            request, error="The two passwords don't match.", status_code=_BAD)
+    if webauth.verify_password(password, user["password_hash"]):
+        return _set_password_page(
+            request,
+            error="Choose a password different from the temporary one.",
+            status_code=_BAD,
+        )
+    new_hash = webauth.hash_password(password)
+    request.app.state.db.update_user_password(user["id"], new_hash,
+                                              temporary=False)
+    _after_password_change(request, user, new_hash)
     return RedirectResponse("/ui", status_code=_SEE_OTHER)
 
 
@@ -7441,7 +7541,10 @@ def users_create(
     # No look-before-insert: the UNIQUE COLLATE NOCASE constraint is the
     # arbiter, so two concurrent creates can't slip past a pre-check.
     try:
-        db.create_user(username, webauth.hash_password(password), role, name)
+        # The admin chose this password, so it is temporary: the new account
+        # must pick its own at first sign-in.
+        db.create_user(username, webauth.hash_password(password), role, name,
+                       temporary=True)
     except sqlite3.IntegrityError:
         return _users_page(
             request, error=f"User “{username}” already exists.", status_code=_BAD
@@ -7498,7 +7601,8 @@ def users_set_password(
     if not _csrf_value_ok(request, csrf):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     db = request.app.state.db
-    if db.get_user(user_id) is None:
+    target = db.get_user(user_id)
+    if target is None:
         return _users_page(
             request, error="No such user.", status_code=status.HTTP_404_NOT_FOUND
         )
@@ -7509,12 +7613,15 @@ def users_set_password(
             status_code=status.HTTP_400_BAD_REQUEST,
         )
     new_hash = webauth.hash_password(password)
-    db.update_user_password(user_id, new_hash)
     if user_id == request.session.get("user_id"):
-        # Changing your own password shouldn't log you out mid-page; refresh
-        # this session's fingerprint. Every OTHER session of the target user
-        # is revoked on its next request by the middleware's check.
-        request.session["pwfp"] = webauth.hash_fingerprint(new_hash)
+        # Your own row: you chose it, so it isn't temporary. Keeps this
+        # session signed in and sends the changed notice.
+        db.update_user_password(user_id, new_hash, temporary=False)
+        _after_password_change(request, target, new_hash)
+    else:
+        # Someone else's: a temporary password they must replace at their
+        # next sign-in. Their live sessions die on the fingerprint check.
+        db.update_user_password(user_id, new_hash, temporary=True)
     return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
 
 

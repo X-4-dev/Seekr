@@ -6366,6 +6366,263 @@ class DisabledAccountTest(_RouteFixture):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ForcedPasswordChangeTest(_RouteFixture):
+    """Temporary passwords: an account an admin set up (or reset) must choose
+    its own password before it can reach anything else, and a temporary
+    password that sat unused too long stops working at sign-in."""
+
+    _SET = "/ui/account/set-password"
+
+    def setUp(self):
+        super().setUp()
+        self.client.base_url = "https://testserver"
+        self.admin_id = self.db.create_user(
+            "admin", webauth.hash_password("adminpass1"), "admin", "Admin"
+        )
+        self.dl_id = self.db.create_user(
+            "dl", webauth.hash_password("temppass1"), "downloader", "Downie",
+            temporary=True,
+        )
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def _login(self, username, password):
+        return self.client.post(
+            "/login",
+            data={"username": username, "password": password},
+            follow_redirects=False,
+        )
+
+    def _csrf(self):
+        r = self.client.get(self._SET)
+        self.assertEqual(r.status_code, 200)
+        m = re.search(r'name="csrf" value="([^"]+)"', r.text)
+        self.assertIsNotNone(m, "set-password page carries no CSRF field")
+        return m.group(1)
+
+    def _set(self, password, confirm, csrf=None):
+        return self.client.post(
+            self._SET,
+            data={"password": password, "confirm": confirm,
+                  "csrf": csrf if csrf is not None else self._csrf()},
+            follow_redirects=False,
+        )
+
+    def test_login_with_temp_redirects_to_set_password(self):
+        r = self._login("dl", "temppass1")
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui/account/set-password")
+
+    def test_must_change_session_blocked_everywhere(self):
+        self.db.create_user("u", webauth.hash_password("temppass2"), "user",
+                            "You", temporary=True)
+        self.db.create_user("a2", webauth.hash_password("temppass3"), "admin",
+                            "Admin2", temporary=True)
+        for username, password in (("dl", "temppass1"), ("u", "temppass2"),
+                                   ("a2", "temppass3")):
+            self.client.cookies.clear()
+            self.assertEqual(self._login(username, password).status_code, 303,
+                             username)
+            r = self.client.get("/ui", follow_redirects=False)
+            self.assertEqual(r.status_code, 303, username)
+            self.assertEqual(r.headers["location"], self._SET, username)
+            # A polling fragment must never get a 303 (htmx would paste the
+            # set-password page into the fragment and poll again).
+            r = self.client.get("/ui/partials/artists",
+                                headers={"HX-Request": "true"},
+                                follow_redirects=False)
+            self.assertEqual(r.status_code, 401, username)
+            self.assertEqual(r.headers.get("HX-Redirect"), self._SET, username)
+            with self._no_csrf():
+                r = self.client.post("/ui/account/email",
+                                     data={"email": "x@example.com"},
+                                     follow_redirects=False)
+            self.assertEqual(r.status_code, 403, username)
+            # The JSON API with a session is refused too.
+            r = self.client.get("/artists", follow_redirects=False)
+            self.assertEqual(r.status_code, 403, username)
+            # The page itself stays reachable.
+            self.assertEqual(self.client.get(self._SET).status_code, 200,
+                             username)
+
+    def test_logout_allowed_while_must_change(self):
+        self._login("dl", "temppass1")
+        csrf = self._csrf()
+        r = self.client.post("/logout", data={"csrf": csrf},
+                             follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/login")
+        r = self.client.get("/ui", follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("/login", r.headers["location"])
+
+    def test_set_password_page_offers_sign_out(self):
+        self._login("dl", "temppass1")
+        body = self.client.get(self._SET).text
+        self.assertIn('action="/logout"', body)
+
+    def test_set_password_rejects_same_as_temp_short_and_mismatch(self):
+        self._login("dl", "temppass1")
+        r = self._set("temppass1", "temppass1")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("Choose a password different from the temporary one.",
+                      r.text)
+        r = self._set("short", "short")
+        self.assertEqual(r.status_code, 400)
+        r = self._set("newpass123", "newpass124")
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.db.get_user(self.dl_id)["must_change_password"], 1)
+
+    def test_set_password_bad_csrf_refused(self):
+        self._login("dl", "temppass1")
+        r = self._set("newpass123", "newpass123", csrf="nope")
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(self.db.get_user(self.dl_id)["must_change_password"], 1)
+
+    def test_set_password_success_clears_flag_and_unlocks(self):
+        self._login("dl", "temppass1")
+        r = self._set("newpass123", "newpass123")
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui")
+        row = self.db.get_user(self.dl_id)
+        self.assertEqual(row["must_change_password"], 0)
+        self.assertIsNone(row["temp_password_set_at"])
+        self.assertTrue(webauth.verify_password("newpass123",
+                                                row["password_hash"]))
+        # Same session, still signed in (its fingerprint was refreshed).
+        self.assertEqual(self.client.get("/ui").status_code, 200)
+        # And the page now just bounces to the Library.
+        r = self.client.get(self._SET, follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui")
+
+    def test_set_password_success_sends_notice_when_mail_and_email(self):
+        self.db.update_user_email(self.dl_id, "dl@example.com")
+        self._login("dl", "temppass1")
+        cfg = object()
+        with patch.object(web.mailer, "load_config", return_value=cfg), \
+                patch.object(web.mailer, "send_in_background") as send:
+            r = self._set("newpass123", "newpass123")
+        self.assertEqual(r.status_code, 303)
+        send.assert_called_once()
+        args = send.call_args.args
+        self.assertIs(args[0], cfg)
+        self.assertEqual(args[1], "dl@example.com")
+        self.assertEqual(args[2], "Your Seekr password was changed")
+
+    def test_set_password_no_notice_without_email(self):
+        self._login("dl", "temppass1")
+        with patch.object(web.mailer, "load_config", return_value=object()), \
+                patch.object(web.mailer, "send_in_background") as send:
+            self._set("newpass123", "newpass123")
+        send.assert_not_called()
+
+    def test_expired_temp_password_generic_401(self):
+        old = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+        with self.db._tx() as conn:
+            conn.execute("UPDATE users SET temp_password_set_at = ? WHERE id = ?",
+                         (old, self.dl_id))
+        r = self._login("dl", "temppass1")
+        self.assertEqual(r.status_code, 401)
+        self.assertIn("Incorrect username or password", r.text)
+        # base.html's script comments say "expired" (the session one), so
+        # check the visible error, and that the whole page is byte-for-byte
+        # the wrong-password page.
+        errors = re.findall(r'<p class="error">(.*?)</p>', r.text, re.S)
+        self.assertEqual(errors, ["Incorrect username or password."])
+        self.assertNotIn("expired", errors[0].lower())
+        wrong = self._login("dl", "wrongpass1")
+        self.assertEqual(wrong.status_code, 401)
+        self.assertEqual(r.text, wrong.text)
+
+    def test_admin_create_and_set_password_mark_temporary(self):
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/users/create", headers=_HEADERS,
+                data={"username": "newbie", "name": "Newbie",
+                      "password": "startpass1", "role": "downloader"},
+                follow_redirects=False,
+            )
+        self.assertEqual(r.status_code, 303)
+        row = self.db.get_user_by_username("newbie")
+        self.assertEqual(row["must_change_password"], 1)
+        self.assertIsNotNone(row["temp_password_set_at"])
+        bob = self.db.create_user("bob", webauth.hash_password("bobpass123"),
+                                  "user", "Bob")
+        self.assertEqual(self.db.get_user(bob)["must_change_password"], 0)
+        with self._no_csrf():
+            r = self.client.post(
+                f"/ui/users/{bob}/password", headers=_HEADERS,
+                data={"password": "resetpass1"}, follow_redirects=False,
+            )
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(self.db.get_user(bob)["must_change_password"], 1)
+
+    def test_admin_set_own_password_not_temporary(self):
+        self.assertEqual(self._login("admin", "adminpass1").status_code, 303)
+        with self._no_csrf():
+            r = self.client.post(
+                f"/ui/users/{self.admin_id}/password",
+                data={"password": "adminpass2"}, follow_redirects=False,
+            )
+        self.assertEqual(r.status_code, 303)
+        row = self.db.get_user(self.admin_id)
+        self.assertEqual(row["must_change_password"], 0)
+        self.assertTrue(webauth.verify_password("adminpass2",
+                                                row["password_hash"]))
+        # Still signed in, and not gated.
+        self.assertEqual(self.client.get("/ui").status_code, 200)
+
+    def test_api_create_temporary_default_and_opt_out(self):
+        r = self.client.post("/users", headers=_HEADERS, json={
+            "username": "apitemp", "password": "apipass12",
+            "role": "downloader", "name": "Api Temp"})
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(
+            self.db.get_user_by_username("apitemp")["must_change_password"], 1)
+        r = self.client.post("/users", headers=_HEADERS, json={
+            "username": "apiperm", "password": "apipass12",
+            "role": "downloader", "name": "Api Perm", "temporary": False})
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(
+            self.db.get_user_by_username("apiperm")["must_change_password"], 0)
+
+    def test_api_set_password_temporary_default_and_opt_out(self):
+        r = self.client.put(f"/users/{self.admin_id}/password",
+                            headers=_HEADERS, json={"password": "apipass12"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.db.get_user(self.admin_id)["must_change_password"], 1)
+        r = self.client.put(f"/users/{self.admin_id}/password",
+                            headers=_HEADERS,
+                            json={"password": "apipass13", "temporary": False})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.db.get_user(self.admin_id)["must_change_password"], 0)
+
+    def test_api_key_without_session_unaffected(self):
+        # The flag is on a row, not on a key caller: keyed API calls carry on.
+        r = self.client.get("/artists", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+
+    def test_existing_user_without_flag_unaffected(self):
+        r = self._login("admin", "adminpass1")
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui")
+        self.assertEqual(self.client.get("/ui").status_code, 200)
+        r = self.client.get("/ui/partials/artists",
+                            headers={"HX-Request": "true"},
+                            follow_redirects=False)
+        self.assertEqual(r.status_code, 200)
+        r = self.client.get(self._SET, follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui")
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class RoleAccessTest(_RouteFixture):
     """End-to-end role gating: a downloader session reaches only the Library
     and artist/download surface; admin pages bounce and mutations 403. Uses a

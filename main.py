@@ -45,6 +45,7 @@ from matching import normalize_title, strip_disambiguation
 from web import artist_rewrite_guard, router as web_router
 from webauth import (
     MIN_PASSWORD_LEN,
+    MUST_CHANGE_PATH,
     NAME_RULE,
     PUBLIC_LISTENER_ROLES,
     ROLE_ADMIN,
@@ -57,6 +58,7 @@ from webauth import (
     is_public,
     is_public_listener,
     is_ui_path,
+    must_change_allows,
     public_port_from_env,
     valid_name,
     valid_username,
@@ -732,10 +734,14 @@ class UserCreateRequest(BaseModel):
     password: str
     role: str
     name: str
+    # A temporary password must be replaced at first sign-in. Default True:
+    # a password someone else chose shouldn't stay the account's password.
+    temporary: bool = True
 
 
 class UserPasswordRequest(BaseModel):
     password: str
+    temporary: bool = True
 
 
 class UserRoleRequest(BaseModel):
@@ -1044,6 +1050,26 @@ async def _auth_middleware(request, call_next):
         # cookie expiry. Mirrors the role refresh above.
         if request.session.get("name") != user["name"]:
             request.session["name"] = user["name"]
+        # Forced password change: an account holding a temporary password
+        # (admin-created or admin-reset) reaches only the set-password page,
+        # sign-out and the public paths until it picks its own. Read off the
+        # live row, not a session flag, so it can't go stale either way. Every
+        # role, admins included, and ahead of the role gate. API-key callers
+        # with no session never get here.
+        if (user["must_change_password"]
+                and not must_change_allows(request.method, path)):
+            # A partial must not get a 303: htmx would paste the page into
+            # the fragment, and a polling fragment would loop on it.
+            if _is_htmx_partial(request):
+                return Response(status_code=status.HTTP_401_UNAUTHORIZED,
+                                headers={"HX-Redirect": MUST_CHANGE_PATH})
+            if request.method == "GET" and is_ui_path(path):
+                return RedirectResponse(MUST_CHANGE_PATH,
+                                        status_code=status.HTTP_303_SEE_OTHER)
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": "Password change required"},
+            )
     # Role gate: a restricted session (downloader/user) may reach only its
     # allowlisted surface (webauth.can_access). This is the real security
     # boundary — templates merely hide what's denied here. Admins and key-only
@@ -2762,7 +2788,8 @@ def create_user(body: UserCreateRequest):
     # arbiter, so two concurrent creates can't slip past a pre-check.
     try:
         user_id = db.create_user(
-            username, hash_password(body.password), body.role, name
+            username, hash_password(body.password), body.role, name,
+            temporary=body.temporary,
         )
     except sqlite3.IntegrityError:
         raise HTTPException(409, f"user '{username}' already exists")
@@ -2777,7 +2804,8 @@ def set_user_password(user_id: int, body: UserPasswordRequest):
         raise HTTPException(
             400, f"password must be at least {MIN_PASSWORD_LEN} characters"
         )
-    db.update_user_password(user_id, hash_password(body.password))
+    db.update_user_password(user_id, hash_password(body.password),
+                            temporary=body.temporary)
     return {"status": "ok", "id": user_id}
 
 
