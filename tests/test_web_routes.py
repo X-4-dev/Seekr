@@ -43,6 +43,7 @@ except Exception:  # pragma: no cover - exercised only without httpx
 import art_cache
 import collectionscan
 import downloader
+import mailer
 import main
 import sourcelookup
 import storage
@@ -12414,6 +12415,172 @@ class AbandonedStreamLoggingTest(unittest.TestCase):
                 stream.close()
             self.assertTrue(web._flush_stream_logs(timeout=5))
         self.assertEqual(calls, [(1, "aborted")])
+
+
+class MyAccountTest(_RouteFixture):
+    """The My account page: any signed-in role can set or remove its email
+    and change its own password, each behind the current password."""
+
+    _PAGE = "/ui/account"
+
+    def setUp(self):
+        super().setUp()
+        self.client.base_url = "https://testserver"
+        self.uid = self.db.create_user(
+            "bob", webauth.hash_password("oldpass123"), "downloader", "Bob")
+
+    def _login(self, username="bob", password="oldpass123", client=None):
+        c = client or self.client
+        r = c.post("/login", data={"username": username, "password": password},
+                   follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        return c
+
+    def _csrf(self, client=None):
+        r = (client or self.client).get(self._PAGE)
+        self.assertEqual(r.status_code, 200)
+        m = re.search(r'name="csrf" value="([^"]+)"', r.text)
+        self.assertIsNotNone(m)
+        return m.group(1)
+
+    def _email(self, email, current="oldpass123", csrf=None, client=None):
+        c = client or self.client
+        return c.post(
+            self._PAGE + "/email",
+            data={"email": email, "current_password": current,
+                  "csrf": csrf if csrf is not None else self._csrf(c)},
+            follow_redirects=False)
+
+    def _password(self, new="newpass123", confirm=None, current="oldpass123",
+                  client=None):
+        c = client or self.client
+        return c.post(
+            self._PAGE + "/password",
+            data={"current_password": current, "password": new,
+                  "confirm": new if confirm is None else confirm,
+                  "csrf": self._csrf(c)},
+            follow_redirects=False)
+
+    def test_account_page_reachable_by_each_role(self):
+        for role in ("downloader", "user", "admin"):
+            self.client.cookies.clear()
+            self.db.create_user(f"u_{role}", webauth.hash_password("pw123456"),
+                                role, f"Name {role}")
+            self._login(f"u_{role}", "pw123456")
+            r = self.client.get(self._PAGE)
+            self.assertEqual(r.status_code, 200, role)
+            self.assertIn(f"u_{role}", r.text)
+            self.assertIn("/ui/account", self.client.get("/ui").text, role)
+
+    def test_set_email_requires_current_password(self):
+        self._login()
+        r = self._email("bob@example.com", current="wrong-password")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("Current password is incorrect.", r.text)
+        self.assertIsNone(self.db.get_user(self.uid)["email"])
+
+    def test_set_email_bad_csrf_refused(self):
+        self._login()
+        r = self._email("bob@example.com", csrf="nope")
+        self.assertEqual(r.status_code, 403)
+        self.assertIsNone(self.db.get_user(self.uid)["email"])
+
+    def test_set_email_invalid_400(self):
+        self._login()
+        r = self._email("not-an-email")
+        self.assertEqual(r.status_code, 400)
+        self.assertIsNone(self.db.get_user(self.uid)["email"])
+
+    def test_set_email_normalised_and_saved(self):
+        self._login()
+        r = self._email(" Bob@Example.COM ")
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui/account?saved=email")
+        self.assertEqual(self.db.get_user(self.uid)["email"], "Bob@Example.COM")
+        page = self.client.get("/ui/account?saved=email").text
+        self.assertIn("Email saved.", page)
+
+    def test_duplicate_email_case_insensitive_409(self):
+        self.db.create_user("other", webauth.hash_password("pw123456"),
+                            "user", "Other", email="Bob@Example.com")
+        self._login()
+        r = self._email("bob@EXAMPLE.com")
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("That email is already used by another account.", r.text)
+        self.assertIsNone(self.db.get_user(self.uid)["email"])
+
+    def test_remove_email_with_blank(self):
+        self.db.update_user_email(self.uid, "bob@example.com")
+        self._login()
+        r = self._email("   ")
+        self.assertEqual(r.status_code, 303)
+        self.assertIsNone(self.db.get_user(self.uid)["email"])
+
+    def test_email_change_notifies_old_address(self):
+        self.db.update_user_email(self.uid, "old@example.com")
+        self._login()
+        cfg = object()
+        with patch.object(mailer, "load_config", return_value=cfg), \
+                patch.object(mailer, "send_in_background") as send:
+            r = self._email("new@example.com")
+            self.assertEqual(r.status_code, 303)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], cfg)
+        self.assertEqual(send.call_args.args[1], "old@example.com")
+
+    def test_email_change_no_notice_without_old_address_or_same(self):
+        self._login()
+        with patch.object(mailer, "load_config", return_value=object()), \
+                patch.object(mailer, "send_in_background") as send:
+            self.assertEqual(self._email("new@example.com").status_code, 303)
+            send.assert_not_called()
+            # Same address, different case: nothing changed, nobody told.
+            self.assertEqual(self._email("NEW@example.com").status_code, 303)
+            send.assert_not_called()
+
+    def test_change_password_keeps_session_and_revokes_others(self):
+        self._login()
+        other = TestClient(main.app, base_url="https://testserver")
+        other.__enter__()
+        try:
+            self._login(client=other)
+            self.assertEqual(other.get(self._PAGE).status_code, 200)
+            r = self._password()
+            self.assertEqual(r.status_code, 303)
+            self.assertEqual(r.headers["location"], "/ui/account?saved=password")
+            row = self.db.get_user(self.uid)
+            self.assertTrue(webauth.verify_password("newpass123",
+                                                    row["password_hash"]))
+            self.assertEqual(self.client.get(self._PAGE).status_code, 200)
+            r2 = other.get(self._PAGE, follow_redirects=False)
+            self.assertIn(r2.status_code, (303, 401))
+        finally:
+            other.__exit__(None, None, None)
+
+    def test_change_password_wrong_current_400(self):
+        self._login()
+        r = self._password(current="wrong-password")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("Current password is incorrect.", r.text)
+        self.assertTrue(webauth.verify_password(
+            "oldpass123", self.db.get_user(self.uid)["password_hash"]))
+
+    def test_change_password_short_and_mismatch_400(self):
+        self._login()
+        self.assertEqual(self._password(new="short").status_code, 400)
+        r = self._password(new="newpass123", confirm="newpass124")
+        self.assertEqual(r.status_code, 400)
+        self.assertTrue(webauth.verify_password(
+            "oldpass123", self.db.get_user(self.uid)["password_hash"]))
+
+    def test_change_password_invalidates_reset_tokens(self):
+        raw = "raw-reset-token"
+        th = webauth.hash_reset_token(raw)
+        self.assertTrue(self.db.issue_reset_token(self.uid, th))
+        self.assertIsNotNone(self.db.get_valid_reset_token(th))
+        self._login()
+        self.assertEqual(self._password().status_code, 303)
+        self.assertIsNone(self.db.get_valid_reset_token(th))
 
 
 if __name__ == "__main__":

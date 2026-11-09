@@ -1241,6 +1241,110 @@ def set_password_submit(
     return RedirectResponse("/ui", status_code=_SEE_OTHER)
 
 
+def _notify_email_change(db, user: dict, new_email: Optional[str]) -> None:
+    """Tell the OLD address that the account's email changed, when mail is
+    configured and the old address is set and really differs (compared
+    case-insensitively) from the new one. Background send, never raises."""
+    old = user.get("email")
+    if not old or (new_email and old.lower() == new_email.lower()):
+        return
+    cfg = mailer.load_config(db)
+    if cfg is None:
+        return
+    subject, body = mailer.email_changed_message(user["username"], new_email)
+    mailer.send_in_background(cfg, old, subject, body)
+
+
+def _account_page(request: Request, user: dict, *,
+                  error: Optional[str] = None, saved: str = "",
+                  status_code: int = status.HTTP_200_OK):
+    return templates.TemplateResponse(
+        request,
+        "account.html",
+        _ctx(request, nav_active="account", account=user, error=error,
+             saved=saved, min_len=_MIN_PASSWORD_LEN),
+        status_code=status_code,
+    )
+
+
+@router.get("/ui/account", include_in_schema=False)
+def account_page(request: Request, saved: str = ""):
+    user = _session_user(request)
+    if user is None:
+        return RedirectResponse("/login", status_code=_SEE_OTHER)
+    return _account_page(request, user,
+                         saved=saved if saved in ("email", "password") else "")
+
+
+@router.post("/ui/account/email", include_in_schema=False)
+def account_email_submit(
+    request: Request,
+    email: str = Form(""),
+    current_password: str = Form(""),
+    csrf: str = Form(""),
+):
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    user = _session_user(request)
+    if user is None:
+        return RedirectResponse("/login", status_code=_SEE_OTHER)
+    _BAD = status.HTTP_400_BAD_REQUEST
+    if not webauth.verify_password(current_password, user["password_hash"]):
+        return _account_page(request, user,
+                             error="Current password is incorrect.",
+                             status_code=_BAD)
+    new_email = webauth.normalize_email(email)
+    if new_email is not None and not webauth.valid_email(new_email):
+        return _account_page(request, user,
+                             error="Enter a valid email address.",
+                             status_code=_BAD)
+    db = request.app.state.db
+    try:
+        db.update_user_email(user["id"], new_email)
+    except sqlite3.IntegrityError:
+        return _account_page(
+            request, user,
+            error="That email is already used by another account.",
+            status_code=status.HTTP_409_CONFLICT)
+    _notify_email_change(db, user, new_email)
+    return RedirectResponse("/ui/account?saved=email", status_code=_SEE_OTHER)
+
+
+@router.post("/ui/account/password", include_in_schema=False)
+def account_password_submit(
+    request: Request,
+    current_password: str = Form(""),
+    password: str = Form(""),
+    confirm: str = Form(""),
+    csrf: str = Form(""),
+):
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    user = _session_user(request)
+    if user is None:
+        return RedirectResponse("/login", status_code=_SEE_OTHER)
+    _BAD = status.HTTP_400_BAD_REQUEST
+    if not webauth.verify_password(current_password, user["password_hash"]):
+        return _account_page(request, user,
+                             error="Current password is incorrect.",
+                             status_code=_BAD)
+    if len(password) < _MIN_PASSWORD_LEN:
+        return _account_page(
+            request, user,
+            error=f"Password must be at least {_MIN_PASSWORD_LEN} characters.",
+            status_code=_BAD)
+    if password != confirm:
+        return _account_page(request, user,
+                             error="The two passwords don't match.",
+                             status_code=_BAD)
+    new_hash = webauth.hash_password(password)
+    request.app.state.db.update_user_password(user["id"], new_hash,
+                                              temporary=False)
+    _after_password_change(request, user, new_hash)
+    return RedirectResponse("/ui/account?saved=password",
+                            status_code=_SEE_OTHER)
+
+
 @router.post("/logout", include_in_schema=False)
 def logout(request: Request, csrf: str = Form("")):
     if not _csrf_value_ok(request, csrf):

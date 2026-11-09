@@ -255,6 +255,7 @@
           </div>
         </details>
         {% endif %}
+        {% if name %}<a href="/ui/account" class="{{ 'active' if nav_active == 'account' else '' }}" title="Signed in as {{ name }}">My account</a>{% endif %}
         {# Not boosted: signing out must be a real navigation, not a
            swap that leaves the signed-in shell on screen. #}
         <form method="post" action="/logout" class="logout" hx-boost="false">
