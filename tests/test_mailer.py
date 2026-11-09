@@ -193,6 +193,7 @@ class SendTest(unittest.TestCase):
         out = "\n".join(cm.output)
         self.assertIn("bob@example.com", out)
         self.assertNotIn("hunter2-secret", out)
+        self.assertNotIn("hunter2-secret", repr(cfg))
 
 
 class MessageTest(unittest.TestCase):

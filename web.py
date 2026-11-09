@@ -129,6 +129,11 @@ _login_throttle = webauth.LoginThrottle()
 # tailnet's admins out of signing in, and per-name guessing of "admin" there
 # can't throttle the real admin's tailnet login.
 _public_login_throttle = webauth.LoginThrottle()
+# Current-password checks on My account (email, password) and the forced
+# set-password page. A signed-in session could otherwise test guesses at its
+# account's password as fast as PBKDF2 allows. Its own instance, keyed by the
+# account's username, so a block here never locks anyone out of signing in.
+_account_pw_throttle = webauth.LoginThrottle()
 # Forgot-password request caps, one per listener for the same reason: an
 # internet flood must not stop the tailnet from asking for a link. Global
 # windows, deliberately not keyed by client IP (every peer is the Docker
@@ -1199,14 +1204,25 @@ def _session_user(request: Request) -> Optional[dict]:
 
 
 def _set_password_page(request: Request, error: Optional[str] = None,
-                       status_code: int = status.HTTP_200_OK):
+                       status_code: int = status.HTTP_200_OK,
+                       headers: Optional[dict] = None):
     return templates.TemplateResponse(
         request,
         "set_password.html",
         {"csrf": request.session.get("csrf", ""), "error": error,
          "min_len": _MIN_PASSWORD_LEN},
         status_code=status_code,
+        headers=headers,
     )
+
+
+_TOO_MANY = status.HTTP_429_TOO_MANY_REQUESTS
+
+
+def _too_many_attempts(retry: int) -> tuple[str, dict]:
+    """The 429 copy and header for a blocked current-password check."""
+    return (f"Too many attempts — try again in {retry} seconds.",
+            {"Retry-After": str(retry)})
 
 
 @router.get(webauth.MUST_CHANGE_PATH, include_in_schema=False)
@@ -1239,12 +1255,23 @@ def set_password_submit(
     if password != confirm:
         return _set_password_page(
             request, error="The two passwords don't match.", status_code=_BAD)
+    # The same-as-temporary check is a verify against the account's hash, so
+    # it shares My account's throttle: checked before the verify, and a
+    # rejected (same) password counts as a failed attempt.
+    throttle = _account_pw_throttle
+    retry = throttle.retry_after(user["username"])
+    if retry:
+        error, headers = _too_many_attempts(retry)
+        return _set_password_page(request, error=error,
+                                  status_code=_TOO_MANY, headers=headers)
     if webauth.verify_password(password, user["password_hash"]):
+        throttle.record_failure(user["username"])
         return _set_password_page(
             request,
             error="Choose a password different from the temporary one.",
             status_code=_BAD,
         )
+    throttle.record_success(user["username"])
     new_hash = webauth.hash_password(password)
     request.app.state.db.update_user_password(user["id"], new_hash,
                                               temporary=False)
@@ -1268,14 +1295,41 @@ def _notify_email_change(db, user: dict, new_email: Optional[str]) -> None:
 
 def _account_page(request: Request, user: dict, *,
                   error: Optional[str] = None, saved: str = "",
-                  status_code: int = status.HTTP_200_OK):
+                  status_code: int = status.HTTP_200_OK,
+                  headers: Optional[dict] = None):
+    # The email resets the password only where the forgot flow serves this
+    # account: a public-listener role, with mail configured.
+    email_resets = (user["role"] in webauth.PUBLIC_LISTENER_ROLES
+                    and _mail_enabled(request.app.state.db))
     return templates.TemplateResponse(
         request,
         "account.html",
         _ctx(request, nav_active="account", account=user, error=error,
-             saved=saved, min_len=_MIN_PASSWORD_LEN),
+             saved=saved, min_len=_MIN_PASSWORD_LEN,
+             email_resets=email_resets),
         status_code=status_code,
+        headers=headers,
     )
+
+
+def _current_password_ok(request: Request, user: dict,
+                         current_password: str) -> Optional[Response]:
+    """Check My account's current-password field behind _account_pw_throttle.
+    None when it is right; otherwise the page to return (429 while blocked,
+    checked before any verify; 400 for a wrong password, counted)."""
+    throttle = _account_pw_throttle
+    retry = throttle.retry_after(user["username"])
+    if retry:
+        error, headers = _too_many_attempts(retry)
+        return _account_page(request, user, error=error,
+                             status_code=_TOO_MANY, headers=headers)
+    if not webauth.verify_password(current_password, user["password_hash"]):
+        throttle.record_failure(user["username"])
+        return _account_page(request, user,
+                             error="Current password is incorrect.",
+                             status_code=status.HTTP_400_BAD_REQUEST)
+    throttle.record_success(user["username"])
+    return None
 
 
 @router.get("/ui/account", include_in_schema=False)
@@ -1300,10 +1354,9 @@ def account_email_submit(
     if user is None:
         return RedirectResponse("/login", status_code=_SEE_OTHER)
     _BAD = status.HTTP_400_BAD_REQUEST
-    if not webauth.verify_password(current_password, user["password_hash"]):
-        return _account_page(request, user,
-                             error="Current password is incorrect.",
-                             status_code=_BAD)
+    refused = _current_password_ok(request, user, current_password)
+    if refused is not None:
+        return refused
     new_email = webauth.normalize_email(email)
     if new_email is not None and not webauth.valid_email(new_email):
         return _account_page(request, user,
@@ -1335,10 +1388,9 @@ def account_password_submit(
     if user is None:
         return RedirectResponse("/login", status_code=_SEE_OTHER)
     _BAD = status.HTTP_400_BAD_REQUEST
-    if not webauth.verify_password(current_password, user["password_hash"]):
-        return _account_page(request, user,
-                             error="Current password is incorrect.",
-                             status_code=_BAD)
+    refused = _current_password_ok(request, user, current_password)
+    if refused is not None:
+        return refused
     if len(password) < _MIN_PASSWORD_LEN:
         return _account_page(
             request, user,
@@ -1433,6 +1485,14 @@ def _reset_page(request: Request, *, token: str = "", invalid: bool = False,
         status_code=status_code))
 
 
+def _may_reset_by_email(user: Optional[dict]) -> bool:
+    """The account may use a reset link: it exists, is enabled, and holds a
+    role the email flow serves. consume_reset_token re-checks this inside its
+    write; the pages check it so a dead-in-practice link reads as dead."""
+    return (user is not None and not user["disabled"]
+            and user["role"] in webauth.PUBLIC_LISTENER_ROLES)
+
+
 def _reset_invalid(request: Request):
     return _reset_page(request, invalid=True,
                        status_code=status.HTTP_400_BAD_REQUEST)
@@ -1459,7 +1519,7 @@ def _send_reset_link(db, cfg, identifier: str) -> None:
         user["username"], f"{cfg.base_url}/reset-password?token={raw}",
         minutes=_RESET_TOKEN_MINUTES)
     mailer.send_in_background(cfg, user["email"], subject, body)
-    log.info("reset link sent for %r", user["username"])
+    log.info("reset link queued for %r", user["username"])
 
 
 @router.get("/forgot-password", include_in_schema=False)
@@ -1494,8 +1554,9 @@ def reset_password_form(request: Request, token: str = ""):
     if mailer.load_config(db) is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     # Read-only check: a link scanner's prefetch must leave the token usable.
-    if not token or db.get_valid_reset_token(
-            webauth.hash_reset_token(token)) is None:
+    row = (db.get_valid_reset_token(webauth.hash_reset_token(token))
+           if token else None)
+    if row is None or not _may_reset_by_email(db.get_user(row["user_id"])):
         return _reset_invalid(request)
     return _reset_page(request, token=token)
 
@@ -1525,12 +1586,15 @@ def reset_password_submit(
     # Re-check the account as it is NOW: disabled, or promoted out of a
     # public-listener role since the link was issued, and the link is dead.
     user = db.get_user(row["user_id"])
-    if (user is None or user["disabled"]
-            or user["role"] not in webauth.PUBLIC_LISTENER_ROLES):
+    if not _may_reset_by_email(user):
         return _reset_invalid(request)
     new_hash = webauth.hash_password(password)
-    # Atomic: a concurrent second submit of the same token gets None here.
-    if db.consume_reset_token(token_hash, new_hash) is None:
+    # Atomic: a concurrent second submit of the same token gets None here,
+    # and so does an account disabled or moved out of a public role since
+    # the check above (consume re-reads the row in its write transaction).
+    if db.consume_reset_token(
+            token_hash, new_hash,
+            allowed_roles=webauth.PUBLIC_LISTENER_ROLES) is None:
         return _reset_invalid(request)
     # The reset does not sign anyone in. If this browser was signed in as the
     # account, drop that session too (the pwfp check would anyway), so the

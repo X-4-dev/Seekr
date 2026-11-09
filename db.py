@@ -6264,11 +6264,19 @@ class Database:
 
     def update_user_email(self, user_id: int, email: Optional[str]) -> None:
         """Store the email as given (callers normalise). Raises
-        sqlite3.IntegrityError on a case-insensitive duplicate."""
+        sqlite3.IntegrityError on a case-insensitive duplicate. A real change
+        (compared case-insensitively) retires any pending reset link: it was
+        mailed to the old address."""
         with self._tx() as conn:
+            row = conn.execute(
+                "SELECT email FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
             conn.execute(
                 "UPDATE users SET email = ? WHERE id = ?", (email, user_id)
             )
+            old = row["email"] if row is not None else None
+            if (old or "").lower() != (email or "").lower():
+                self._invalidate_reset_tokens(conn, user_id, time.time())
 
     def issue_reset_token(self, user_id: int, token_hash: str, *,
                           ttl_seconds: int = 3600, max_per_hour: int = 3,
@@ -6310,15 +6318,27 @@ class Database:
             return dict(row) if row else None
 
     def consume_reset_token(self, token_hash: str, password_hash: str, *,
+                            allowed_roles: Iterable[str],
                             now: Optional[float] = None) -> Optional[int]:
         """Atomically spend a token and set the (non-temporary) password.
-        Returns the user id, or None when the token is not valid."""
+        Returns the user id, or None when the token is not valid -- unused,
+        unexpired, AND its account enabled with a role in `allowed_roles`,
+        all read in the same write transaction as the spend, so a disable or
+        a role change can't slip between a caller's check and the write.
+        A refusal on the account leaves the token as it was."""
         now = time.time() if now is None else now
+        roles = list(allowed_roles)
+        if not roles:
+            return None
+        marks = ", ".join("?" * len(roles))
         with self._tx() as conn:
             row = conn.execute(
-                "SELECT id, user_id FROM password_reset_tokens "
-                "WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
-                (token_hash, now),
+                "SELECT t.id, t.user_id FROM password_reset_tokens t "
+                "JOIN users u ON u.id = t.user_id "
+                "WHERE t.token_hash = ? AND t.used_at IS NULL "
+                "AND t.expires_at > ? AND u.disabled = 0 "
+                f"AND u.role IN ({marks})",
+                (token_hash, now, *roles),
             ).fetchone()
             if row is None:
                 return None
@@ -6364,13 +6384,20 @@ class Database:
             raise LastAdminError(user_id)
 
     def update_user_role(self, user_id: int, role: str) -> None:
-        """Raises LastAdminError when demoting the only enabled admin."""
+        """Raises LastAdminError when demoting the only enabled admin. A real
+        role change retires any pending reset link (whether the account may
+        reset by email at all depends on its role)."""
         with self._tx() as conn:
             if role != "admin":
                 self._guard_last_admin(conn, user_id)
+            row = conn.execute(
+                "SELECT role FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
             conn.execute(
                 "UPDATE users SET role = ? WHERE id = ?", (role, user_id)
             )
+            if row is not None and row["role"] != role:
+                self._invalidate_reset_tokens(conn, user_id, time.time())
 
     def update_user_name(self, user_id: int, name: str) -> None:
         with self._tx() as conn:
@@ -6382,7 +6409,8 @@ class Database:
         """Suspend (disabled=True) or restore (False) an account. Suspended
         accounts can't log in and have their live sessions revoked on the next
         request; nothing else about the row changes. Raises LastAdminError
-        when suspending the only enabled admin."""
+        when suspending the only enabled admin. Suspending also retires any
+        pending reset link, so re-enabling never revives one."""
         with self._tx() as conn:
             if disabled:
                 self._guard_last_admin(conn, user_id)
@@ -6390,6 +6418,8 @@ class Database:
                 "UPDATE users SET disabled = ? WHERE id = ?",
                 (1 if disabled else 0, user_id),
             )
+            if disabled:
+                self._invalidate_reset_tokens(conn, user_id, time.time())
 
     def delete_user(self, user_id: int) -> None:
         """Raises LastAdminError when deleting the only enabled admin."""

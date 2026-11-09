@@ -65,11 +65,15 @@ configured, see the main README). Same loose host/path matching, same
   minutes for the whole public listener, not per IP) is full and this source
   keeps sending. Capacity 5, leak 2m: 6 inside the window is a ban. As with
   sign-in, a downloader who retries during a spray can be counted too.
-- `seekr/http-reset-token-bf` counts `POST /reset-password` answered `400`: a
-  bad, used or expired token, or a too-short / mismatched new password.
-  Capacity 10, leak 2m, roomier than sign-in because a real user with a good
-  link can mistype the new password a few times. Tokens are 32 random bytes,
-  so this caps the noise, not a realistic guess.
+- `seekr/http-reset-token-bf` counts `GET` and `POST /reset-password`
+  answered `400`: a bad, used or expired token (the GET shows the
+  invalid-link page), or a too-short / mismatched new password. GET counts
+  because probing tokens by fetching the link works as well as submitting
+  the form. Capacity 10, leak 2m, roomier than sign-in because a real user
+  with a good link can mistype the new password a few times; a mail scanner
+  re-fetching a link after it was used can add a count or two too, which is
+  acceptable at that capacity. Tokens are 32 random bytes, so this caps the
+  noise, not a realistic guess.
 
 ### Reset tokens in the access log
 

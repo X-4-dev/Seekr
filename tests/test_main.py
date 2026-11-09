@@ -1388,14 +1388,17 @@ class UsersApiTest(_MainFixture):
 
     def test_set_password_hashes(self):
         uid = self._create()["id"]
-        main.set_user_password(uid, main.UserPasswordRequest(password="newpass1234"))
+        # A key caller: no session, so the body's temporary flag applies.
+        main.set_user_password(uid, main.UserPasswordRequest(password="newpass1234"),
+                               SimpleNamespace(session={}))
         import webauth
         stored = self.db.get_user(uid)["password_hash"]
         self.assertTrue(webauth.verify_password("newpass1234", stored))
 
     def test_set_password_404(self):
         with self.assertRaises(HTTPException) as cm:
-            main.set_user_password(999, main.UserPasswordRequest(password="newpass1234"))
+            main.set_user_password(999, main.UserPasswordRequest(password="newpass1234"),
+                                   SimpleNamespace(session={}))
         self.assertEqual(cm.exception.status_code, 404)
 
     def test_set_role_ok(self):

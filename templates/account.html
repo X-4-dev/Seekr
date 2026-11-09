@@ -18,7 +18,11 @@
    is a redirect, neither of which suits an htmx swap. #}
 <section class="env-section">
   <header class="env-section__head"><h2>Email</h2></header>
+  {% if email_resets %}
   <p class="lead">Used to reset your password. Leave blank to remove it.</p>
+  {% else %}
+  <p class="lead">Used for account-change notices. Leave blank to remove it.</p>
+  {% endif %}
   <form method="post" action="/ui/account/email" class="stack" hx-boost="false">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label>Email

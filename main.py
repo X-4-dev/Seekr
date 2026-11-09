@@ -24,6 +24,7 @@ from fastapi import (
     FastAPI,
     HTTPException,
     Query,
+    Request,
     status,
 )
 from fastapi.concurrency import run_in_threadpool
@@ -42,7 +43,12 @@ import sourcelookup
 import storage
 from db import Database, LastAdminError, WorkerIdentityConflict
 from matching import normalize_title, strip_disambiguation
-from web import _notify_email_change, artist_rewrite_guard, router as web_router
+from web import (
+    _after_password_change,
+    _notify_email_change,
+    artist_rewrite_guard,
+    router as web_router,
+)
 from webauth import (
     MIN_PASSWORD_LEN,
     MUST_CHANGE_PATH,
@@ -2826,15 +2832,24 @@ def create_user(body: UserCreateRequest):
 
 
 @app.put("/users/{user_id}/password")
-def set_user_password(user_id: int, body: UserPasswordRequest):
-    if db.get_user(user_id) is None:
+def set_user_password(user_id: int, body: UserPasswordRequest,
+                      request: Request):
+    target = db.get_user(user_id)
+    if target is None:
         raise HTTPException(404, "User not found")
     if len(body.password) < MIN_PASSWORD_LEN:
         raise HTTPException(
             400, f"password must be at least {MIN_PASSWORD_LEN} characters"
         )
-    db.update_user_password(user_id, hash_password(body.password),
-                            temporary=body.temporary)
+    new_hash = hash_password(body.password)
+    if user_id == request.session.get("user_id"):
+        # A signed-in session setting its own password, as the UI's own-row
+        # rule: you chose it, so it isn't temporary, and this session's
+        # fingerprint is refreshed so it stays signed in.
+        db.update_user_password(user_id, new_hash, temporary=False)
+        _after_password_change(request, target, new_hash)
+    else:
+        db.update_user_password(user_id, new_hash, temporary=body.temporary)
     return {"status": "ok", "id": user_id}
 
 

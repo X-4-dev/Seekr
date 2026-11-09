@@ -148,6 +148,8 @@ class _RouteFixture(unittest.TestCase):
         # The failed-login throttle is module-global in web.py; give every
         # test a fresh one so failures don't bleed between cases.
         web._login_throttle = webauth.LoginThrottle()
+        # Same for the My account / set-password current-password throttle.
+        web._account_pw_throttle = webauth.LoginThrottle()
 
         self.client = TestClient(main.app)
         self.client.__enter__()  # runs lifespan -> app.state.sources set
@@ -6606,6 +6608,48 @@ class ForcedPasswordChangeTest(_RouteFixture):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(self.db.get_user(self.admin_id)["must_change_password"], 0)
 
+    def test_api_set_own_password_from_session_not_temporary(self):
+        self.assertEqual(self._login("admin", "adminpass1").status_code, 303)
+        r = self.client.put(f"/users/{self.admin_id}/password",
+                            json={"password": "apipass12"})
+        self.assertEqual(r.status_code, 200, r.text)
+        row = self.db.get_user(self.admin_id)
+        self.assertEqual(row["must_change_password"], 0)
+        self.assertTrue(webauth.verify_password("apipass12",
+                                                row["password_hash"]))
+        # Fingerprint refreshed: same session, still in and not gated.
+        r = self.client.get("/ui", follow_redirects=False)
+        self.assertEqual(r.status_code, 200)
+
+    def test_api_set_other_password_from_session_stays_temporary(self):
+        self.assertEqual(self._login("admin", "adminpass1").status_code, 303)
+        r = self.client.put(f"/users/{self.dl_id}/password",
+                            json={"password": "apipass12", "temporary": False})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.db.get_user(self.dl_id)["must_change_password"],
+                         0)
+        r = self.client.put(f"/users/{self.dl_id}/password",
+                            json={"password": "apipass13"})
+        self.assertEqual(self.db.get_user(self.dl_id)["must_change_password"],
+                         1)
+
+    def test_set_password_throttled(self):
+        with patch.object(web, "_account_pw_throttle",
+                          webauth.LoginThrottle(per_user=2)):
+            self._login("dl", "temppass1")
+            for _ in range(2):
+                self.assertEqual(self._set("temppass1", "temppass1")
+                                 .status_code, 400)
+            r = self._set("temppass1", "temppass1")
+            self.assertEqual(r.status_code, 429)
+            self.assertTrue(r.headers.get("retry-after", "").isdigit())
+            self.assertRegex(html.unescape(r.text),
+                             r"Too many attempts — try again in \d+ seconds\.")
+            # A good new password is refused while blocked.
+            r = self._set("newpass123", "newpass123")
+            self.assertEqual(r.status_code, 429)
+        self.assertEqual(self.db.get_user(self.dl_id)["must_change_password"], 1)
+
     def test_api_key_without_session_unaffected(self):
         # The flag is on a row, not on a key caller: keyed API calls carry on.
         r = self.client.get("/artists", headers=_HEADERS)
@@ -12529,6 +12573,10 @@ class MyAccountTest(_RouteFixture):
         self.client.base_url = "https://testserver"
         self.uid = self.db.create_user(
             "bob", webauth.hash_password("oldpass123"), "downloader", "Bob")
+        p = patch.object(web, "_account_pw_throttle",
+                         webauth.LoginThrottle(per_user=3))
+        self.throttle = p.start()
+        self.addCleanup(p.stop)
 
     def _login(self, username="bob", password="oldpass123", client=None):
         c = client or self.client
@@ -12682,6 +12730,103 @@ class MyAccountTest(_RouteFixture):
         self._login()
         self.assertEqual(self._password().status_code, 303)
         self.assertIsNone(self.db.get_valid_reset_token(th))
+
+    # --- current-password throttle ---------------------------------------
+
+    def _assert_throttled(self, r):
+        self.assertEqual(r.status_code, 429)
+        self.assertTrue(r.headers.get("retry-after", "").isdigit(), r.headers)
+        self.assertGreater(int(r.headers["retry-after"]), 0)
+        self.assertRegex(html.unescape(r.text),
+                         r"Too many attempts — try again in \d+ seconds\.")
+
+    def test_password_form_throttles_wrong_current_password(self):
+        self._login()
+        for _ in range(3):
+            self.assertEqual(
+                self._password(current="wrong-password").status_code, 400)
+        self._assert_throttled(self._password(current="wrong-password"))
+        # The right password is refused too while blocked.
+        self._assert_throttled(self._password())
+        self.assertTrue(webauth.verify_password(
+            "oldpass123", self.db.get_user(self.uid)["password_hash"]))
+
+    def test_email_form_throttles_wrong_current_password(self):
+        self._login()
+        for _ in range(3):
+            self.assertEqual(
+                self._email("x@example.com", current="nope").status_code, 400)
+        self._assert_throttled(self._email("x@example.com"))
+        self.assertIsNone(self.db.get_user(self.uid)["email"])
+
+    def test_throttle_shared_between_email_and_password_forms(self):
+        self._login()
+        self._email("x@example.com", current="nope")
+        self._email("x@example.com", current="nope")
+        self._password(current="nope")
+        self._assert_throttled(self._email("x@example.com"))
+
+    def test_throttle_blocked_skips_verify(self):
+        self._login()
+        for _ in range(3):
+            self._password(current="wrong-password")
+        csrf = self._csrf()
+        with patch.object(web.webauth, "verify_password") as verify:
+            r = self.client.post(
+                self._PAGE + "/password",
+                data={"current_password": "oldpass123",
+                      "password": "newpass123", "confirm": "newpass123",
+                      "csrf": csrf},
+                follow_redirects=False)
+        self.assertEqual(r.status_code, 429)
+        verify.assert_not_called()
+
+    def test_correct_password_clears_failures(self):
+        self._login()
+        self._password(current="wrong-password")
+        self._password(current="wrong-password")
+        self.assertEqual(self._email("x@example.com").status_code, 303)
+        # History cleared: two more wrong ones are still allowed through.
+        self.assertEqual(self._password(current="nope").status_code, 400)
+        self.assertEqual(self._password(current="nope").status_code, 400)
+
+    def test_throttle_is_not_the_sign_in_throttle(self):
+        self.assertIsNot(web._account_pw_throttle, web._login_throttle)
+        self.assertIsNot(web._account_pw_throttle, web._public_login_throttle)
+        self._login()
+        for _ in range(3):
+            self._password(current="wrong-password")
+        # Sign-in is unaffected by the account-page block.
+        self.client.cookies.clear()
+        self._login()
+
+    # --- email hint -------------------------------------------------------
+
+    _RESET_HINT = "Used to reset your password."
+    _NOTICE_HINT = "account-change notices"
+
+    def test_email_hint_reset_for_downloader_with_mail(self):
+        self._login()
+        with patch.object(mailer, "load_config", return_value=object()):
+            page = self.client.get(self._PAGE).text
+        self.assertIn(self._RESET_HINT, page)
+        self.assertNotIn(self._NOTICE_HINT, page)
+
+    def test_email_hint_notices_without_mail(self):
+        self._login()
+        with patch.object(mailer, "load_config", return_value=None):
+            page = self.client.get(self._PAGE).text
+        self.assertNotIn(self._RESET_HINT, page)
+        self.assertIn(self._NOTICE_HINT, page)
+
+    def test_email_hint_notices_for_non_public_role(self):
+        self.db.create_user("adm", webauth.hash_password("pw123456"),
+                            "admin", "Adm")
+        self._login("adm", "pw123456")
+        with patch.object(mailer, "load_config", return_value=object()):
+            page = self.client.get(self._PAGE).text
+        self.assertNotIn(self._RESET_HINT, page)
+        self.assertIn(self._NOTICE_HINT, page)
 
 
 class ResetTokenAccessLogRedactionTest(unittest.TestCase):
@@ -13017,6 +13162,64 @@ class PasswordResetFlowTest(_RouteFixture):
         r = self._reset(token)
         self.assertEqual(r.status_code, 400)
         self.assertTrue(self._is_invalid_page(r))
+
+    def test_disable_then_reenable_link_stays_dead(self):
+        token = self._request_link()
+        self.db.set_user_disabled(self.dl_id, True)
+        self.db.set_user_disabled(self.dl_id, False)
+        self.assertTrue(self._is_invalid_page(
+            self.client.get(f"/reset-password?token={token}")))
+        r = self._reset(token)
+        self.assertEqual(r.status_code, 400)
+        self.assertTrue(self._is_invalid_page(r))
+        self.assertTrue(webauth.verify_password(
+            "oldpass123", self.db.get_user(self.dl_id)["password_hash"]))
+
+    def test_email_change_kills_pending_link(self):
+        token = self._request_link()
+        self.db.update_user_email(self.dl_id, "elsewhere@example.com")
+        self.assertTrue(self._is_invalid_page(
+            self.client.get(f"/reset-password?token={token}")))
+        self.assertEqual(self._reset(token).status_code, 400)
+
+    def test_role_change_kills_pending_link(self):
+        token = self._request_link()
+        self.db.update_user_role(self.dl_id, "user")
+        self.db.update_user_role(self.dl_id, "downloader")
+        self.assertTrue(self._is_invalid_page(
+            self.client.get(f"/reset-password?token={token}")))
+        self.assertEqual(self._reset(token).status_code, 400)
+
+    def test_get_shows_invalid_when_account_cannot_reset(self):
+        # Row edited behind the helpers' backs: the token is still live in
+        # the table, but the account may no longer reset by email.
+        for column, value in (("role", "user"), ("disabled", 1)):
+            token = self._request_link()
+            with self.db._tx() as conn:
+                conn.execute(f"UPDATE users SET {column} = ? WHERE id = ?",
+                             (value, self.dl_id))
+            r = self.client.get(f"/reset-password?token={token}")
+            self.assertEqual(r.status_code, 400, column)
+            self.assertTrue(self._is_invalid_page(r), column)
+            self.assertEqual(self._reset(token).status_code, 400, column)
+            with self.db._tx() as conn:
+                conn.execute("UPDATE users SET role = 'downloader', "
+                             "disabled = 0 WHERE id = ?", (self.dl_id,))
+
+    def test_submit_passes_public_roles_to_consume(self):
+        token = self._request_link()
+        with patch.object(self.db, "consume_reset_token",
+                          wraps=self.db.consume_reset_token) as consume:
+            self.assertEqual(self._reset(token).status_code, 303)
+        self.assertEqual(consume.call_args.kwargs["allowed_roles"],
+                         webauth.PUBLIC_LISTENER_ROLES)
+
+    def test_reset_link_log_says_queued(self):
+        with self.assertLogs(web.log, level="INFO") as logs:
+            self._forgot("dl")
+        joined = "\n".join(logs.output)
+        self.assertIn("reset link queued for 'dl'", joined)
+        self.assertNotIn("reset link sent", joined)
 
     def test_reset_page_headers(self):
         token = self._request_link()

@@ -6,11 +6,18 @@
 # What it counts on the public site:
 #   400  POST /reset-password refused: an unknown, used or expired token, or
 #        (with a good token) a new password that is too short or doesn't
-#        match its confirmation. A token is 32 random bytes, so guessing one
-#        is hopeless anyway; this caps how long anyone gets to try.
+#        match its confirmation.
+#   400  GET /reset-password?token=... answered with the invalid-link page:
+#        an unknown, used or expired token, or one whose account may no
+#        longer reset by email. Probing tokens by GET is as good as by POST
+#        for telling a live one from a dead one, so both verbs count.
+# A token is 32 random bytes, so guessing one is hopeless anyway; this caps
+# how long anyone gets to try.
 #
 # The capacity is 10, twice the sign-in scenario's, because a real downloader
 # with a valid link can earn a few 400s from typos in the new-password fields.
+# A mail scanner that re-fetches a link after it was used also earns a 400 per
+# fetch; that is acceptable at this capacity.
 # 11 inside the leak window is a ban; the bucket leaks one every 2 minutes.
 #
 # Host and path are matched loosely for the same reason as in
@@ -18,11 +25,11 @@
 # `/%72eset-password` all reach seekr's handler).
 type: leaky
 name: seekr/http-reset-token-bf
-description: "Repeated bad reset-password submissions on seekr's public site"
+description: "Repeated bad reset-password links or submissions on seekr's public site"
 filter: >-
   evt.Meta.log_type == 'http_access-log'
   && Lower(evt.Meta.target_fqdn) matches '^seekr[.]example[.]com[.]?(:[0-9]+)?$'
-  && evt.Meta.http_verb == 'POST'
+  && evt.Meta.http_verb in ['GET', 'POST']
   && PathUnescape(evt.Meta.http_path) matches '^/reset-password([?].*)?$'
   && evt.Meta.http_status == '400'
 groupby: evt.Meta.source_ip

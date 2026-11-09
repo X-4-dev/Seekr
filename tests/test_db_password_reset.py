@@ -91,24 +91,24 @@ class PasswordResetDbTest(unittest.TestCase):
         now = 1_000_000.0
         self.db.issue_reset_token(self.uid, "a", now=now)
         self.assertEqual(
-            self.db.consume_reset_token("a", "newhash", now=now + 5), self.uid)
+            self._consume("a", "newhash", now=now + 5), self.uid)
         self.assertEqual(self.db.get_user(self.uid)["password_hash"], "newhash")
         self.assertIsNone(
-            self.db.consume_reset_token("a", "other", now=now + 6))
+            self._consume("a", "other", now=now + 6))
         self.assertEqual(self.db.get_user(self.uid)["password_hash"], "newhash")
 
     def test_consume_clears_must_change(self):
         now = 1_000_000.0
         self.db.update_user_password(self.uid, "tmp", temporary=True)
         self.db.issue_reset_token(self.uid, "a", now=now)
-        self.db.consume_reset_token("a", "real", now=now + 1)
+        self._consume("a", "real", now=now + 1)
         self.assertEqual(self.db.get_user(self.uid)["must_change_password"], 0)
 
     def test_consume_expired_returns_none(self):
         now = 1_000_000.0
         self.db.issue_reset_token(self.uid, "a", now=now)
         self.assertIsNone(
-            self.db.consume_reset_token("a", "x", now=now + 3601))
+            self._consume("a", "x", now=now + 3601))
         self.assertEqual(self.db.get_user(self.uid)["password_hash"], "h0")
 
     def test_any_password_update_invalidates_tokens(self):
@@ -136,6 +136,77 @@ class PasswordResetDbTest(unittest.TestCase):
             hashes = {r[0] for r in conn.execute(
                 "SELECT token_hash FROM password_reset_tokens")}
         self.assertEqual(hashes, {"new"})
+
+    # --- account-security changes retire pending links -------------------
+
+    _ROLES = ("user",)  # bob's role; consume_reset_token's allowlist
+
+    def _consume(self, token, pw="new", roles=None, now=None):
+        return self.db.consume_reset_token(
+            token, pw, allowed_roles=self._ROLES if roles is None else roles,
+            now=now)
+
+    def test_email_change_kills_pending_token(self):
+        self.db.update_user_email(self.uid, "bob@x.com")
+        self.db.issue_reset_token(self.uid, "a")
+        self.db.update_user_email(self.uid, "new@x.com")
+        self.assertIsNone(self.db.get_valid_reset_token("a"))
+        self.assertIsNone(self._consume("a"))
+        self.assertEqual(self.db.get_user(self.uid)["password_hash"], "h0")
+
+    def test_email_removal_kills_pending_token(self):
+        self.db.update_user_email(self.uid, "bob@x.com")
+        self.db.issue_reset_token(self.uid, "a")
+        self.db.update_user_email(self.uid, None)
+        self.assertIsNone(self.db.get_valid_reset_token("a"))
+
+    def test_email_resave_same_value_keeps_token(self):
+        self.db.update_user_email(self.uid, "Bob@X.com")
+        self.db.issue_reset_token(self.uid, "a")
+        self.db.update_user_email(self.uid, "bob@x.COM")
+        self.assertIsNotNone(self.db.get_valid_reset_token("a"))
+
+    def test_disable_then_reenable_kills_pending_token(self):
+        self.db.issue_reset_token(self.uid, "a")
+        self.db.set_user_disabled(self.uid, True)
+        self.db.set_user_disabled(self.uid, False)
+        self.assertIsNone(self.db.get_valid_reset_token("a"))
+        self.assertIsNone(self._consume("a"))
+        self.assertEqual(self.db.get_user(self.uid)["password_hash"], "h0")
+
+    def test_role_change_kills_pending_token(self):
+        self.db.issue_reset_token(self.uid, "a")
+        self.db.update_user_role(self.uid, "downloader")
+        self.db.update_user_role(self.uid, "user")
+        self.assertIsNone(self.db.get_valid_reset_token("a"))
+        self.assertIsNone(self._consume("a"))
+
+    def test_same_role_rewrite_keeps_token(self):
+        self.db.issue_reset_token(self.uid, "a")
+        self.db.update_user_role(self.uid, "user")
+        self.assertIsNotNone(self.db.get_valid_reset_token("a"))
+
+    def test_consume_refuses_role_not_allowed(self):
+        self.db.issue_reset_token(self.uid, "a")
+        self.assertIsNone(self._consume("a", roles=("downloader",)))
+        self.assertEqual(self.db.get_user(self.uid)["password_hash"], "h0")
+        # Refusal does not spend the token: still valid for the right role.
+        self.assertEqual(self._consume("a"), self.uid)
+
+    def test_consume_refuses_disabled_even_if_token_live(self):
+        self.db.issue_reset_token(self.uid, "a")
+        # Bypass set_user_disabled (which retires tokens) to prove the
+        # consume itself checks the row.
+        with self.db._tx() as conn:
+            conn.execute("UPDATE users SET disabled = 1 WHERE id = ?",
+                         (self.uid,))
+        self.assertIsNone(self._consume("a"))
+        self.assertEqual(self.db.get_user(self.uid)["password_hash"], "h0")
+
+    def test_consume_requires_allowed_roles(self):
+        self.db.issue_reset_token(self.uid, "a")
+        with self.assertRaises(TypeError):
+            self.db.consume_reset_token("a", "x")
 
     def test_delete_user_cascades_tokens(self):
         other = self.db.create_user("amy", "h", "admin", "Amy")
