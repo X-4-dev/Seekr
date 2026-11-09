@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import html
 import io
+import logging
 import os
 import re
 import shutil
@@ -12581,6 +12582,59 @@ class MyAccountTest(_RouteFixture):
         self._login()
         self.assertEqual(self._password().status_code, 303)
         self.assertIsNone(self.db.get_valid_reset_token(th))
+
+
+class ResetTokenAccessLogRedactionTest(unittest.TestCase):
+    """GET /reset-password?token=<raw> must not put a usable token in the
+    access log: a GET never spends it, so a logged one stays live for an
+    hour for anyone who can read (or was handed) the container log."""
+
+    RAW = "Abc-_123xyzRAWTOKENvalue0987654321abcdefghij"
+
+    def _access_record(self, path):
+        # Exactly the shape uvicorn's h11/httptools protocols log.
+        return logging.LogRecord(
+            "uvicorn.access", logging.INFO, __file__, 1,
+            '%s - "%s %s HTTP/%s" %d',
+            ("172.18.0.1:5555", "GET", path, "1.1", 200), None)
+
+    def _emit(self, path):
+        lg = logging.getLogger("uvicorn.access")
+        with self.assertLogs("uvicorn.access", level="INFO") as cm:
+            lg.handle(self._access_record(path))
+        return "\n".join(r.getMessage() for r in cm.records)
+
+    def test_token_redacted_from_access_line(self):
+        out = self._emit(f"/reset-password?token={self.RAW}")
+        self.assertNotIn(self.RAW, out)
+        self.assertIn("/reset-password?token=REDACTED", out)
+        self.assertIn('"GET', out)
+
+    def test_other_query_params_kept(self):
+        out = self._emit(f"/reset-password?a=1&token={self.RAW}&b=2")
+        self.assertNotIn(self.RAW, out)
+        self.assertIn("a=1&token=REDACTED&b=2", out)
+
+    def test_preformatted_message_redacted(self):
+        lg = logging.getLogger("uvicorn.access")
+        rec = logging.LogRecord(
+            "uvicorn.access", logging.INFO, __file__, 1,
+            f'1.2.3.4 - "GET /reset-password?token={self.RAW} HTTP/1.1" 200',
+            None, None)
+        with self.assertLogs("uvicorn.access", level="INFO") as cm:
+            lg.handle(rec)
+        out = cm.records[0].getMessage()
+        self.assertNotIn(self.RAW, out)
+        self.assertIn("token=REDACTED", out)
+
+    def test_filter_survives_uvicorn_logging_config(self):
+        # serve.py builds uvicorn.Config, which runs uvicorn's dictConfig; the
+        # filter installed by main must still be on the logger afterwards.
+        import uvicorn
+        uvicorn.Config("main:app", access_log=True, log_level="info")
+        main._propagate_to_root("uvicorn.access")
+        out = self._emit(f"/reset-password?token={self.RAW}")
+        self.assertNotIn(self.RAW, out)
 
 
 class PasswordResetFlowTest(_RouteFixture):

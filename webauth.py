@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -273,6 +274,31 @@ def temp_password_expired(user: dict, days: int, now: datetime | None = None) ->
 
 def hash_reset_token(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+_TOKEN_IN_QUERY = re.compile(r"([?&]token=)[^&\s\"]+")
+
+
+def redact_tokens(text: str) -> str:
+    """`token=<value>` in a URL query becomes `token=REDACTED`."""
+    return _TOKEN_IN_QUERY.sub(r"\1REDACTED", text)
+
+
+class TokenRedactingFilter(logging.Filter):
+    """Scrubs reset tokens from access-log records. uvicorn logs the path
+    with its query string as one of the record's args, so a reset-link GET
+    (which never spends the token) would otherwise leave a live token in the
+    container log for its whole lifetime. Rewrites string args, or the
+    message itself when there are none; never drops a record."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple) and record.args:
+            record.args = tuple(
+                redact_tokens(a) if isinstance(a, str) else a
+                for a in record.args)
+        elif isinstance(record.msg, str) and not record.args:
+            record.msg = redact_tokens(record.msg)
+        return True
 
 
 MUST_CHANGE_PATH = "/ui/account/set-password"

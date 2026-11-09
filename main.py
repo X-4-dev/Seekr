@@ -51,6 +51,7 @@ from webauth import (
     ROLE_ADMIN,
     ROLES,
     USERNAME_RULE,
+    TokenRedactingFilter,
     auth_outcome,
     can_access,
     hash_fingerprint,
@@ -121,6 +122,16 @@ def _propagate_to_root(name: str) -> None:
 
 for _name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
     _propagate_to_root(_name)
+
+# The access line carries the query string, and a reset link's token sits in
+# it (GET /reset-password?token=...). A GET never spends the token, so a
+# logged one stays usable for its whole hour. A filter on the LOGGER (not a
+# handler) runs before any handler, ours or uvicorn's, and uvicorn's
+# dictConfig leaves logger filters in place.
+_access_logger = logging.getLogger("uvicorn.access")
+if not any(isinstance(f, TokenRedactingFilter)
+           for f in _access_logger.filters):
+    _access_logger.addFilter(TokenRedactingFilter())
 
 # urllib3 logs a WARNING for every individual retry attempt ("Retrying
 # (...) after connection broken by ..."), which floods the logs during
