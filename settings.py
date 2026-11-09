@@ -328,9 +328,9 @@ SECTIONS = (
                 "disables e-mail reset. Environment only.",
             ),
             Setting(
-                "SEEKR_SMTP_PORT", KIND_PLAIN, "587",
-                "SMTP server port. 587 suits STARTTLS, 465 implicit TLS "
-                "(SEEKR_SMTP_SECURITY=ssl).",
+                "SEEKR_SMTP_PORT", KIND_PLAIN, "587 (465 with ssl)",
+                "SMTP server port. Blank uses 587 for STARTTLS and 465 for "
+                "implicit TLS (SEEKR_SMTP_SECURITY=ssl).",
             ),
             Setting(
                 "SEEKR_SMTP_SECURITY", KIND_PLAIN, "starttls",

@@ -164,6 +164,14 @@ class PassthroughTest(unittest.TestCase):
         api, _ = self._run(["user", "list"], payloads=[[]])
         self.assertEqual(api.path(), "/users")
 
+    def test_user_add_is_temporary_unless_permanent(self):
+        base = ["user", "add", "--username", "bot", "--password", "x" * 12]
+        api, _ = self._run(base)
+        self.assertEqual(api.path(), "/users")
+        self.assertIs(api.last["json"]["temporary"], True)
+        api, _ = self._run(base + ["--permanent"])
+        self.assertIs(api.last["json"]["temporary"], False)
+
     def test_the_lastfm_imports_post_to_their_endpoints(self):
         api, _ = self._run(["lastfm-tag-import", "shoegaze", "--count", "10"])
         self.assertEqual(api.path(), "/import/lastfm-tag")

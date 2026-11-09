@@ -6203,15 +6203,14 @@ class Database:
     def get_user_by_login(self, identifier: str) -> Optional[dict]:
         """Look up by username first, then by email (both NOCASE). A username
         always beats an email that happens to spell the same."""
+        user = self.get_user_by_username(identifier)
+        if user is not None:
+            return user
         with self._ro() as conn:
             row = conn.execute(
-                "SELECT * FROM users WHERE username = ?", (identifier,)
+                "SELECT * FROM users WHERE email = ? COLLATE NOCASE",
+                (identifier,),
             ).fetchone()
-            if row is None:
-                row = conn.execute(
-                    "SELECT * FROM users WHERE email = ? COLLATE NOCASE",
-                    (identifier,),
-                ).fetchone()
             return dict(row) if row else None
 
     def create_user(
@@ -6246,14 +6245,19 @@ class Database:
         )
 
     def _write_password(self, conn, user_id: int, password_hash: str,
-                        temporary: bool) -> None:
+                        temporary: bool, *,
+                        now: Optional[float] = None) -> None:
+        """Write the password and spend every unused reset token of the
+        account (stamped `now`, default the current time) -- including the
+        one consume_reset_token is spending."""
         conn.execute(
             "UPDATE users SET password_hash = ?, must_change_password = ?, "
             "temp_password_set_at = ? WHERE id = ?",
             (password_hash, 1 if temporary else 0,
              _now() if temporary else None, user_id),
         )
-        self._invalidate_reset_tokens(conn, user_id, time.time())
+        self._invalidate_reset_tokens(
+            conn, user_id, time.time() if now is None else now)
 
     def update_user_password(self, user_id: int, password_hash: str,
                              *, temporary: bool = False) -> None:
@@ -6342,11 +6346,10 @@ class Database:
             ).fetchone()
             if row is None:
                 return None
-            self._write_password(conn, row["user_id"], password_hash, False)
-            conn.execute(
-                "UPDATE password_reset_tokens SET used_at = ? WHERE id = ?",
-                (now, row["id"]),
-            )
+            # Spends this token too: _write_password marks every unused
+            # token of the account used.
+            self._write_password(conn, row["user_id"], password_hash, False,
+                                 now=now)
             return int(row["user_id"])
 
     def update_user_username(self, user_id: int, username: str) -> None:

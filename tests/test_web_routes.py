@@ -12891,7 +12891,8 @@ class PasswordResetFlowTest(_RouteFixture):
 
     The background work runs synchronously here: web._run_in_background is
     replaced by a runner that calls the same exception guard the real one
-    uses. Mail is captured by replacing web.mailer.send_in_background."""
+    uses. Mail is captured by replacing web.mailer.send (the reset link,
+    sent inline on that worker) and send_in_background (the notices)."""
 
     GENERIC = ("If that account has an email address on file, a reset link "
                "is on its way. It works for 60 minutes.")
@@ -12911,6 +12912,7 @@ class PasswordResetFlowTest(_RouteFixture):
             patch.object(web.mailer, "load_config", return_value=self.cfg),
             patch.object(web.mailer, "send_in_background",
                          side_effect=self._capture),
+            patch.object(web.mailer, "send", side_effect=self._capture),
             patch.object(web, "_run_in_background",
                          side_effect=lambda fn: web._guarded(fn)()),
         ]
@@ -13214,12 +13216,19 @@ class PasswordResetFlowTest(_RouteFixture):
         self.assertEqual(consume.call_args.kwargs["allowed_roles"],
                          webauth.PUBLIC_LISTENER_ROLES)
 
-    def test_reset_link_log_says_queued(self):
+    def test_reset_link_log_says_sent_only_after_send(self):
+        # The link is sent inline on the worker, so "sent" is logged only
+        # once mailer.send returned; a failed send must not log it.
         with self.assertLogs(web.log, level="INFO") as logs:
             self._forgot("dl")
-        joined = "\n".join(logs.output)
-        self.assertIn("reset link queued for 'dl'", joined)
-        self.assertNotIn("reset link sent", joined)
+        self.assertIn("reset link sent for 'dl'", "\n".join(logs.output))
+
+        def boom(cfg, to, subject, body):
+            raise RuntimeError("relay down")
+        with patch.object(web.mailer, "send", side_effect=boom), \
+                self.assertLogs(web.log, level="INFO") as logs:
+            self._forgot("dl")
+        self.assertNotIn("reset link sent", "\n".join(logs.output))
 
     def test_reset_page_headers(self):
         token = self._request_link()
@@ -13266,7 +13275,7 @@ class PasswordResetFlowTest(_RouteFixture):
     def test_smtp_failure_still_generic(self):
         def boom(cfg, to, subject, body):
             raise RuntimeError("smtp relay down")
-        with patch.object(web.mailer, "send_in_background", side_effect=boom), \
+        with patch.object(web.mailer, "send", side_effect=boom), \
                 self.assertLogs(web.log, level="ERROR") as logs:
             r = self._forgot("dl")
         self.assertEqual(r.status_code, 200)

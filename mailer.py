@@ -27,6 +27,7 @@ log = logging.getLogger("seekr.mailer")
 _TIMEOUT_SECONDS = 15
 _SECURITY_MODES = ("starttls", "ssl", "none")
 _DEFAULT_PORT = 587
+_DEFAULT_SSL_PORT = 465
 _DEFAULT_TEMP_DAYS = 7
 
 
@@ -58,8 +59,17 @@ def load_config(db) -> Optional[MailConfig]:
     if not (host and sender and base_url):
         return None
 
+    security = (_get(db, "SEEKR_SMTP_SECURITY") or "starttls").lower()
+    if security not in _SECURITY_MODES:
+        log.warning("SEEKR_SMTP_SECURITY %r is not one of %s; using starttls",
+                    security, "/".join(_SECURITY_MODES))
+        security = "starttls"
+
+    # Implicit TLS has its own well-known port: an unset port with ssl must
+    # not dial 587, where the server speaks plaintext first.
+    default_port = _DEFAULT_SSL_PORT if security == "ssl" else _DEFAULT_PORT
     raw_port = _get(db, "SEEKR_SMTP_PORT")
-    port = _DEFAULT_PORT
+    port = default_port
     if raw_port:
         try:
             port = int(raw_port)
@@ -67,14 +77,8 @@ def load_config(db) -> Optional[MailConfig]:
                 raise ValueError(raw_port)
         except ValueError:
             log.warning("SEEKR_SMTP_PORT %r is not a valid port; using %d",
-                        raw_port, _DEFAULT_PORT)
-            port = _DEFAULT_PORT
-
-    security = (_get(db, "SEEKR_SMTP_SECURITY") or "starttls").lower()
-    if security not in _SECURITY_MODES:
-        log.warning("SEEKR_SMTP_SECURITY %r is not one of %s; using starttls",
-                    security, "/".join(_SECURITY_MODES))
-        security = "starttls"
+                        raw_port, default_port)
+            port = default_port
 
     return MailConfig(
         host=host, port=port, security=security,

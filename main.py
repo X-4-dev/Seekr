@@ -1068,6 +1068,9 @@ async def _auth_middleware(request, call_next):
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 content={"detail": "Session revoked"},
             )
+        # Handed to the route (web._session_user) so the account pages don't
+        # read the same row a second time.
+        request.state.session_user = user
         if request.session.get("role") != user["role"]:
             request.session["role"] = user["role"]
         # Keep the cached display name fresh too: the row is already loaded,

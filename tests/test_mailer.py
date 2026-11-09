@@ -97,6 +97,14 @@ class LoadConfigTest(unittest.TestCase):
                           "SEEKR_SMTP_PORT": "465"})
         self.assertEqual((cfg.security, cfg.port), ("ssl", 465))
 
+    def test_ssl_without_port_defaults_to_465(self):
+        cfg = self._load({**_FULL, "SEEKR_SMTP_SECURITY": "ssl"})
+        self.assertEqual((cfg.security, cfg.port), ("ssl", 465))
+        with self.assertLogs("seekr.mailer", "WARNING"):
+            cfg = self._load({**_FULL, "SEEKR_SMTP_SECURITY": "ssl",
+                              "SEEKR_SMTP_PORT": "junk"})
+        self.assertEqual(cfg.port, 465)
+
     def test_base_url_trailing_slash_stripped(self):
         cfg = self._load({**_FULL, "SEEKR_BASE_URL": "https://s.example.com//"})
         self.assertEqual(cfg.base_url, "https://s.example.com")

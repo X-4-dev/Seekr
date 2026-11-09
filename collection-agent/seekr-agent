@@ -160,6 +160,9 @@ def cmd_user(ns):
         return _one("POST", "/users", body={
             "username": ns.username, "password": ns.password,
             "role": ns.role, "name": ns.name or ns.username,
+            # The API defaults to a temporary password (replace at first
+            # sign-in, expires); --permanent is the opt-out for automation.
+            "temporary": not ns.permanent,
         })
     return _one("DELETE", f"/users/{ns.user_id}")
 
@@ -397,6 +400,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--password")
     p.add_argument("--role", default="user", choices=("admin", "user"))
     p.add_argument("--name")
+    p.add_argument("--permanent", action="store_true",
+                   help="add: the password is not temporary (no forced "
+                        "change at first sign-in, no expiry)")
     p.add_argument("--user-id", dest="user_id")
 
     p = add("lastfm-tag-import", help="import a Last.fm tag's top artists")

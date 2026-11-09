@@ -1196,10 +1196,14 @@ def _after_password_change(request: Request, user: dict, new_hash: str) -> None:
 
 def _session_user(request: Request) -> Optional[dict]:
     """The signed-in account's live row, or None for no session (an API-key
-    caller) or a vanished row."""
+    caller) or a vanished row. Reuses the row the auth middleware loaded for
+    this request (request.state.session_user) when it is the same account."""
     user_id = request.session.get("user_id")
     if user_id is None:
         return None
+    cached = getattr(request.state, "session_user", None)
+    if cached is not None and cached["id"] == user_id:
+        return cached
     return request.app.state.db.get_user(user_id)
 
 
@@ -1256,22 +1260,16 @@ def set_password_submit(
         return _set_password_page(
             request, error="The two passwords don't match.", status_code=_BAD)
     # The same-as-temporary check is a verify against the account's hash, so
-    # it shares My account's throttle: checked before the verify, and a
-    # rejected (same) password counts as a failed attempt.
-    throttle = _account_pw_throttle
-    retry = throttle.retry_after(user["username"])
-    if retry:
-        error, headers = _too_many_attempts(retry)
-        return _set_password_page(request, error=error,
-                                  status_code=_TOO_MANY, headers=headers)
-    if webauth.verify_password(password, user["password_hash"]):
-        throttle.record_failure(user["username"])
-        return _set_password_page(
-            request,
-            error="Choose a password different from the temporary one.",
-            status_code=_BAD,
-        )
-    throttle.record_success(user["username"])
+    # it shares My account's throttle; a rejected (same) password counts as a
+    # failed attempt.
+    refused = _throttled_password_check(
+        user["username"],
+        failed=lambda: webauth.verify_password(password,
+                                               user["password_hash"]),
+        error="Choose a password different from the temporary one.",
+        page=lambda **kw: _set_password_page(request, **kw))
+    if refused is not None:
+        return refused
     new_hash = webauth.hash_password(password)
     request.app.state.db.update_user_password(user["id"], new_hash,
                                               temporary=False)
@@ -1312,24 +1310,36 @@ def _account_page(request: Request, user: dict, *,
     )
 
 
+def _throttled_password_check(username: str, *, failed: Callable[[], bool],
+                              error: str,
+                              page: Callable[..., Response]
+                              ) -> Optional[Response]:
+    """A password verify behind _account_pw_throttle. None when `failed()`
+    is false (recorded as a success); otherwise `page(error=, status_code=,
+    headers=)` -- 429 while blocked, checked before any verify, or 400 with
+    `error` for a failed check, counted."""
+    throttle = _account_pw_throttle
+    retry = throttle.retry_after(username)
+    if retry:
+        msg, headers = _too_many_attempts(retry)
+        return page(error=msg, status_code=_TOO_MANY, headers=headers)
+    if failed():
+        throttle.record_failure(username)
+        return page(error=error, status_code=status.HTTP_400_BAD_REQUEST)
+    throttle.record_success(username)
+    return None
+
+
 def _current_password_ok(request: Request, user: dict,
                          current_password: str) -> Optional[Response]:
-    """Check My account's current-password field behind _account_pw_throttle.
-    None when it is right; otherwise the page to return (429 while blocked,
-    checked before any verify; 400 for a wrong password, counted)."""
-    throttle = _account_pw_throttle
-    retry = throttle.retry_after(user["username"])
-    if retry:
-        error, headers = _too_many_attempts(retry)
-        return _account_page(request, user, error=error,
-                             status_code=_TOO_MANY, headers=headers)
-    if not webauth.verify_password(current_password, user["password_hash"]):
-        throttle.record_failure(user["username"])
-        return _account_page(request, user,
-                             error="Current password is incorrect.",
-                             status_code=status.HTTP_400_BAD_REQUEST)
-    throttle.record_success(user["username"])
-    return None
+    """Check My account's current-password field (_throttled_password_check).
+    None when it is right; otherwise the page to return."""
+    return _throttled_password_check(
+        user["username"],
+        failed=lambda: not webauth.verify_password(current_password,
+                                                   user["password_hash"]),
+        error="Current password is incorrect.",
+        page=lambda **kw: _account_page(request, user, **kw))
 
 
 @router.get("/ui/account", include_in_schema=False)
@@ -1427,8 +1437,6 @@ def logout(request: Request, csrf: str = Form("")):
 # No session CSRF on these forms: the emailed token is the secret.
 # ---------------------------------------------------------------------------
 
-_FORGOT_SENT = ("If that account has an email address on file, a reset link "
-                "is on its way. It works for 60 minutes.")
 _RESET_TOKEN_MINUTES = 60
 # Longest identifier worth looking up: a username or an RFC 5321 address.
 _MAX_IDENTIFIER_LEN = 320
@@ -1518,8 +1526,10 @@ def _send_reset_link(db, cfg, identifier: str) -> None:
     subject, body = mailer.reset_message(
         user["username"], f"{cfg.base_url}/reset-password?token={raw}",
         minutes=_RESET_TOKEN_MINUTES)
-    mailer.send_in_background(cfg, user["email"], subject, body)
-    log.info("reset link queued for %r", user["username"])
+    # Already off the request thread (_run_in_background), so send inline;
+    # a failure is logged by _guarded.
+    mailer.send(cfg, user["email"], subject, body)
+    log.info("reset link sent for %r", user["username"])
 
 
 @router.get("/forgot-password", include_in_schema=False)

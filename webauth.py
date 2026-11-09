@@ -232,7 +232,11 @@ class LoginThrottle:
 
 
 EMAIL_MAX_LEN = 254
-_EMAIL_BAD_CHARS = re.compile(r"[\s\x00-\x1f\x7f]")
+# Whitespace and controls, plus the address-list syntax a To header parses:
+# "a,b@x.com" is stored as one address but mailed as two recipients (a bare
+# local "a" at the relay, and b@x.com), and <> / ; let a display form or a
+# group ride in. None of these belong in a plain addr-spec.
+_EMAIL_BAD_CHARS = re.compile(r"[\s\x00-\x1f\x7f,;<>]")
 
 
 def normalize_email(s: str) -> str | None:

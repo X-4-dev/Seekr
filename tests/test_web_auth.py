@@ -707,7 +707,9 @@ class PasswordResetRulesTest(unittest.TestCase):
     def test_valid_email(self):
         self.assertTrue(webauth.valid_email("a@b.co"))
         for bad in ("", "a@b", "a@@b.co", "a b@c.co", "a@b.co\n", "@b.co",
-                    "a@.co", "a@b.", "a" * 250 + "@b.co"):
+                    "a@.co", "a@b.", "a" * 250 + "@b.co",
+                    # Address-list syntax: one stored value, several recipients.
+                    "a,b@c.co", "a;b@c.co", "<a@b.co>", "a@b.co>"):
             with self.subTest(bad=bad):
                 self.assertFalse(webauth.valid_email(bad))
         self.assertEqual(webauth.EMAIL_MAX_LEN, 254)
