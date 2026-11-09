@@ -6,11 +6,15 @@ Edge banning for the **public** Caddy site only (see the repo's `Caddyfile`).
 |---|---|
 | `acquis.d/seekr.yaml` | `/etc/crowdsec/acquis.d/seekr.yaml` |
 | `scenarios/seekr-login-bf.yaml` | `/etc/crowdsec/scenarios/seekr-login-bf.yaml` (put your public domain in its `target_fqdn` pattern first) |
+| `scenarios/seekr-reset-bf.yaml` | `/etc/crowdsec/scenarios/seekr-reset-bf.yaml` (same domain edit) |
+| `scenarios/seekr-reset-token-bf.yaml` | `/etc/crowdsec/scenarios/seekr-reset-token-bf.yaml` (same domain edit) |
 
 ```sh
 cscli collections install crowdsecurity/caddy
+sudo cp scenarios/seekr-*.yaml /etc/crowdsec/scenarios/   # then edit each target_fqdn
 sudo systemctl reload crowdsec
-cscli scenarios list | grep seekr          # seekr/http-login-bf, enabled
+cscli scenarios list | grep seekr          # seekr/http-login-bf, seekr/http-reset-bf,
+                                           # seekr/http-reset-token-bf, all enabled
 cscli metrics show acquisition             # seekr-access.log lines being read
 ```
 
@@ -48,6 +52,52 @@ and the page never confirms they had a valid password.
 The stock caddy collection also brings `LePresidente/http-generic-401-bf`,
 which counts any 401 on any host. It overlaps on the public site, which is
 harmless. It is also the reason for the next section.
+
+## Password reset abuse
+
+Two more scenarios cover the forgot-password flow (only offered when mail is
+configured, see the main README). Same loose host/path matching, same
+`blackhole`, bans as long as your profiles say.
+
+- `seekr/http-reset-bf` counts `POST /forgot-password` answered `429`. seekr
+  answers every forgot request `200` with the same text whatever the account,
+  so only the `429` carries a signal: the in-app window (30 requests per 15
+  minutes for the whole public listener, not per IP) is full and this source
+  keeps sending. Capacity 5, leak 2m: 6 inside the window is a ban. As with
+  sign-in, a downloader who retries during a spray can be counted too.
+- `seekr/http-reset-token-bf` counts `POST /reset-password` answered `400`: a
+  bad, used or expired token, or a too-short / mismatched new password.
+  Capacity 10, leak 2m, roomier than sign-in because a real user with a good
+  link can mistype the new password a few times. Tokens are 32 random bytes,
+  so this caps the noise, not a realistic guess.
+
+### Reset tokens in the access log
+
+The emailed link is `GET /reset-password?token=...`, and Caddy's access log
+records the request URI as sent, query string included. A token in a log
+file works until it is used or expires (60 minutes), and the public log is
+read by CrowdSec (and shared with its central API if you enable `context`).
+The repo's `Caddyfile` masks it: its `seekr_access_log` snippet carries
+
+```caddyfile
+format filter {
+	wrap json
+	fields {
+		request>headers>X-Api-Key replace REDACTED
+		request>uri query {
+			replace token REDACTED
+		}
+	}
+}
+```
+
+If your deployed Caddyfile predates this, add the `request>uri query` block
+and reload Caddy. Check with a dummy link:
+`curl -s 'https://seekr.example.com/reset-password?token=canary' >/dev/null;
+grep -c canary /var/log/caddy/seekr-access.log` should print 0. seekr's own
+uvicorn access log already redacts the token, and the reset pages send
+`Referrer-Policy: no-referrer`, so the token doesn't reach a `Referer` header
+either. The token in the form POST rides in the body, which Caddy never logs.
 
 ## Why the private site is not acquired
 

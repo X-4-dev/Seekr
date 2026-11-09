@@ -15,7 +15,22 @@
 {% include "_settings_section.html" %}
 {% endfor %}
 
-<section class="env-section restart-panel" style="--i: {{ sections|length }}">
+<section class="env-section" style="--i: {{ sections|length }}">
+  <header class="env-section__head">
+    <h2>Email</h2>
+  </header>
+  <p class="env-desc">
+    Password-reset and account notices go out over the SMTP settings in
+    <code>.env</code>. Send yourself one message to check them; it goes to
+    the email on your My account page, and the relay's answer shows here.
+  </p>
+  <button type="button" hx-post="/ui/settings/test-email"
+          hx-target="#test-email-status" hx-swap="innerHTML"
+          hx-disabled-elt="this">Send test email</button>
+  <div id="test-email-status" aria-live="polite"></div>
+</section>
+
+<section class="env-section restart-panel" style="--i: {{ sections|length + 1 }}">
   <header class="env-section__head">
     <h2>Apply restart-required changes</h2>
   </header>

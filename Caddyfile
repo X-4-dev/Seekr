@@ -102,6 +102,11 @@
 # misconfigured client can send the key to the public site even though seekr
 # refuses it there. Masked rather than deleted, so key-authenticated calls stay
 # visible.
+#
+# The same filter masks the `token` query parameter of the request URI. The
+# emailed reset link is GET /reset-password?token=..., and a token sitting in
+# a log stays usable until it is spent or expires (60 minutes). seekr's own
+# access log already hides it; this keeps Caddy's from recording it.
 (seekr_access_log) {
 	log {
 		output file {args[0]} {
@@ -113,6 +118,9 @@
 			wrap json
 			fields {
 				request>headers>X-Api-Key replace REDACTED
+				request>uri query {
+					replace token REDACTED
+				}
 			}
 		}
 	}

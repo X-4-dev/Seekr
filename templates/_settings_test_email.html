@@ -1,0 +1,5 @@
+{# Returned by POST /ui/settings/test-email into #test-email-status. #}
+<p class="notice">
+  <span class="badge {{ 'owned' if ok else 'err' }}">{{ 'sent' if ok else 'not sent' }}</span>
+  {{ message }}
+</p>

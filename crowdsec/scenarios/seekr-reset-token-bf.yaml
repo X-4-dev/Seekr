@@ -1,0 +1,41 @@
+# Ban a source that keeps submitting bad reset links on seekr's PUBLIC site.
+# Install: copy to /etc/crowdsec/scenarios/seekr-reset-token-bf.yaml, put your
+# public domain in the target_fqdn pattern below (dots as [.]), then
+# `systemctl reload crowdsec`.
+#
+# What it counts on the public site:
+#   400  POST /reset-password refused: an unknown, used or expired token, or
+#        (with a good token) a new password that is too short or doesn't
+#        match its confirmation. A token is 32 random bytes, so guessing one
+#        is hopeless anyway; this caps how long anyone gets to try.
+#
+# The capacity is 10, twice the sign-in scenario's, because a real downloader
+# with a valid link can earn a few 400s from typos in the new-password fields.
+# 11 inside the leak window is a ban; the bucket leaks one every 2 minutes.
+#
+# Host and path are matched loosely for the same reason as in
+# seekr-login-bf.yaml (`Host: SEEKR.EXAMPLE.COM:443`, `/reset-password?x=1`,
+# `/%72eset-password` all reach seekr's handler).
+type: leaky
+name: seekr/http-reset-token-bf
+description: "Repeated bad reset-password submissions on seekr's public site"
+filter: >-
+  evt.Meta.log_type == 'http_access-log'
+  && Lower(evt.Meta.target_fqdn) matches '^seekr[.]example[.]com[.]?(:[0-9]+)?$'
+  && evt.Meta.http_verb == 'POST'
+  && PathUnescape(evt.Meta.http_path) matches '^/reset-password([?].*)?$'
+  && evt.Meta.http_status == '400'
+groupby: evt.Meta.source_ip
+capacity: 10
+leakspeed: 2m
+blackhole: 10m
+labels:
+  service: http
+  type: bruteforce
+  remediation: true
+  confidence: 3
+  spoofable: 0
+  classification:
+    - attack.T1110
+  behavior: "http:bruteforce"
+  label: "seekr reset token guessing"

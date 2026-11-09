@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import shutil
+import smtplib
 import tempfile
 import threading
 import unittest
@@ -13102,6 +13103,120 @@ class PasswordResetFlowTest(_RouteFixture):
             self.assertEqual(self._forgot("dl").status_code, 200)
         finally:
             main.app.state.public_port = saved
+
+
+class SettingsTestEmailTest(_RouteFixture):
+    """Settings -> "Send test email": an admin-only htmx POST that sends one
+    message synchronously to the admin's own address and reports the outcome
+    inline, so a mail misconfiguration shows up before a reset is needed."""
+
+    _URL = "/ui/settings/test-email"
+    SMTP_PW = "s3cret-smtp-pw"
+
+    def setUp(self):
+        super().setUp()
+        self.client.base_url = "https://testserver"
+        self.admin_id = self.db.create_user(
+            "boss", webauth.hash_password("adminpass123"), "admin", "Boss",
+            email="boss@example.com")
+        self.cfg = mailer.MailConfig(
+            host="smtp.test", port=587, security="starttls", username="u",
+            password=self.SMTP_PW, sender="Seekr <seekr@test>",
+            base_url="https://seekr.example")
+
+    def _login(self, username="boss", password="adminpass123"):
+        r = self.client.post(
+            "/login", data={"username": username, "password": password},
+            follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+
+    def _csrf(self):
+        m = re.search(r'X-CSRF-Token": "([^"]+)"',
+                      self.client.get("/ui/account").text)
+        self.assertIsNotNone(m)
+        return m.group(1)
+
+    def _post(self, csrf=None):
+        return self.client.post(
+            self._URL,
+            headers={"X-CSRF-Token": csrf if csrf is not None
+                     else self._csrf(), "HX-Request": "true"},
+            follow_redirects=False)
+
+    def test_test_email_unconfigured_message(self):
+        self._login()
+        with patch.object(web.mailer, "load_config", return_value=None), \
+                patch.object(web.mailer, "send") as send:
+            r = self._post()
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Mail is not configured. Set SEEKR_SMTP_HOST, "
+                      "SEEKR_SMTP_FROM and SEEKR_BASE_URL in .env.", r.text)
+        send.assert_not_called()
+
+    def test_test_email_needs_admin_email(self):
+        self.db.update_user_email(self.admin_id, None)
+        self._login()
+        with patch.object(web.mailer, "load_config", return_value=self.cfg), \
+                patch.object(web.mailer, "send") as send:
+            r = self._post()
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Add an email on My account first.", r.text)
+        send.assert_not_called()
+
+    def test_test_email_success_and_failure_shown(self):
+        self._login()
+        csrf = self._csrf()
+        with patch.object(web.mailer, "load_config", return_value=self.cfg), \
+                patch.object(web.mailer, "send") as send:
+            r = self._post(csrf)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Sent to boss@example.com.", r.text)
+        send.assert_called_once()
+        cfg, to, subject, body = send.call_args.args
+        self.assertIs(cfg, self.cfg)
+        self.assertEqual(to, "boss@example.com")
+        self.assertEqual(subject, "Seekr test email")
+        self.assertTrue(body.strip())
+
+        # A failure names the exception, and never echoes the SMTP password
+        # even when the exception text happens to contain it.
+        boom = smtplib.SMTPAuthenticationError(
+            535, f"bad credentials for {self.SMTP_PW}".encode())
+        with patch.object(web.mailer, "load_config", return_value=self.cfg), \
+                patch.object(web.mailer, "send", side_effect=boom):
+            r = self._post(csrf)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Failed: SMTPAuthenticationError:", r.text)
+        self.assertNotIn(self.SMTP_PW, r.text)
+        self.assertNotIn("Sent to", r.text)
+
+    def test_test_email_needs_csrf_header(self):
+        self._login()
+        self._csrf()
+        with patch.object(web.mailer, "load_config", return_value=self.cfg), \
+                patch.object(web.mailer, "send") as send:
+            r = self._post(csrf="wrong")
+        self.assertEqual(r.status_code, 403)
+        send.assert_not_called()
+
+    def test_test_email_forbidden_for_downloader(self):
+        self.db.create_user(
+            "dl", webauth.hash_password("dlpass1234"), "downloader", "DL",
+            email="dl@example.com")
+        self._login("dl", "dlpass1234")
+        with patch.object(web.mailer, "load_config", return_value=self.cfg), \
+                patch.object(web.mailer, "send") as send:
+            r = self.client.post(self._URL, headers={"HX-Request": "true"},
+                                 follow_redirects=False)
+        self.assertEqual(r.status_code, 403)
+        send.assert_not_called()
+
+    def test_settings_page_has_test_email_button(self):
+        self._login()
+        r = self.client.get("/ui/settings")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('hx-post="/ui/settings/test-email"', r.text)
+        self.assertIn("Send test email", r.text)
 
 
 if __name__ == "__main__":

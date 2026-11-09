@@ -7659,6 +7659,46 @@ def settings_restart(request: Request, background_tasks: BackgroundTasks):
     return templates.TemplateResponse(request, "_settings_restart.html", {})
 
 
+@router.post("/ui/settings/test-email", include_in_schema=False)
+def settings_test_email(request: Request):
+    """Send one test message to the signed-in admin's own address and say
+    how it went, inline. Synchronous on purpose (FastAPI runs a plain def on
+    the threadpool): the point is to see the relay's answer, and mailer's
+    timeout bounds the wait. Admin-only by the default-deny allowlist; the
+    handler re-checks."""
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_header_ok(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+
+    def _result(message: str, ok: bool = False) -> Response:
+        return templates.TemplateResponse(
+            request, "_settings_test_email.html",
+            {"message": message, "ok": ok})
+
+    cfg = mailer.load_config(request.app.state.db)
+    if cfg is None:
+        return _result("Mail is not configured. Set SEEKR_SMTP_HOST, "
+                       "SEEKR_SMTP_FROM and SEEKR_BASE_URL in .env.")
+    user = _session_user(request)
+    email = (user or {}).get("email")
+    if not email:
+        return _result("Add an email on My account first.")
+    try:
+        mailer.send(cfg, email, "Seekr test email",
+                    "This is a test from Seekr: your mail settings work.\n")
+    except Exception as exc:                             # noqa: BLE001
+        detail = str(exc)
+        # smtplib never puts the password in its errors; redact anyway.
+        if cfg.password:
+            detail = detail.replace(cfg.password, "REDACTED")
+        log.warning("test email to %s failed: %s: %s",
+                    email, type(exc).__name__, detail)
+        return _result(f"Failed: {type(exc).__name__}: {detail}")
+    log.info("test email sent to %s", email)
+    return _result(f"Sent to {email}.", ok=True)
+
+
 # ---------------------------------------------------------------------------
 # Users (admin-only account management)
 #

@@ -1,0 +1,49 @@
+# Ban a source that keeps hammering seekr's forgot-password form on the
+# PUBLIC site.
+# Install: copy to /etc/crowdsec/scenarios/seekr-reset-bf.yaml, put your public
+# domain in the target_fqdn pattern below (dots as [.]), then
+# `systemctl reload crowdsec`.
+#
+# What it counts on the public site:
+#   429  seekr's in-app limit on forgot requests (30 per 15 minutes for the
+#        whole public listener, NOT per IP). Every forgot request answers 200
+#        with the same text whatever the account, so a 200 says nothing; a
+#        429 means the global window is already full and this source is still
+#        sending. Each reset email also has its own cap (3 per account per
+#        hour), which is silent by design and never shows up here.
+#
+# Because the in-app window is global, a real downloader asking for a link
+# during a spray also gets 429s and is counted. 6 inside the leak window is a
+# ban; one or two retries by a person never get there (the bucket leaks one
+# every 2 minutes).
+#
+# Host and path are matched loosely for the same reason as in
+# seekr-login-bf.yaml: Caddy routes on a case-insensitive, port-stripped host
+# and seekr on the decoded path, so `Host: SEEKR.EXAMPLE.COM:443`,
+# `/forgot-password?x=1` and `/%66orgot-password` all reach the form and must
+# all be counted.
+#
+# Guessed reset tokens are counted by seekr-reset-token-bf.yaml.
+type: leaky
+name: seekr/http-reset-bf
+description: "Forgot-password flooding on seekr's public site"
+filter: >-
+  evt.Meta.log_type == 'http_access-log'
+  && Lower(evt.Meta.target_fqdn) matches '^seekr[.]example[.]com[.]?(:[0-9]+)?$'
+  && evt.Meta.http_verb == 'POST'
+  && PathUnescape(evt.Meta.http_path) matches '^/forgot-password([?].*)?$'
+  && evt.Meta.http_status == '429'
+groupby: evt.Meta.source_ip
+capacity: 5
+leakspeed: 2m
+blackhole: 10m
+labels:
+  service: http
+  type: bruteforce
+  remediation: true
+  confidence: 3
+  spoofable: 0
+  classification:
+    - attack.T1110
+  behavior: "http:bruteforce"
+  label: "seekr forgot-password flooding"
