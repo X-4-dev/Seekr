@@ -207,6 +207,78 @@ def title_dist(query: str, result: str | None) -> float:
     )
 
 
+#: A title's version parts: "(...)", "[...]" and a " - ..." suffix.
+_VERSION_PARTS = re.compile(r"[(\[]([^()\[\]]+)[)\]]|\s-\s([^()\[\]]+)$")
+#: A version part that names a mix of the song ("Oliver Lieb Mix", "Deep dub").
+_MIX_WORD = re.compile(r"\b(?:re)?mix(?:ed)?\b|\bdub\b|\brework\b|\bbootleg\b",
+                       re.IGNORECASE)
+#: Words that say what kind of mix it is, not whose: dropped from the name.
+_GENERIC_MIX_WORDS = frozenset(
+    "mix mixed remix remixed dub edit edited main extended club radio album "
+    "single original version vocal instrumental short long full mono stereo "
+    "remaster remastered remasters inch".split()
+)
+
+
+def mix_names(title: str | None) -> set[str]:
+    """The named mixes a title's version parts give, normalised.
+
+    "Lost Vagueness (Oliver Lieb's main mix)" -> {"oliver lieb"}. A generic
+    one ("Radio Mix", "Extended Mix", '7" Mix', "Original Mix") names no
+    remixer and gives nothing, as do parts that are no mix at all
+    ("feat. X", "2024 Remaster", "Radio Edit").
+    """
+    names = set()
+    for m in _VERSION_PARTS.finditer(title or ""):
+        part = m[1] or m[2]
+        if not _MIX_WORD.search(part):
+            continue
+        words = re.findall(r"[a-z0-9]+", unidecode(part).lower().replace("'s", ""))
+        name = " ".join(
+            w for w in words if w not in _GENERIC_MIX_WORDS and not w.isdigit()
+        )
+        if name:
+            names.add(name)
+    return names
+
+
+def mixes_conflict(title: str | None, result_title: str | None) -> bool:
+    """Whether both titles name a mix, and not the same one.
+
+    A source that has no entry for "Lost Vagueness (Maverick Olsen mix)" is
+    also asked for "Lost Vagueness" (see :func:`search_pairs`), and its
+    "Lost Vagueness (Oliver Lieb Mix)" then passes the name and duration
+    checks: another mix, often with other vocals (2026-11-23 sample). A
+    remix may still take the original song's lyrics, and the other way round.
+    """
+    ours, theirs = mix_names(title), mix_names(result_title)
+    if not ours or not theirs:
+        return False
+    return not any(
+        a == b or a in b or b in a or string_dist(a, b) <= 0.2
+        for a in ours for b in theirs
+    )
+
+
+@contextmanager
+def track_title(title: str | None) -> Iterator[None]:
+    """Make ``title`` this thread's current track title for
+    :func:`conflicts_with_track` while looking its lyrics up."""
+    previous = getattr(_TRACK, "title", None)
+    _TRACK.title = title
+    try:
+        yield
+    finally:
+        _TRACK.title = previous
+
+
+def conflicts_with_track(searched: str, result_title: str | None) -> bool:
+    """:func:`mixes_conflict` against the current track's full title (the
+    searched one may have lost its brackets), else the searched one."""
+    return mixes_conflict(getattr(_TRACK, "title", None) or searched,
+                          result_title)
+
+
 def search_pairs(item: Item) -> Iterable[tuple[str, list[str]]]:
     """Yield a pairs of artists and titles to search for.
     The first item in the pair is the name of the artist, the second
@@ -327,6 +399,20 @@ def has_synced_text(text: str | None) -> bool:
     detection over the whole text -- far too expensive for a per-item check.
     """
     return bool(text) and bool(SYNCED_LINE_PAT.search(text))
+def file_lacks_sylt(path: bytes | str | None) -> bool:
+    """Whether an MP3 at ``path`` has no SYLT frame. Anything else - another
+    format (no SYLT there), no ID3 tag, an unreadable file - is False: the
+    caller only writes when this says True."""
+    if not path or not os.fsdecode(path).lower().endswith(".mp3"):
+        return False
+    try:
+        from mutagen.id3 import ID3
+
+        return not ID3(syspath(path)).getall("SYLT")
+    except Exception:
+        return False
+
+
 #: The ``lyrics_<key>`` flexible fields that describe the stored lyrics text.
 LYRICS_META_KEYS = (
     "backend",
@@ -1027,6 +1113,8 @@ class Backend(LyricsRequestHandler, metaclass=BackendClass):
             is_instrumental_version(title)
         ):
             return f"'{result_artist} - {result_title}' (instrumental version)"
+        if conflicts_with_track(title, result_title):
+            return f"'{result_artist} - {result_title}' (another mix)"
         return None
 @dataclass
 @total_ordering
@@ -1250,7 +1338,9 @@ class LRCLib(Backend):
             elif is_instrumental_version(c.track_name):
                 rejected.append(c)
                 continue
-            if title_dist(title, c.track_name) > thresh:
+            if title_dist(title, c.track_name) > thresh or (
+                conflicts_with_track(title, c.track_name)
+            ):
                 rejected.append(c)
             elif string_dist(artist, c.artist_name) <= thresh:
                 exact.append(c)
@@ -1452,6 +1542,8 @@ class SearchBackend(SoupMixin, Backend):
         if is_instrumental_version(result.title) and not (
             is_instrumental_version(target_title)
         ):
+            return False
+        if conflicts_with_track(target_title, result.title):
             return False
         max_dist = max(
             artist_dist(target_artist, result.artist),
@@ -3446,11 +3538,14 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
 
                     def fetch_worker(work):
                         """Fetch lyrics using pre-extracted search data."""
-                        item_id, candidates, album, length, item_str = work
+                        (item_id, candidates, album, length, item_str,
+                         title) = work
                         problems: list[str] = []
                         try:
                             self._wait_for_a_source(stop)
-                            with self.item_budget() as problems:
+                            with self.item_budget() as problems, (
+                                track_title(title)
+                            ):
                                 for artist, title in candidates:
                                     if lyrics := self.get_lyrics(
                                         artist, title, album, length
@@ -3513,6 +3608,8 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                                     item.album,
                                     round(item.length),
                                     label(item),
+                                    # For the mix check (track_title).
+                                    item.title,
                                 )
                             except Exception as exc:
                                 item_error(item, exc)
@@ -3719,7 +3816,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
     ) -> tuple[Lyrics | None, list[str]]:
         """``find_lyrics``, plus the item's problems (see ``item_budget``)."""
         album, length = item.album, round(item.length)
-        with self.item_budget() as problems:
+        with self.item_budget() as problems, track_title(item.title):
             matches = (
                 self.get_lyrics(a, t, album, length)
                 for a, t in unique_search_candidates(search_pairs(item))
@@ -3900,10 +3997,18 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 if f"lyrics_{key}" in own:
                     del item[f"lyrics_{key}"]
                     changed = True
+        # The same synced text found again still owes an MP3 its SYLT frame
+        # if it has none: stock beets stored LRC in USLT and never wrote SYLT
+        # (7 of 40 such tracks in the 2026-11-23 sample). Only then is the
+        # file's tag read.
+        sylt_owed = bool(
+            write and sylt_data and not text_changed
+            and file_lacks_sylt(item.path)
+        )
         # A refetch that returns the same text still owes the file a write
         # if the last one failed. (The source fields are not in the file.)
         owes_write = write and (
-            text_changed or bool(new_lyrics and item.get("lyrics_write_failed", with_album=False))
+            text_changed or sylt_owed or bool(new_lyrics and item.get("lyrics_write_failed", with_album=False))
         )
         if writer and owes_write and not item.get("lyrics_write_failed", with_album=False):
             item["lyrics_write_failed"] = True

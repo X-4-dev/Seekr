@@ -320,6 +320,116 @@ def test_keep_synced_flags(lib, lyrics, lrclib, config_keep, argv, expect_fetch)
     assert bool(lrclib.searches()) is expect_fetch
 
 
+@pytest.mark.parametrize("title, expected", [
+    ("Lost Vagueness (Josh Wink's Deep dub)", {"josh wink deep"}),
+    ("Lost Vagueness (Oliver Lieb Mix)", {"oliver lieb"}),
+    ("Lost Vagueness (Oliver Lieb's main mix)", {"oliver lieb"}),
+    ("Lost Vagueness [Oliver Lieb Mix]", {"oliver lieb"}),
+    ("Funky Music - Dope Smugglaz Remix", {"dope smugglaz"}),
+    ("Song (Rob Searle Main Mix Edit)", {"rob searle"}),
+    # Generic mixes and versions name no remixer: no constraint.
+    ("Song (Radio Mix)", set()),
+    ("Song (Extended Mix) (2024 Remaster)", set()),
+    ("Song (Original Mix)", set()),
+    ('Song (7" Mix)', set()),
+    ("Song (Radio Edit)", set()),
+    ("Song (feat. Someone)", set()),
+    ("Song (A Trance for The Saints)", set()),
+    ("Song", set()),
+])
+def test_mix_names(lyrics, title, expected):
+    assert lyrics.mix_names(title) == expected
+
+
+@pytest.mark.parametrize("item, candidate, conflict", [
+    # Another named mix: the 2026-11-23 sample's wrong matches.
+    ("Lost Vagueness (Maverick Olsen mix)", "Lost Vagueness (Oliver Lieb Mix)", True),
+    ("Lost Vagueness (Josh Wink's Deep dub)", "Lost Vagueness (Oliver Lieb Mix)", True),
+    ("Funky Music (Monetshot Mix)", "Funky Music (Dope Smugglaz Remix)", True),
+    # The same mix, named a bit differently.
+    ("Lost Vagueness (Oliver Lieb's main mix)", "Lost Vagueness (Oliver Lieb Mix)", False),
+    ("Song (Central club remix edit)", "Song (Central Club Remix)", False),
+    # A remix may take the original song's lyrics, and the other way round.
+    ("What Can You Do For Me (Klub Dub)", "What Can You Do For Me", False),
+    ("Lost Vagueness", "Lost Vagueness [Oliver Lieb Mix]", False),
+    # Generic versions never conflict.
+    ("Song (Radio Mix)", "Song (Extended Mix)", False),
+    ("Song (Maverick Olsen mix)", "Song (Radio Edit)", False),
+])
+def test_mix_conflict(lyrics, item, candidate, conflict):
+    assert lyrics.mixes_conflict(item, candidate) is conflict
+
+
+class TestRemixMatching:
+    """A track naming a mix never takes another named mix's lyrics, also
+    when the search without the brackets found it (2026-11-23 sample)."""
+
+    def test_another_named_mix_is_rejected(
+            self, lib, lyrics, lrclib, requests_mock):
+        config["lyrics"]["sources"] = ["lrclib"]
+        other = lrclib_entry(trackName="Lost Vagueness (Oliver Lieb Mix)")
+        lrclib(other)
+        # The mirror's /get, asked without the brackets, answers with the
+        # other mix (how the sample's wrong matches came in).
+        requests_mock.get(lyrics.LRCLib.GET_URL, json=other)
+        item = add_item(lib, title="Lost Vagueness (Maverick Olsen mix)")
+
+        run_lyrics(lyrics, lib, "-f")
+        item.load()
+        assert item.lyrics == ""
+
+    @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_the_search_without_brackets_knows_the_mix(
+            self, lib, lyrics, lrclib, threads):
+        # A long title is close to its other mixes once the brackets are
+        # gone: only the track's full title, not the searched one, says
+        # which mix it is.
+        config["lyrics"]["sources"] = ["lrclib"]
+        long = "Take On the Theme From a Rather Long Film Title"
+        lrclib(lrclib_entry(trackName=f"{long} (Oliver Lieb Mix)"))
+        item = add_item(lib, title=f"{long} (Maverick Olsen mix)")
+
+        run_lyrics(lyrics, lib, "-f", "-t", threads)
+        item.load()
+        assert item.lyrics == ""
+        # Both search pairs were asked: with and without the brackets.
+        assert len(lrclib.searches()) == 2
+
+    def test_the_original_song_is_accepted(self, lib, lyrics, lrclib):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry(trackName="Lost Vagueness"))
+        item = add_item(lib, title="Lost Vagueness (Maverick Olsen mix)")
+
+        run_lyrics(lyrics, lib, "-f")
+        item.load()
+        assert item.lyrics == "plain"
+
+    def test_the_same_mix_is_accepted(self, lib, lyrics, lrclib):
+        config["lyrics"]["sources"] = ["lrclib"]
+        lrclib(lrclib_entry(trackName="Lost Vagueness (Oliver Lieb Mix)"))
+        item = add_item(lib, title="Lost Vagueness (Oliver Lieb's main mix)")
+
+        run_lyrics(lyrics, lib, "-f", "-t", "2")
+        item.load()
+        assert item.lyrics == "plain"
+
+    def test_the_rule_applies_to_every_source(self, lyrics):
+        # lrcmux and the search sources go through mismatch / check_match.
+        backend = lyrics.Backend.__new__(lyrics.Backend)
+        backend.dist_thresh = 0.2
+        long = "a song with a long enough title"
+        with lyrics.track_title(f"{long} (Maverick Olsen mix)"):
+            assert backend.mismatch(
+                "artist", long, "artist", f"{long} (Oliver Lieb Mix)"
+            ).endswith("(another mix)")
+            assert backend.mismatch("artist", long, "artist", long) is None
+        # Outside a track, the searched title is all there is.
+        assert backend.mismatch(
+            "artist", long, "artist", f"{long} (Oliver Lieb Mix)") is None
+        assert lyrics.conflicts_with_track(
+            f"{long} (Maverick Olsen mix)", f"{long} (Oliver Lieb Mix)")
+
+
 class TestSyltOnRealFiles:
     """Lyrics stored without timestamps take a stale SYLT frame out of the file.
 
@@ -404,6 +514,34 @@ class TestSyltOnRealFiles:
         run_lyrics(lyrics, lib, "-f", "-w")
         assert self.frames(mp3) == (["[00:00.000] synced three digit"],
                                     [[("synced three digit", 0)]])
+
+    @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_unchanged_synced_lyrics_get_their_missing_sylt(
+            self, lib, lyrics, lrclib, tmp_path, threads):
+        # Stock beets stored LRC text in USLT and never wrote SYLT: the same
+        # text found again changed nothing, so the file never got its SYLT
+        # (7 of 40 such tracks in the 2026-11-23 sample).
+        from mutagen.id3 import ID3, USLT
+        path = tmp_path / "stock.mp3"
+        shutil.copyfile(self.SINE, path)
+        tags = ID3(path)
+        tags.add(USLT(encoding=3, lang="eng", desc="",
+                      text="[00:00.000] synced three digit"))
+        tags.save(path)
+        config["lyrics"]["sources"] = ["lrclib"]
+        config["lyrics"]["synced"] = True
+        lrclib(lrclib_entry())
+        add_item(lib, path=os.fsencode(path),
+                 lyrics="[00:00.000] synced three digit")
+
+        run_lyrics(lyrics, lib, "-f", "-w", "-t", threads)
+        assert self.frames(path) == (["[00:00.000] synced three digit"],
+                                     [[("synced three digit", 0)]])
+        # Once it has one, the same answer leaves the file alone.
+        before = path.stat().st_mtime_ns
+        time.sleep(0.02)
+        run_lyrics(lyrics, lib, "-f", "-w", "-t", threads)
+        assert path.stat().st_mtime_ns == before
 
     def test_a_retried_write_of_plain_lyrics_removes_the_sylt(
             self, lib, lyrics, lrclib, mp3):
