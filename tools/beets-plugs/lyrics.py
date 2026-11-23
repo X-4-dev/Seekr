@@ -327,6 +327,24 @@ def has_synced_text(text: str | None) -> bool:
     detection over the whole text -- far too expensive for a per-item check.
     """
     return bool(text) and bool(SYNCED_LINE_PAT.search(text))
+#: The ``lyrics_<key>`` flexible fields that describe the stored lyrics text.
+LYRICS_META_KEYS = (
+    "backend",
+    "url",
+    "instrumental",
+    "language",
+    "translation_language",
+)
+def sylt_tag(lyrics: Lyrics | None) -> list[tuple[str, int]]:
+    """The ``synced_lyrics`` (SYLT) tag value for stored ``lyrics``.
+
+    Lyrics without timestamps (or none) give ``[]``, never ``None``:
+    mediafile 0.17's SYLT field cannot delete itself (its ``delete`` looks
+    for the key ``SYLT``, mutagen's is ``SYLT::<lang>``), so ``None`` left
+    the old frame -- another mix's synced lyrics under new plain ones.
+    Storing an empty list runs ``delall("SYLT")``.
+    """
+    return lyrics.sylt if lyrics is not None and lyrics.synced else []
 
 
 #: LRC ID tags: "[ti:Any Colour You Like (1973)]", "[offset:0]".
@@ -3003,6 +3021,11 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 # paused, not only while all are (see _wait_for_a_source).
                 "wait_for_every_source": False,
                 "keep_synced": False,
+                # With `synced`, found unsynced lyrics normally never replace
+                # synced ones (logged `kept_synced`). `replace_synced` lets the
+                # found text win: for a forced re-tag where the stored synced
+                # lyrics may be wrong (another mix's, from the stock plugin).
+                "replace_synced": False,
                 "local": False,
                 "print": False,
                 "rest_directory": None,
@@ -3744,7 +3767,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         """Write the item's stored lyrics to its file again, no fetching."""
         stored = Lyrics.from_item(item)
         self._try_write_item(
-            item, stored.sylt if stored.synced else None, problems
+            item, sylt_tag(stored), problems
         )
     def _relax_commit_sync(self, lib: Library) -> None:
         """Commit without an fsync, for this command's connection only.
@@ -3811,7 +3834,8 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         writes tags to the file; a failed write is added to ``problems``.
         ``label`` is only used for logging. Returns whether the item has
         lyrics afterwards, and whether found lyrics were NOT stored because
-        they are unsynced and the item's are synced (``synced: yes``).
+        they are unsynced and the item's are synced (``synced: yes``,
+        unless ``replace_synced: yes``).
 
         With ``writer``, the write is handed to it (with the SYLT data and
         ``problems``) instead of done here, and the item is stored owing it
@@ -3830,6 +3854,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 )
             if (
                 self.config["synced"].get(bool)
+                and not self.config["replace_synced"].get(bool)
                 and has_synced_text(item.lyrics)
                 and not new_lyrics.synced
             ):
@@ -3838,13 +3863,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                     label,
                 )
                 return bool(item.lyrics), True
-            for key in (
-                "backend",
-                "url",
-                "instrumental",
-                "language",
-                "translation_language",
-            ):
+            for key in LYRICS_META_KEYS:
                 item_key = f"lyrics_{key}"
                 # ``instrumental`` only exists on beets >= 2.13's Lyrics; on
                 # older cores it reads as None and the flag is simply cleared.
@@ -3863,7 +3882,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 # instead. Store the marker: it shows the track was processed,
                 # and a non-empty text keeps it out of every later run.
                 lyrics_text = INSTRUMENTAL_LYRICS
-            sylt_data = new_lyrics.sylt if new_lyrics.synced else None
+            sylt_data = sylt_tag(new_lyrics)
         elif problems:
             self.info("🔴 Lyrics not found, not every source answered: {}",
                       label)
@@ -3871,12 +3890,20 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         else:
             self.info("🔴 Lyrics not found: {}", label)
             lyrics_text = self.config["fallback"].get()
-            sylt_data = None
-        changed = lyrics_text not in {None, item.lyrics}
+            sylt_data = sylt_tag(None)
+        text_changed = changed = lyrics_text not in {None, item.lyrics}
+        if not new_lyrics and lyrics_text is not None:
+            # The fallback replaces the text, so the source fields that
+            # described the old one go (``genius`` on blanked lyrics).
+            own = set(item.keys(with_album=False))
+            for key in LYRICS_META_KEYS:
+                if f"lyrics_{key}" in own:
+                    del item[f"lyrics_{key}"]
+                    changed = True
         # A refetch that returns the same text still owes the file a write
-        # if the last one failed.
+        # if the last one failed. (The source fields are not in the file.)
         owes_write = write and (
-            changed or bool(new_lyrics and item.get("lyrics_write_failed", with_album=False))
+            text_changed or bool(new_lyrics and item.get("lyrics_write_failed", with_album=False))
         )
         if writer and owes_write and not item.get("lyrics_write_failed", with_album=False):
             item["lyrics_write_failed"] = True

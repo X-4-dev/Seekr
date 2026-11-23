@@ -320,6 +320,103 @@ def test_keep_synced_flags(lib, lyrics, lrclib, config_keep, argv, expect_fetch)
     assert bool(lrclib.searches()) is expect_fetch
 
 
+class TestSyltOnRealFiles:
+    """Lyrics stored without timestamps take a stale SYLT frame out of the file.
+
+    mediafile 0.17's SYLT field cannot delete itself (its ``delete`` looks for
+    the key ``SYLT``; mutagen's is ``SYLT::<lang>``), so writing
+    ``synced_lyrics: None`` left another mix's synced lyrics in place under
+    new plain ones (measured on real files 2026-11-23). An empty list goes
+    through ``delall``.
+    """
+
+    SINE = (Path(__file__).resolve().parent.parent
+            / "soularr" / "tests" / "fixtures" / "sine_10s_128k.mp3")
+
+    @pytest.fixture
+    def mp3(self, tmp_path):
+        from mutagen.id3 import ID3, SYLT, USLT
+        path = tmp_path / "track.mp3"
+        shutil.copyfile(self.SINE, path)
+        tags = ID3(path)
+        tags.add(USLT(encoding=3, lang="eng", desc="",
+                      text="[00:01.000] old mix"))
+        tags.add(SYLT(encoding=3, lang="eng", format=2, type=1, desc="",
+                      text=[("old mix", 1000)]))
+        tags.save(path)
+        return path
+
+    @staticmethod
+    def frames(path):
+        from mutagen.id3 import ID3
+        tags = ID3(path)
+        return ([f.text for f in tags.getall("USLT")],
+                [f.text for f in tags.getall("SYLT")])
+
+    @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_plain_lyrics_remove_the_old_sylt(
+            self, lib, lyrics, lrclib, mp3, threads):
+        config["lyrics"]["sources"] = ["lrclib"]
+        config["lyrics"]["synced"] = True
+        config["lyrics"]["replace_synced"] = True
+        lrclib(lrclib_entry(syncedLyrics=None))
+        add_item(lib, path=os.fsencode(mp3), lyrics="[00:01.000] old mix")
+
+        run_lyrics(lyrics, lib, "-f", "-w", "-t", threads)
+        assert self.frames(mp3) == (["plain"], [])
+
+    @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_a_miss_blanks_the_lyrics_and_removes_the_sylt(
+            self, lib, lyrics, lrclib, mp3, threads):
+        config["lyrics"]["sources"] = ["lrclib"]
+        config["lyrics"]["fallback"] = ""
+        lrclib()
+        item = add_item(lib, path=os.fsencode(mp3),
+                        lyrics="[00:01.000] old mix")
+
+        run_lyrics(lyrics, lib, "-f", "-w", "-t", threads)
+        item.load()
+        assert item.lyrics == ""
+        assert self.frames(mp3) == ([""], [])
+
+    def test_a_miss_that_blanks_drops_the_old_source(
+            self, lib, lyrics, lrclib):
+        config["lyrics"]["sources"] = ["lrclib"]
+        config["lyrics"]["fallback"] = ""
+        lrclib()
+        item = add_item(lib, lyrics="wrong mix")
+        item["lyrics_backend"] = "genius"
+        item["lyrics_url"] = "https://genius.com/x"
+        item.store()
+
+        run_lyrics(lyrics, lib, "-f")
+        item.load()
+        assert item.lyrics == ""
+        assert "lyrics_backend" not in item.keys(with_album=False)
+        assert "lyrics_url" not in item.keys(with_album=False)
+
+    def test_synced_lyrics_replace_the_sylt(self, lib, lyrics, lrclib, mp3):
+        config["lyrics"]["sources"] = ["lrclib"]
+        config["lyrics"]["synced"] = True
+        lrclib(lrclib_entry())
+        add_item(lib, path=os.fsencode(mp3), lyrics="old plain")
+
+        run_lyrics(lyrics, lib, "-f", "-w")
+        assert self.frames(mp3) == (["[00:00.000] synced three digit"],
+                                    [[("synced three digit", 0)]])
+
+    def test_a_retried_write_of_plain_lyrics_removes_the_sylt(
+            self, lib, lyrics, lrclib, mp3):
+        config["lyrics"]["sources"] = ["lrclib"]
+        item = add_item(lib, path=os.fsencode(mp3), lyrics="stored plain")
+        item["lyrics_write_failed"] = True
+        item.store()
+
+        run_lyrics(lyrics, lib, "-w", "-t", "2")
+        assert self.frames(mp3) == (["stored plain"], [])
+        assert not lrclib.searches()
+
+
 class TestConfigDefaults:
     """``lyrics.threads`` and ``lyrics.skip_file`` set what ``--threads`` and
     ``--skip-file`` default to; the flags still win."""
@@ -678,6 +775,36 @@ class TestLogFile:
         item.load()
         assert item.lyrics == "[00:01.500] mine"
 
+    @pytest.mark.parametrize("threads", ["1", "2"])
+    def test_replace_synced_stores_unsynced_lyrics_over_synced_ones(
+            self, lib, lyrics, lrclib, tmp_path, threads):
+        # The 2026-11 re-tag: synced lyrics from the stock plugin may belong
+        # to another mix, so LRCLIB's plain text must win over them.
+        config["lyrics"]["sources"] = ["lrclib"]
+        config["lyrics"]["synced"] = True
+        config["lyrics"]["replace_synced"] = True
+        lrclib(lrclib_entry(syncedLyrics=None))
+        item = add_item(lib, lyrics="[00:01.500] wrong mix")
+        log = tmp_path / "lyrics.tsv"
+
+        run_lyrics(lyrics, lib, "-f", "-t", threads, "--log-file", str(log))
+        assert self.rows(log)[1][1:3] == ["found", "lrclib"]
+        item.load()
+        assert item.lyrics == "plain"
+        assert item.lyrics_backend == "lrclib"
+
+    def test_replace_synced_still_prefers_synced_lyrics(
+            self, lib, lyrics, lrclib):
+        config["lyrics"]["sources"] = ["lrclib"]
+        config["lyrics"]["synced"] = True
+        config["lyrics"]["replace_synced"] = True
+        lrclib(lrclib_entry())
+        item = add_item(lib, lyrics="old plain")
+
+        run_lyrics(lyrics, lib, "-f")
+        item.load()
+        assert item.lyrics == "[00:00.000] synced three digit"
+
     def test_the_command_waits_out_the_cooldown_of_its_only_source(
             self, lib, lyrics, monkeypatch, tmp_path):
         # Failing the item instead failed the library: with the LRCLIB
@@ -1031,7 +1158,8 @@ class TestThreadedApply:
         expected = {k: v for k, v in dict(item).items()
                     if k in item._media_fields}
         (tags,) = [t for p, t, _ in media if p == item.path]
-        assert tags == {**expected, "synced_lyrics": None}
+        # [], not None: see TestSyltOnRealFiles.
+        assert tags == {**expected, "synced_lyrics": []}
         for item in items:
             item.load()   # the path as beets normalised it
         assert sorted(path for path, _, _ in media) == sorted(

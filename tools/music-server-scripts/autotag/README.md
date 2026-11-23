@@ -151,7 +151,12 @@ AUTOINCREMENT.
 
 The lyrics step then runs:
 
-    beet lyrics -w -t 16 --skip-file <skip file> --log-file <run log> id:a..b , id:c ...
+    beet lyrics -f -w -t 16 --skip-file <skip file> --log-file <run log> id:a..b , id:c ...
+
+`-f` (since 2026-11-23): lyrics that came in the uploaded files are not trusted.
+The mirror's answer replaces them (synced first, `lyrics.synced` +
+`replace_synced`), and a miss blanks them (`lyrics.fallback: ''`) for the
+lrcmux/Genius backfill. The skip file still drops the ids it lists.
 
 `lyrics-gate.py query` packs consecutive ids into `id:a..b` ranges, joined by `,`
 (beets' OR). beets turns those ORs into one SQL expression, and SQLite refuses one

@@ -19,7 +19,7 @@ echo "== 1. lyrics pass"
 drop Alpha 12
 run -s
 check "exit 0" '[[ $(rc) == 0 ]]'
-check "lyrics asked for the 12 new ids only" 'grep -q "lyrics -w -t 16 --skip-file /home/debian/beets/skips-lyrics-import.txt --log-file .* id:101..112$" /ctl/calls'
+check "lyrics asked for the 12 new ids only" 'grep -q "lyrics -f -w -t 16 --skip-file /home/debian/beets/skips-lyrics-import.txt --log-file .* id:101..112$" /ctl/calls'
 check "nothing owed" '[[ ! -e $P && ! -e $W ]]'
 check "seekr scanned" '[[ $(calls "seekr-agent scan") == 1 ]]'
 check "navidrome scanned" '[[ $(calls "navidrome scan") == 1 ]]'

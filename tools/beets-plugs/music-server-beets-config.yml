@@ -137,7 +137,12 @@ lyrics:
     # tools/music-server-scripts/genius-backfill/. (genius removed 2026-10-06,
     # lrcmux 2026-10-09.)
     sources: [lrclib]
-    synced: no
+    # 2026-11-23: synced lyrics where LRCLIB has them, plain where not. With
+    # replace_synced, LRCLIB's plain text also replaces synced lyrics already
+    # stored: autotag.sh runs `beet lyrics -f`, and lyrics that came in the
+    # files are not trusted (docs/superpowers/handoffs/2026-11-23-lyrics-lrclib-retag-plan.md).
+    synced: yes
+    replace_synced: yes
     keep_synced: no
     log_file: /home/debian/beets/lyrics.tsv
     error_log: /home/debian/beets/error-lyrics.log

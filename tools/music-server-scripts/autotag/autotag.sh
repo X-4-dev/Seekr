@@ -833,7 +833,12 @@ lyrics_fetch_batches() {
             return 1
         fi
         mapfile -t query <<< "$terms"
-        as_music_user timeout -k 30 "$LYRICS_TIMEOUT" "$BEET" lyrics -w \
+        # -f: lyrics already in an uploaded file are not trusted (stock
+        # beets / other taggers put another mix's lyrics on remixes), so the
+        # mirror's answer replaces them, and a miss blanks them
+        # (lyrics.fallback '') for the lrcmux/Genius backfill to fill.
+        # Decided 2026-11-23, docs/superpowers/handoffs/2026-11-23-lyrics-lrclib-retag-plan.md.
+        as_music_user timeout -k 30 "$LYRICS_TIMEOUT" "$BEET" lyrics -f -w \
             -t "$LYRICS_THREADS" --skip-file "$LYRICS_SKIP_FILE" \
             --log-file "$item_log" "${query[@]}" < /dev/null || rc=$?
         if (( rc )); then

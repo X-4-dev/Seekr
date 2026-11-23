@@ -29,7 +29,9 @@
 # Every logged item counts towards the P% figure, `present` ones included:
 # on a retry, the items an earlier attempt already found lyrics for are
 # `present`, and leaving them out would judge the retry on its hardest items
-# alone - a few that can never pass would then block imports for good. A
+# alone - a few that can never pass would then block imports for good.
+# (autotag.sh runs `beet lyrics -f`, so a retry asks those items again and
+# logs them `found`; the denominator is the same either way.) A
 # `failed` row's detail lists each problem as "<source>: <why>" - an error, a
 # timeout, the source cooling down after repeated errors, or a source pausing
 # itself - which is how failures are put down to a source. "error: ..." (the
