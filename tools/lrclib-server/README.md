@@ -9,9 +9,9 @@ load on the public service.
 |---|---|
 | Host | music server, `/srv/lrclib` (one filesystem: RAID0 over 4 × 8 TB HDDs) |
 | Listens on | `127.0.0.1:3300` only. Soularr's stacks cannot reach it |
-| Container | `lrclib`, image `lrclib-rs:0e99268`: upstream `05ad8590` (2026-08-07) plus `patches/0001` |
+| Container | `lrclib`, image `lrclib-rs:9891610`: upstream `ffdfed4` (main, fetched 2026-11-23) plus `patches/0001`. Previous: `0e99268` (upstream `05ad8590` + 0001), branch `pre-20261123` in `src` |
 | Runs | **On demand.** Stopped by default; autotag's lyrics step starts and stops it. Start it by hand for a bulk run |
-| Database | dump `lrclib-db-dump-20260923T042405Z`, 243 GB, ~38.9M tracks |
+| Database | dump `lrclib-db-dump-20261119T035719Z` (2026-11-23), 341 GB, max track id 40,288,525, migration 08; index 1.6 GB. Previous dump `20260923T042405Z` (243 GB) |
 | Deployed | 2026-10-06. Background: `docs/handoff-2026-10-01-lrclib-local-mirror.md` |
 
 ## Files here
@@ -157,8 +157,18 @@ the script, copy it to the server, and rerun it. The script **starts** the conta
 
 ### A newer database dump
 
-A dump is a full replacement; nothing is merged. Plan for ~530 GB free at the peak (old
-DB + new DB + `.gz`), about an hour of work, and ~10 minutes with search down.
+A dump is a full replacement; nothing is merged. Plan for ~650 GB free at the peak (old
+DB + new DB + `.gz`; the 2026-11-19 dump was 64 GB packed, 341 GB unpacked), about
+1.5 hours of work, and ~10 minutes with search down.
+
+**Trap (2026-11-23): a new dump can need newer server code.** The dump carries upstream's
+migration number; a server older than it refuses to start (`rusqlite_migrate ...
+DatabaseTooFarAhead`, a crash loop under `--restart unless-stopped`; the DB is not
+touched). Before swapping, compare `sqlite3 -readonly db.sqlite3.new 'PRAGMA user_version'`
+with the highest `core/migrations/NN-*` in `src` (`server/migrations` before upstream's
+workspace split); if the dump is ahead, do "The server code" below first, then swap.
+Run the download, unpack and `docker build` as `systemd-run` units so a dropped SSH
+session does not kill them (download ~35 min at ~30 MB/s, unpack ~20 min, build ~6 min).
 
 ```sh
 cd /srv/lrclib
@@ -187,8 +197,17 @@ docker logs -f lrclib                      # migrations, then the index catch-up
 ```
 Read upstream's `ARCHITECTURE.md` changes first: the server runs **database migrations on
 start**, so a new version can change the DB in place. Rollback:
-`/srv/lrclib/run-container.sh lrclib-rs:0e99268` (if a migration changed the DB, that
-may need the previous dump as well). Never roll back to `05ad859`: it lacks patch 0001. Remove old images with `docker image rm`.
+`/srv/lrclib/run-container.sh lrclib-rs:<previous tag>` (if a migration changed the DB, that
+may need the previous dump as well; `lrclib-rs:0e99268` only serves dumps up to migration
+07). Never roll back to `05ad859`: it lacks patch 0001. Remove old images with `docker image rm`.
+
+The 2026-11-23 update (`05ad859` → `ffdfed4`) split upstream into a `core/` + `server/`
+workspace; patch 0001 moved with `lyrics_repository.rs` to `core/` and rebased cleanly. New
+upstream `lrclib backfill-*` subcommands (word sync, lyricsfiles, track normalization)
+write to the DB; `serve` never starts them, so the mirror stays read-only. The API adds
+`hasWordSync` and `lyricsfile` (word timings) next to an unchanged `syncedLyrics`; the
+beets fork reads fields by name, so it is unaffected (checked with a real `beet lyrics`).
+Measured after it: idle mirror read 0 MiB in 60 s.
 
 ### Our patches
 
@@ -197,7 +216,9 @@ are committed in `/srv/lrclib/src` on the server, so the image tag (the short ha
 `src` HEAD) changes with them.
 
 - **0001: keep the recent-lyrics counter off the source index** (`0e99268`,
-  2026-10-08). A background task counts the lyrics created in the last 10 minutes,
+  2026-10-08; rebased as `9891610` 2026-11-23). The 2026-11-19 dump's `sqlite_stat1`
+  happens to pick `idx_lyrics_created_at` anyway, but `PRAGMA optimize` (at start and
+  daily, `analysis_limit` 400) can write the misleading estimate back, so keep it. A background task counts the lyrics created in the last 10 minutes,
   every minute. `sqlite_stat1` puts `idx_lyrics_source` at about 2,000 rows per
   value, but nearly all 38.9M rows are `lrclib`. So SQLite searched by source and
   looked up every row of the 243 GB file. The count never finished inside the minute
