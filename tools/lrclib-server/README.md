@@ -9,7 +9,7 @@ load on the public service.
 |---|---|
 | Host | music server, `/srv/lrclib` (one filesystem: RAID0 over 4 × 8 TB HDDs) |
 | Listens on | `127.0.0.1:3300` only. Soularr's stacks cannot reach it |
-| Container | `lrclib`, image `lrclib-rs:9891610`: upstream `ffdfed4` (main, fetched 2026-11-23) plus `patches/0001`. Previous: `0e99268` (upstream `05ad8590` + 0001), branch `pre-20261123` in `src` |
+| Container | `lrclib`, image `lrclib-rs:4da138e`: upstream `ffdfed4` (main, fetched 2026-11-23) plus `patches/0001` and `0002`, small caches set in `run-container.sh`. Previous: `9891610` (0001 only), `0e99268` (upstream `05ad8590` + 0001, branch `pre-20261123` in `src`) |
 | Runs | **On demand.** Stopped by default; autotag's lyrics step starts and stops it. Start it by hand for a bulk run |
 | Database | dump `lrclib-db-dump-20261119T035719Z` (2026-11-23), 341 GB, max track id 40,288,525, migration 08; index 1.6 GB. Previous dump `20260923T042405Z` (243 GB) |
 | Deployed | 2026-10-06. Background: `docs/handoff-2026-10-01-lrclib-local-mirror.md` |
@@ -228,6 +228,18 @@ are committed in `/srv/lrclib/src` on the server, so the image tag (the short ha
   requests took 30-60 s. `+source` makes it search the `created_at` range instead:
   39 ms. Measured after the fix: 4 MB read in 150 s idle, 51 MB of memory, and a
   clean `docker stop` (it needed SIGKILL before).
+- **0002: make the response-cache capacities configurable** (`4da138e`, 2026-11-23).
+  Upstream `ffdfed4` caches every `/api/search` answer (1M entries, ~20 results with
+  their lyrics each) and every `/api/get` answer (3M) for up to a day. A library-wide
+  `beet lyrics` asks each track once (72 hits in 1,089 searches), so the caches only
+  grow: 5.9 GB of anon memory after 2.5 h of the 2026-11-23 re-tag, which took the
+  page cache from the database and slowed the run from 27 to 9 tracks/s (search SQL
+  p95 6 s, lrclib 86% stalled on I/O). A restart alone took it back to 14/s.
+  `LRCLIB_SEARCH_CACHE_CAPACITY`, `LRCLIB_SEARCH_V2_CACHE_CAPACITY` and
+  `LRCLIB_GET_METADATA_CACHE_CAPACITY` override the entry limits (unset = upstream);
+  `run-container.sh` sets 2000 / 1000 / 5000, plus `LRCLIB_CACHE_SIZE=-16384`
+  (SQLite's per-connection cache: upstream default 256 MB x a 16-connection pool,
+  for pages the mmap serves anyway).
 
 ## How beets uses it
 

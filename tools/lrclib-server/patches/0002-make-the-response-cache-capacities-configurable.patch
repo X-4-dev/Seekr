@@ -1,0 +1,66 @@
+From 4da138efb4baabb4d25595565dfc951ce59f1b33 Mon Sep 17 00:00:00 2001
+From: lrclib-mirror <root@localhost>
+Date: Mon, 23 Nov 2026 17:03:12 +0000
+Subject: [PATCH] Make the response-cache capacities configurable
+
+A local mirror serving a library-wide beet lyrics run asks each track
+once, so its response caches almost never hit (72 of 1,089 searches,
+2026-11-23). At upstream sizes (search 1M entries of ~20 results with
+lyrics each, get-by-metadata 3M, for up to a day) they only grow: 5.9 GB
+of anon memory after 2.5 h on the 16 GB box, which pushed the database out
+of the page cache and slowed the run from 27 to 9 tracks/s.
+
+LRCLIB_GET_METADATA_CACHE_CAPACITY, LRCLIB_SEARCH_CACHE_CAPACITY and
+LRCLIB_SEARCH_V2_CACHE_CAPACITY override the entry limits; unset keeps
+upstream defaults.
+---
+ server/src/state.rs | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/server/src/state.rs b/server/src/state.rs
+index 0bc0154..76ad854 100644
+--- a/server/src/state.rs
++++ b/server/src/state.rs
+@@ -63,6 +63,18 @@ impl AppState {
+     }
+ }
+ 
++/// A response cache's entry limit: `name` from the environment, else the
++/// upstream default. A local mirror serving a library-wide `beet lyrics`
++/// asks each track once, so its caches almost never hit; at upstream's
++/// sizes they only grow (each search entry holds ~20 results' lyrics) and
++/// push the database out of the page cache.
++fn env_capacity(name: &str, default: u64) -> u64 {
++    std::env::var(name)
++        .ok()
++        .and_then(|v| v.parse::<u64>().ok())
++        .unwrap_or(default)
++}
++
+ /// Build the application state with all caches and shared resources.
+ pub(crate) fn build_app_state(
+     pool: Pool<SqliteConnectionManager>,
+@@ -94,17 +106,17 @@ pub(crate) fn build_app_state(
+         get_metadata_cache: MokaCache::builder()
+             .time_to_live(Duration::from_secs(60 * 60 * 24))
+             .time_to_idle(Duration::from_secs(60 * 60 * 4))
+-            .max_capacity(3000000)
++            .max_capacity(env_capacity("LRCLIB_GET_METADATA_CACHE_CAPACITY", 3000000))
+             .build_with_hasher(AHashRandomState::new()),
+         search_cache: MokaCache::builder()
+             .time_to_live(Duration::from_secs(60 * 60 * 24))
+             .time_to_idle(Duration::from_secs(60 * 60 * 4))
+-            .max_capacity(1000000)
++            .max_capacity(env_capacity("LRCLIB_SEARCH_CACHE_CAPACITY", 1000000))
+             .build_with_hasher(AHashRandomState::new()),
+         search_v2_cache: MokaCache::builder()
+             .time_to_live(Duration::from_secs(60 * 60 * 24))
+             .time_to_idle(Duration::from_secs(60 * 60 * 4))
+-            .max_capacity(1000000)
++            .max_capacity(env_capacity("LRCLIB_SEARCH_V2_CACHE_CAPACITY", 1000000))
+             .build_with_hasher(AHashRandomState::new()),
+ 
+         #[cfg(test)]
+-- 
+2.47.3
+
