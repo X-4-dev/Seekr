@@ -39,5 +39,15 @@ mq-deadline scheduler ignores weights and priorities; cgroup `io.max` works:
     systemctl set-property --runtime lrclib.slice \
         "IOReadBandwidthMax=/dev/md4 21M" "IOReadIOPSMax=/dev/md4 700"
 
-The lrclib.slice cap outlives the run (until a reboot): clear it afterwards with
-`systemctl set-property --runtime lrclib.slice IOReadBandwidthMax= IOReadIOPSMax=`.
+**Memory** (2026-11-23): the box has 16 GB and navidrome.db is 17 GB, so lrclib's DB
+pages and the run's file pages pushed Navidrome out of the page cache (requests
+timed out). Cap them with **MemoryMax**, never MemoryHigh (that throttles the
+process: lrclib searches took 8 s and tracks failed):
+
+    systemctl set-property --runtime lrclib.slice MemoryMax=5G
+    systemctl set-property --runtime lyrics-retag.service MemoryMax=1536M
+
+With those, lrclib needed its read cap raised to 40 MB/s / 1300 IOPS for ~13/s.
+
+The lrclib.slice limits outlive the run (until a reboot): clear them afterwards with
+`systemctl set-property --runtime lrclib.slice IOReadBandwidthMax= IOReadIOPSMax= MemoryMax=infinity`.
