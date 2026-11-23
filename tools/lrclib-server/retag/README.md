@@ -15,6 +15,7 @@ root-owned, 0755).
 | `sample_check.py` | Library vs file tags after a sample run (USLT/SYLT/source fields) |
 | `run-full.sh` | The full run: starts lrclib, holds the autotag lock, `beet lyrics -f -w -t 16`, stops lrclib |
 | `status-full.sh` | Read-only progress report (counts, rate, ETA, lrclib metrics, I/O caps) |
+| `retag-mode.sh` | `day` / `night` / `status` / `clear`: the time-share limits (below) |
 
 Start (as root):
 
@@ -38,6 +39,23 @@ mq-deadline scheduler ignores weights and priorities; cgroup `io.max` works:
         "IOReadIOPSMax=/dev/md4 375" "IOWriteIOPSMax=/dev/md4 100"
     systemctl set-property --runtime lrclib.slice \
         "IOReadBandwidthMax=/dev/md4 21M" "IOReadIOPSMax=/dev/md4 700"
+
+## Time-sharing the server: `retag-mode.sh`
+
+The run and Navidrome compete for RAM (below). Switch by hand, as root:
+
+| When | Command | Effect |
+|---|---|---|
+| Morning (people use Navidrome) | `/home/debian/beets/retag/retag-mode.sh day` | lrclib MemoryMax 5G, run MemoryMax 1.5G: Navidrome keeps its cache, the run ~13/s |
+| Evening (server free) | `/home/debian/beets/retag/retag-mode.sh night` | memory caps lifted: the run is faster |
+| Any time | `/home/debian/beets/retag/retag-mode.sh status` | limits in force + who holds the page cache |
+| After the run | `/home/debian/beets/retag/retag-mode.sh clear` | removes every lrclib.slice limit |
+
+Both modes (re)apply the I/O caps below; neither stops anything. After a switch
+to `day`, Navidrome's cache refills over a few minutes as it is used (first
+requests can be slow). `status` shows Navidrome's share (`/navidrome`).
+Health check for Navidrome: `docker logs --since 10m navidrome 2>&1 | grep -c "deadline exceeded"`
+should be 0.
 
 **Memory** (2026-11-23): the box has 16 GB and navidrome.db is 17 GB, so lrclib's DB
 pages and the run's file pages pushed Navidrome out of the page cache (requests
