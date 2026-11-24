@@ -53,8 +53,19 @@ import beets
 from beets import plugins, ui
 from beets.autotag import string_dist
 from beets.dbcore import types
-from beets.dbcore.query import FalseQuery, InQuery
-from beets.library import Item, ReadError, WriteError, parse_query_string
+from beets.dbcore.query import (
+    FalseQuery,
+    InQuery,
+    InvalidQueryArgumentValueError,
+    InvalidQueryError,
+)
+from beets.library import (
+    Item,
+    ReadError,
+    WriteError,
+    parse_query_parts,
+    parse_query_string,
+)
 from beets.util import displayable_path, syspath
 from beets.util.config import sanitize_choices
 from beets.util.lyrics import INSTRUMENTAL_LYRICS, Lyrics
@@ -65,7 +76,7 @@ from ._utils.requests import (
     TimeoutAndRetrySession,
 )
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator, Sequence
     import confuse
     from beets.importer import ImportTask
     from beets.library import Library
@@ -371,6 +382,39 @@ def unique_search_candidates(
             if key not in seen:
                 seen.add(key)
                 yield artist, title
+
+
+#: The order the command asks items in, with or without a query: an album's
+#: tracks together. ``id`` breaks ties, so the order is the same every run.
+ITEM_ORDER = "albumartist, album, disc, track, id"
+
+
+def item_query_clause(parts: Sequence[str]) -> tuple[str, Sequence] | None:
+    """A beets item query as one SQL WHERE clause over the ``items`` table
+    alone, or None when SQL alone cannot answer it: a flexible attribute, an
+    album field (that needs the albums table) or another slow query.
+
+    ``beet`` fetches a query's matches with every column and flexible
+    attribute in memory at once: a Genius-backfill partition (an id range of
+    240k items of 1.85M) peaked at 4.2 GB that way (2026-11-24) and was
+    OOM-killed on the 2-4 GB run hosts. Its ids alone take a few MB.
+
+    A value beets cannot convert (``id:abc``, a bad regex or date) raises
+    :class:`InvalidQueryError`, as ``lib.items()`` does, so ``beet`` prints
+    "invalid query" rather than a traceback.
+    """
+    try:
+        query, _ = parse_query_parts(list(parts), Item)
+    except InvalidQueryArgumentValueError as exc:
+        raise InvalidQueryError(list(parts), exc) from exc
+    if not query.field_names <= set(Item._fields):
+        return None
+    where, subvals = query.clause()
+    if where is None:
+        return None
+    return where, subvals
+
+
 def human_duration(seconds: float) -> str:
     """``45s`` / ``12m`` / ``21.3h``, for log lines."""
     if seconds < 120:
@@ -2183,7 +2227,14 @@ class Genius(Backend):
         title, URL and lyrics state, and the full info is a call to
         api.genius.com, the only one that spends the key's 10,000 a day.
         Searches and lyrics pages are on genius.com, limited per IP only.
+
+        With lyricsgenius' own client the hit is checked BEFORE its lyrics
+        page is fetched (:meth:`_search_checked`): ``search_song`` fetches
+        the page of whatever it picked, and most of the backfill's picks
+        are then rejected here, one paced request each for nothing.
         """
+        if hasattr(client, "_get_item_from_search_response"):
+            return self._search_checked(client, artist, title)
         song = client.search_song(title, artist, get_full_info=False)
         if not (song and song.lyrics):
             return None
@@ -2192,13 +2243,61 @@ class Genius(Backend):
         if why := self.mismatch(artist, title, result_artist, result_title):
             self.debug("Rejected {}", why)
             return None
-        lyrics_text = self._clean_lyrics(song.lyrics)
+        return self._found(song.lyrics, song.url, result_artist, result_title)
+
+    def _found(self, text: str, url: str, result_artist: str,
+               result_title: str) -> Lyrics | None:
+        lyrics_text = self._clean_lyrics(text)
         if lyrics_text and not is_instrumental_text(lyrics_text):
             return FoundLyrics(
-                lyrics_text, self.__class__.name, song.url,
+                lyrics_text, self.__class__.name, url,
                 match=f"{result_artist} - {result_title}",
             )
         return None
+
+    def _search_checked(self, client, artist: str,
+                        title: str) -> Lyrics | None:
+        """lyricsgenius' ``search_song(title, artist, get_full_info=False)``
+        (3.x), picking the same hit the same way, with :meth:`mismatch`
+        moved before the lyrics page: a rejected hit costs no page request.
+
+        Per candidate that is 1-2 requests instead of 2-3. Measured
+        2026-11-24 on the backfill: 0.3 tracks/s at 1 request/s, 1.77
+        candidates a track (3,000 sampled tracks without lyrics).
+        """
+        from lyricsgenius.utils import clean_str
+
+        term = f"{title} {artist}".strip()
+        info = client._get_item_from_search_response(
+            client.search_all(term), title, type_="song", result_type="title"
+        )
+        if info is None:
+            # search_song's second try, when the multi search had no song.
+            hits = client.search(term).get("hits") or []
+            info = next(
+                (h["result"] for h in hits
+                 if clean_str(h["result"].get("title", "")) == clean_str(title)),
+                None,
+            ) or next(
+                (h["result"] for h in hits
+                 if "primary_artist" in h["result"] and "url" in h["result"]),
+                None,
+            )
+        if info is None:
+            return None
+        if client.skip_non_songs and not client._result_is_lyrics(info):
+            return None
+        result_artist = (info.get("primary_artist") or {}).get("name", "")
+        result_title = info.get("title", "")
+        if why := self.mismatch(artist, title, result_artist, result_title):
+            self.debug("Rejected {}", why)
+            return None
+        if info.get("lyrics_state") != "complete" or info.get("instrumental"):
+            return None
+        text = client.lyrics(song_url=info["url"])
+        if not text:
+            return None
+        return self._found(text, info["url"], result_artist, result_title)
     def _out_of_time(self) -> bool:
         """Whether this thread's track has spent its lyrics budget."""
         left = budget_left()
@@ -3354,7 +3453,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 if item_log:
                     item_log.write(item, status, lyrics, problems)
 
-            def owed_ids_sql(order: bool) -> str:
+            def owed_where() -> str:
                 """The items without lyrics, and with -w the items whose
                 last tag write failed: their lyrics are stored, the file
                 lacks them."""
@@ -3363,21 +3462,41 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                     " WHERE key = 'lyrics_write_failed')"
                     if write else ""
                 )
+                return "(lyrics IS NULL OR lyrics = ''" + pending + ")"
+
+            def owed_ids_sql(order: bool) -> str:
                 return (
-                    "SELECT id FROM items"
-                    " WHERE lyrics IS NULL OR lyrics = ''" + pending
+                    "SELECT id FROM items WHERE " + owed_where()
                     + (" ORDER BY albumartist, album, disc, track"
                        if order else "")
                 )
 
             # Get item IDs without constructing full Item objects.
-            if args:
-                item_ids = [item.id for item in lib.items(args)]
-                gc.collect()
+            clause = item_query_clause(args) if args else None
+            if clause is not None:
+                # Ids only, in one SELECT (item_query_clause: beets' own
+                # fetch of a backfill partition took 4.2 GB). Through
+                # beets' connection, which has the SQL functions a query
+                # clause may call (regexp).
+                where, subvals = clause
                 if opts.missing_only:
                     # Only what the query matches AND is owed, as with no
                     # query: a query over a big id range would otherwise log
                     # every item that has lyrics "present", on every run.
+                    where = f"({where}) AND {owed_where()}"
+                with lib.transaction() as tx:
+                    rows = tx.query(
+                        f"SELECT id FROM items WHERE {where}"
+                        f" ORDER BY {ITEM_ORDER}",
+                        subvals,
+                    )
+                item_ids = [r[0] for r in rows]
+            elif args:
+                # A query SQL alone cannot answer (a flexible attribute, an
+                # album field): beets matches it, holding every match.
+                item_ids = [item.id for item in lib.items(args)]
+                gc.collect()
+                if opts.missing_only:
                     conn = sqlite3.connect(os.fsdecode(lib.path))
                     try:
                         owed = {r[0] for r in conn.execute(owed_ids_sql(False))}

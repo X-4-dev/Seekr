@@ -157,20 +157,25 @@ cmd_start() {
         # at this host's.
         sed "s|^library: .*|library: $SNAPSHOT|" "$SCRIPT_DIR/overlay.yaml" |
             install -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0644 /dev/stdin "$OVERLAY"
-        die "installed $OVERLAY - choose the exit (README \"Choosing the exit\"), then start again"
+        # The query is not saved yet: say it again, or a plain `start` asks
+        # the whole snapshot, every other host's part too.
+        local again="$0 start"
+        (( ${#query[@]} )) && again+="$(printf ' %q' "${query[@]}")"
+        die "installed $OVERLAY - choose the exit (README \"Choosing the exit\"), then run: $again"
     fi
     as_music_user "$PYTHON" "$BACKFILL" preflight --overlay "$OVERLAY" \
         --library "$PROD_DB" || die "preflight refused - nothing started"
     local partition=()
     if (( ${#query[@]} )); then
         # Before the run: a query beets cannot parse fails here, not in a
-        # unit that restarts every 15 minutes. (Lists the partition's ids:
-        # about a minute for a few hundred thousand.)
+        # unit that restarts every 15 minutes. One SQL count, seconds: `beet
+        # ls` held every match in memory (4.2 GB for a 240k-track partition,
+        # OOM-killed on the run hosts, 2026-11-24).
         echo "Checking the partition query with beets ..."
         # TZ=UTC as the run: `partition --since` writes added:<UTC time>.
-        # shellcheck disable=SC2016  # $id is beets' format field
-        as_music_user env TZ=UTC "$BEET" -c "$OVERLAY" ls -f '$id' "${query[@]}" >/dev/null ||
-            die "beets refused the query '${query[*]}' - nothing started"
+        as_music_user env TZ=UTC "$PYTHON" "$BACKFILL" checkquery \
+            --overlay "$OVERLAY" -- "${query[@]}" ||
+            die "the query '${query[*]}' was refused - nothing started"
         printf '%s\n' "${query[@]}" |
             install -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0644 /dev/stdin "$QUERY_FILE"
         echo "$snap" |
@@ -222,7 +227,7 @@ cmd_status() {
     if [[ -f "$RUN_LOG" ]]; then
         local progress
         progress="$(grep -a 'Progress:' "$RUN_LOG" | tail -n 1 || true)"
-        echo "progress: ${progress:-none logged yet (every 1000 tracks)}"
+        echo "progress: ${progress:-none logged yet}"
     fi
     if [[ -f "$FOUND_LOG" ]]; then
         echo "outcomes (all runs):"
@@ -263,10 +268,11 @@ cmd_export() {
     [[ -f "$SNAPSHOT" ]] || die "no snapshot here"
     local out
     out="$WORK/export-$(date +%Y%m%d-%H%M%S).db"
-    # One read transaction: consistent even while the run commits. A single
-    # file (no -wal/-shm) to copy.
-    as_music_user "$PYTHON" "$BACKFILL" snapshot --library "$SNAPSHOT" \
-        --out "$out" --no-wal
+    # Only what merge reads (the tracks found, a few MB), in one read
+    # transaction: consistent even while the run commits. A single file (no
+    # -wal/-shm) to copy.
+    as_music_user "$PYTHON" "$BACKFILL" export --snapshot "$SNAPSHOT" \
+        --out "$out"
     echo "Copy $out to the music server and run there:"
     echo "  sudo genius-backfill.sh merge --snapshot <copied file> [--apply]"
 }

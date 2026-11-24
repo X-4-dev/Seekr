@@ -5,6 +5,8 @@
 # Usage: backfill.py snapshot --library PROD_DB --out SNAPSHOT_DB [--replace]
 #                             [--no-wal]
 #        backfill.py preflight --overlay OVERLAY --library PROD_DB
+#        backfill.py checkquery --overlay OVERLAY -- QUERY...
+#        backfill.py export --snapshot SNAPSHOT_DB --out EXPORT_DB
 #        backfill.py merge --snapshot SNAPSHOT_DB --library PROD_DB
 #                          [--backend genius ...] [--report TSV]
 #                          [--ids-out FILE] [--apply]
@@ -26,6 +28,14 @@
 #              it points at a snapshot rather than PROD_DB, never writes tags
 #              and asks lrcmux and/or Genius only (in that order). Needs beets:
 #              run it with the beets venv's python.
+#   checkquery parse QUERY as the run will (the config of preflight) and count
+#              its tracks in one SQL statement; refused when beets cannot
+#              parse it or SQL alone cannot answer it (the run would then
+#              hold every match in memory).
+#   export     copy what merge reads from a run host's snapshot to EXPORT_DB:
+#              the items with lrcmux/Genius lyrics and their attributes, in
+#              one read transaction (the run may keep going). A few MB, not a
+#              copy of the whole snapshot.
 #   merge      copy the lyrics the run found from the snapshot into production.
 #              An item is copied only when its snapshot lyrics came from one of
 #              the --backend sources (default lrcmux and genius, the run's
@@ -64,6 +74,7 @@ import sys
 import time
 from collections import Counter
 from datetime import datetime
+from urllib.parse import quote
 
 #: The flexible fields the lyrics fork stores with the text (its item_types,
 #: minus lyrics_write_failed, which the merge sets itself).
@@ -97,11 +108,16 @@ class Refused(Exception):
     """A check failed: print the reason, exit 1."""
 
 
+def sqlite_uri(path):
+    """``path`` as an SQLite ``file:`` URI: ``?``, ``#`` and ``%`` (and
+    anything else URI-special) escaped, or SQLite would cut the name there."""
+    return "file:" + quote(os.path.abspath(path), safe="/\\:")
+
+
 def connect_ro(path):
     if not os.path.isfile(path):
         raise Refused(f"{path}: no such database")
-    uri = "file:" + os.path.abspath(path).replace("?", "%3f") + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(sqlite_uri(path) + "?mode=ro", uri=True)
     conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
     return conn
 
@@ -122,6 +138,66 @@ def check_schema(conn, what):
         " AND name = 'item_attributes'"
     ).fetchone():
         raise Refused(f"{what}: not a beets library (no item_attributes)")
+
+
+# --- export ------------------------------------------------------------------
+
+def export(snapshot_db, out, backends=RUN_SOURCES):
+    """What `merge` reads from a run host's snapshot, and nothing else: the
+    items whose lyrics came from ``backends`` (found_ids()) with all their
+    columns and flexible attributes, in tables defined as the snapshot's.
+
+    A copy of the whole snapshot (VACUUM INTO) was 5.9 GB per export for
+    1.85M items, to carry a few thousand found tracks. Read in one
+    transaction, so a run still committing cannot change it half way. One
+    file in rollback-journal mode: nothing beside it to copy."""
+    if same_file(snapshot_db, out):
+        raise Refused("the export cannot be the snapshot itself")
+    if os.path.exists(out):
+        raise Refused(f"{out} exists")
+    src = connect_ro(snapshot_db)
+    try:
+        check_schema(src, snapshot_db)
+        tables = dict(src.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table'"
+            " AND name IN ('items', 'item_attributes')"))
+    finally:
+        src.close()
+    tmp = out + ".tmp"
+    for leftover in (tmp, tmp + "-journal"):
+        if os.path.exists(leftover):
+            os.remove(leftover)
+    # URI mode, or ATTACH would take the snapshot's "file:...?mode=ro" as a
+    # file name.
+    dst = sqlite3.connect(sqlite_uri(tmp), uri=True, isolation_level=None)
+    try:
+        for name in ("items", "item_attributes"):
+            dst.execute(tables[name])
+        dst.execute("ATTACH DATABASE ? AS snap",
+                    (sqlite_uri(snapshot_db) + "?mode=ro",))
+        dst.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        marks = ",".join("?" * len(backends))
+        found = (
+            "SELECT i.id FROM snap.items i"
+            " JOIN snap.item_attributes a ON a.entity_id = i.id"
+            f" AND a.key = 'lyrics_backend' AND a.value IN ({marks})"
+            " WHERE i.lyrics IS NOT NULL AND i.lyrics != ''"
+        )
+        dst.execute("BEGIN")
+        dst.execute(f"INSERT INTO main.items SELECT * FROM snap.items"
+                    f" WHERE id IN ({found})", backends)
+        dst.execute("INSERT INTO main.item_attributes SELECT * FROM"
+                    " snap.item_attributes WHERE entity_id IN"
+                    " (SELECT id FROM main.items)")
+        dst.execute("COMMIT")
+        dst.execute("DETACH DATABASE snap")
+        items = dst.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+    finally:
+        dst.close()
+    os.replace(tmp, out)
+    print(f"export: {items} item(s) with {'/'.join(backends)} lyrics,"
+          f" {os.path.getsize(out) / 1e6:.1f} MB -> {out}")
+    return items
 
 
 # --- snapshot ----------------------------------------------------------------
@@ -267,6 +343,54 @@ def preflight(overlay, library):
     print("preflight: OK")
 
 
+def check_query(overlay, parts):
+    """The `start` check of a host's query, before the unit starts: beets
+    parses it as the run will, and it is counted in one SQL statement on the
+    run's library. Refused when beets cannot parse it, or when SQL alone
+    cannot answer it (a flexible attribute, an album field): the run would
+    then load every match into memory. The fork's item_query_clause() makes
+    the same call."""
+    try:
+        from beets import config
+        from beets.library import Item, Library, parse_query_parts
+    except ImportError:
+        raise Refused("checkquery needs beets: run it with the beets venv's python")
+    try:  # beets 2.14; the preflight accepts 2.13
+        from beets.context import music_dir
+    except ImportError:
+        from contextlib import nullcontext as music_dir
+    config.clear()
+    config.read()
+    config.set_file(overlay)
+    words = " ".join(parts)
+    # Opened as `beet` opens it (with the music directory) and the query
+    # parsed under that root, as the run parses it: a path query is stored
+    # relative to it.
+    lib = Library(config["library"].as_filename(),
+                  config["directory"].as_filename())
+    try:
+        try:
+            with music_dir(lib.directory):
+                query, _ = parse_query_parts(list(parts), Item)
+            where, subvals = query.clause()
+        except Exception as exc:  # beets' InvalidQueryError, ParsingError, ...
+            raise Refused(f"beets cannot parse the query '{words}': {exc}")
+        if where is None or not query.field_names <= set(Item._fields):
+            raise Refused(
+                f"the query '{words}' needs more than the items table (a"
+                " flexible attribute or an album field): the run would load"
+                " every matching track into memory. Use the query `partition`"
+                " printed")
+        with lib.transaction() as tx:
+            total, owed = tx.query(
+                "SELECT COUNT(*), COALESCE(SUM(lyrics IS NULL OR lyrics = ''), 0)"
+                f" FROM items WHERE {where}", subvals)[0]
+    finally:
+        lib._close()
+    print(f"query:    {words}: {total} tracks, {owed} without lyrics")
+    return total, owed
+
+
 def missing_dependencies(genius=True):
     """What this interpreter lacks to run the fork (and, with ``genius``,
     its Genius source). Without lyricsgenius the fork still starts, but logs
@@ -292,7 +416,8 @@ def missing_dependencies(genius=True):
     return problems
 
 
-FORK_MARKERS = ("def paused_for", "wait_for_every_source", "missing_only")
+FORK_MARKERS = ("def paused_for", "wait_for_every_source", "missing_only",
+                "def item_query_clause")
 
 
 def fork_problems(pluginpath):
@@ -306,11 +431,13 @@ def fork_problems(pluginpath):
                 text = fh.read()
             # The options this backfill relies on: the pause wait (Genius),
             # waiting for every source (lrcmux + Genius), --missing-only
-            # (partitions).
+            # (partitions), and a partition read as ids in SQL (an older
+            # fork holds the whole partition in memory: 4.2 GB).
             if not all(m in text for m in FORK_MARKERS):
                 return [
                     f"{fork} predates this backfill's options (Genius pause"
-                    " wait, wait_for_every_source, --missing-only): deploy"
+                    " wait, wait_for_every_source, --missing-only, partition"
+                    " ids read in SQL): deploy"
                     " tools/beets-plugs/lyrics.py there"
                 ]
             return []
@@ -617,6 +744,12 @@ def main(argv=None):
     t.add_argument("--parts", type=int, required=True)
     t.add_argument("--skip-file", action="append", dest="skip_files", default=[])
     t.add_argument("--since")
+    c = sub.add_parser("checkquery")
+    c.add_argument("--overlay", required=True)
+    c.add_argument("query", nargs="+")
+    e = sub.add_parser("export")
+    e.add_argument("--snapshot", required=True)
+    e.add_argument("--out", required=True)
     o = sub.add_parser("owed")
     o.add_argument("--library", required=True)
     o.add_argument("ids_file")
@@ -626,6 +759,10 @@ def main(argv=None):
             snapshot(args.library, args.out, args.replace, args.wal)
         elif args.cmd == "preflight":
             preflight(args.overlay, args.library)
+        elif args.cmd == "export":
+            export(args.snapshot, args.out)
+        elif args.cmd == "checkquery":
+            check_query(args.overlay, args.query)
         elif args.cmd == "owed":
             still_owed(args.library, args.ids_file)
         elif args.cmd == "partition":

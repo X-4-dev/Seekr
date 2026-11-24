@@ -152,6 +152,47 @@ class TestSnapshot:
         assert backfill.merge(str(out), prod.path, ["genius"],
                               apply=True)["merged"] == 1
 
+    def test_an_export_holds_only_what_merge_reads(self, backfill, prod,
+                                                   tmp_path, capsys):
+        # A whole-snapshot export was 5.9 GB per host per export: carry only
+        # the tracks the run found, with everything merge reads of them.
+        for name in "abcd":
+            add(prod, name)
+        add(prod, "had", lyrics="old words", lyrics_backend="lrclib")
+        snap = take(backfill, prod, tmp_path)
+        found_by_genius(snap, 2, "found two")
+        found_by_genius(snap, 4, "found four", lyrics_backend="lrcmux")
+        out = tmp_path / "export.db"
+        assert backfill.export(str(snap), str(out)) == 2
+        assert "2 item(s) with lrcmux/genius lyrics" in capsys.readouterr().out
+        conn = sqlite3.connect(out)
+        try:
+            assert [r[0] for r in conn.execute("SELECT id FROM items")] == [2, 4]
+            assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        finally:
+            conn.close()
+        assert flex(out, 4) == flex(snap, 4)
+        assert not (tmp_path / "export.db.tmp").exists()
+        # Merging the export does what merging the whole snapshot does.
+        assert backfill.merge(str(out), prod.path, ["genius"],
+                              apply=False) == backfill.merge(
+            str(snap), prod.path, ["genius"], apply=False)
+        counts = backfill.merge(str(out), prod.path, ["lrcmux", "genius"],
+                                apply=True)
+        assert counts["merged"] == 2
+        assert lyrics_of(prod.path, 4) == "found four"
+        assert flex(prod.path, 4)["lyrics_backend"] == "lrcmux"
+
+    def test_an_export_never_overwrites(self, backfill, prod, tmp_path):
+        add(prod, "a")
+        snap = take(backfill, prod, tmp_path)
+        out = tmp_path / "export.db"
+        out.write_text("x")
+        with pytest.raises(backfill.Refused, match="exists"):
+            backfill.export(str(snap), str(out))
+        with pytest.raises(backfill.Refused, match="snapshot itself"):
+            backfill.export(str(snap), str(snap))
+
     def test_refuses_the_production_file_as_target(self, backfill, prod):
         with pytest.raises(backfill.Refused, match="production"):
             backfill.snapshot(prod.path, prod.path, replace=True)
@@ -557,6 +598,46 @@ class TestPreflight:
         ov = self.overlay(tmp_path, self.GOOD.format(snap=tmp_path / "snap.db"))
         with pytest.raises(backfill.Refused, match=why):
             backfill.preflight(ov, str(tmp_path / "library.db"))
+
+    def snap_with(self, tmp_path, n=3):
+        lib = Library(str(tmp_path / "snap.db"))
+        try:
+            for i in range(n):
+                add(lib, f"t{i}", lyrics="words" if i == 0 else "")
+        finally:
+            lib._close()
+
+    def test_checkquery_counts_the_partition_in_sql(
+            self, backfill, beetsdir, tmp_path, capsys, monkeypatch):
+        # `beet ls` over a 240k-track partition held 4.2 GB and was
+        # OOM-killed on the run hosts (2026-11-24): never load the items.
+        self.snap_with(tmp_path)
+        monkeypatch.setattr(Library, "items", lambda *a, **k: pytest.fail(
+            "lib.items() loads every match"))
+        ov = self.overlay(tmp_path, self.GOOD.format(snap=tmp_path / "snap.db"))
+        assert backfill.check_query(ov, ["id:0..2"]) == (2, 1)
+        assert "2 tracks, 1 without lyrics" in capsys.readouterr().out
+        # A periodic update's query, as `partition --since` prints it.
+        assert backfill.check_query(ov, ["id:0..", "added:2000-01-01T00:00:00.."]) == (3, 2)
+
+    @pytest.mark.parametrize("query, why", [
+        (["mood:x"], "needs more than the items table"),
+        (["artpath:x"], "needs more than the items table"),
+        (["id:a..b"], "cannot parse"),
+    ])
+    def test_checkquery_refuses(self, backfill, beetsdir, tmp_path, query, why):
+        self.snap_with(tmp_path)
+        ov = self.overlay(tmp_path, self.GOOD.format(snap=tmp_path / "snap.db"))
+        with pytest.raises(backfill.Refused, match=why):
+            backfill.check_query(ov, query)
+
+    def test_checkquery_from_the_command_line(self, backfill, beetsdir, tmp_path,
+                                              capsys):
+        self.snap_with(tmp_path)
+        ov = self.overlay(tmp_path, self.GOOD.format(snap=tmp_path / "snap.db"))
+        assert backfill.main(["checkquery", "--overlay", ov, "--", "id:2.."]) == 0
+        assert "2 tracks, 2 without lyrics" in capsys.readouterr().out
+        assert backfill.main(["checkquery", "--overlay", ov, "--", "mood:x"]) == 1
 
     def test_the_shipped_overlay_file_is_well_formed(self, backfill, beetsdir,
                                                      tmp_path):

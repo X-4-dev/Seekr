@@ -26,7 +26,7 @@ never overlap an import, and no import starts while they hold it.
 | File | What it is |
 |---|---|
 | `genius-backfill.sh` | The commands: `snapshot`, `partition N [--since ...]`, `start [QUERY...]`, `stop`, `status`, `export`, `merge [--snapshot FILE] [--apply]`, `write`. Run as root. |
-| `backfill.py` | The database side: the snapshot and export (`VACUUM INTO`), the partition, the start preflight, the merge, and the still-owed check. |
+| `backfill.py` | The database side: the snapshot (`VACUUM INTO`), the export (the found tracks only), the partition, the start preflight and query check, the merge, and the still-owed check. |
 | `overlay.yaml` | The run's beets config, layered over the normal one with `beet -c`. |
 | `probe-genius-exit.py` | Checks whether Genius serves lyrics through a given exit (proxy) before you use it. |
 | `test-drive/` | `run.sh`: a debian:12 container drive of every command, against real beets and silent MP3s. Two run "hosts", each with its own user, venv, paths and partition, run the backfill (lrcmux is a local stand-in), send their exports back, and then run a periodic update (64 checks). |
@@ -133,8 +133,10 @@ Every reason is printed, and nothing starts.
                    sudo genius-backfill.sh merge --snapshot /path/to/export-....db --apply
                    sudo genius-backfill.sh write
 
-An export is a consistent copy taken in one read transaction, so the run keeps
-going. It is a single self-contained file. Each export holds everything found so
+An export holds only what the merge reads: the tracks with lrcmux or Genius
+lyrics, with their fields (0.6 MB for 192 tracks; a copy of the whole snapshot
+was 5.9 GB). It is taken in one read transaction, so the run keeps going, and
+it is a single self-contained file. Each export holds everything found so
 far, and merging an older one again is harmless (`already`/`owed`).
 
 ## Several run hosts
@@ -170,8 +172,12 @@ file can be shared: the fork never spends the key quota.
      snapshot is refused; delete the `partition` file to change it.
    - On a **new** snapshot, a plain `start` is refused (the old part may not fit
      it): pass the new query, which then replaces the saved one.
-   - `start` checks the query with `beet ls` before starting, so a typo stops
-     there. That takes about a minute for a few hundred thousand tracks.
+   - `start` checks the query before starting (`backfill.py checkquery`), so a
+     typo stops there: beets parses it and SQLite counts it, under a second.
+     It refuses a query SQL alone cannot answer (a flexible field, an album
+     field). The run reads the partition's ids the same way. Both used to load
+     every track in the range: 4.2 GB for a 240k-track range, OOM-killed on
+     2-4 GB hosts (2026-11-24); the fork without this is refused by preflight.
    - The run passes `--missing-only` with the query: it asks only the tracks
      in the range without lyrics, as a run with no query does. Without it,
      every track in the range that has lyrics would be logged `present` on
@@ -260,9 +266,8 @@ re-split ("Changing the split later").
   for 5 minutes and every host waits (`wait_for_every_source`). Many
   `A source is cooling down` lines in `run.log` mean lrcmux, not Genius, sets
   the pace.
-- **How long.** About 40k Genius tracks/day per host (an estimate, not
-  measured), less what lrcmux finds. `status` shows the real rate after 1,000
-  tracks.
+- **How long.** 0.3 tracks/s per host was measured before the lyrics-page fix
+  ("What a track costs"); expect better since. `status` shows the real rate.
 
 **7. Results** (as often as you like): `export` on each host, copy each file to
 `/home/debian/beets/genius-backfill/` on the music server (owned by `debian`),
@@ -340,13 +345,21 @@ It never bursts.
 
 **Pace.** Each thread waits `genius_min_interval` seconds between its own Genius
 requests. So the whole run sends at most `threads / genius_min_interval` Genius
-requests/s, and a track lrcmux misses costs about 2. Keep it at about 1
-request/s per exit IP that passes:
+requests/s. Keep it at about 1 request/s per exit IP that passes:
 
 - rotator: `threads: 3`, `genius_min_interval: 1.0` (the shipped values)
-- one dedicated IP: `threads: 1`, `genius_min_interval: 1.0`, about 40k Genius
-  tracks/day
+- one dedicated IP: `threads: 1`, `genius_min_interval: 1.0`
 - two dedicated IPs: `threads: 2`, `genius_min_interval: 1.0`
+
+**What a track costs.** Every search candidate (the title, then variants
+without a bracketed part, a "feat." or a subtitle, for each artist variant) is
+asked of lrcmux and then Genius, in turn, until one finds lyrics. The
+backfill's tracks have 1.77 candidates on average (3,000 sampled, 2026-11-24:
+43% one, 45% two, 13% three or more). A Genius candidate costs one search, a
+second search when the first has no song at all, and the lyrics page only
+when the hit passes the artist/title check. Before that check moved ahead of
+the page (2026-11-24), a rejected hit cost its page too: the first host ran
+0.3 tracks/s at 1 request/s.
 
 Tracks lrcmux finds cost no Genius request, so the pass is faster than Genius
 alone by lrcmux's hit rate.
@@ -361,9 +374,9 @@ To leave KuGou out, uncomment `lrcmux: sources: ["!kugou"]` in the overlay.
 
 **How long.** `library-snapshot.db.info` gives `without_lyrics`, the tracks the
 run will consider. Subtract the ones the run's skip file already holds and what
-lrcmux will find, then divide by about 40k tracks/day per exit IP that passes.
-That is an estimate: the pace has not been measured on a real run. `status`
-shows the real rate once 1,000 tracks are done.
+lrcmux will find, then divide by the rate per exit IP. Measured: 0.3 tracks/s
+(~26k/day) before the page fix above; expect better since, not yet measured.
+`status` shows the real rate.
 
 ## Running
 

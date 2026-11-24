@@ -1013,6 +1013,68 @@ class TestLogFile:
         assert asked == ["empty"]
         assert [r[3] for r in self.rows(log)[3:]] == ["2"]
 
+    @pytest.mark.parametrize("missing_only", [False, True])
+    def test_a_query_reads_only_ids_never_whole_items(
+            self, lib, lyrics, monkeypatch, tmp_path, missing_only):
+        # A backfill partition is 240k items of 1.85M: lib.items() held them
+        # all with every column and flexible attribute, 4.2 GB, and the
+        # run hosts were OOM-killed (2026-11-24). An SQL-only query must
+        # never build the matches as Items.
+        config["lyrics"]["sources"] = ["lrclib"]
+        monkeypatch.setattr(lyrics.LRCLib, "fetch", lambda *_: None)
+        add_item(lib, title="has", lyrics="words")
+        add_item(lib, title="empty")
+        add_item(lib, title="outside")
+
+        def no_fetch(*_a, **_k):
+            raise AssertionError("lib.items() would load every match")
+
+        monkeypatch.setattr(type(lib), "items", no_fetch)
+        log = tmp_path / "lyrics.tsv"
+        argv = ["--log-file", str(log), "id:1..2"]
+        run_lyrics(lyrics, lib, *(["--missing-only"] if missing_only else []),
+                   *argv)
+        rows = [r[1:4:2] for r in self.rows(log)[1:]]
+        if missing_only:
+            assert rows == [["not_found", "2"]]
+        else:
+            assert rows == [["present", "1"], ["not_found", "2"]]
+
+    def test_a_query_sql_alone_cannot_answer_still_runs(
+            self, lib, lyrics, monkeypatch, tmp_path):
+        # A flexible attribute has no column to put in a WHERE clause:
+        # beets' own matching, as before.
+        config["lyrics"]["sources"] = ["lrclib"]
+        monkeypatch.setattr(lyrics.LRCLib, "fetch", lambda *_: None)
+        tagged = add_item(lib, title="tagged")
+        tagged["mood"] = "x"
+        tagged.store()
+        add_item(lib, title="other")
+        log = tmp_path / "lyrics.tsv"
+        run_lyrics(lyrics, lib, "--log-file", str(log), "mood:x")
+        assert [r[3] for r in self.rows(log)[1:]] == ["1"]
+
+    @pytest.mark.parametrize("parts, sql", [
+        (["id:0..706979"], True),
+        (["id:0..", "added:2026-10-09T15:32:03.."], True),
+        (["artist:a"], True),
+        (["mood:x"], False),          # flexible attribute
+        (["artpath:x"], False),       # an albums column: needs the join
+        (["label:x"], True),          # an items column of the same name
+        (["album_id:1"], True),
+    ])
+    def test_item_query_clause(self, lib, lyrics, parts, sql):
+        assert (lyrics.item_query_clause(parts) is not None) is sql
+
+    @pytest.mark.parametrize("parts", [["id:abc"], ["title::["]])
+    def test_an_invalid_query_is_beets_invalid_query_error(
+            self, lib, lyrics, parts):
+        # What beet's main() reports as "invalid query"; the bare
+        # InvalidQueryArgumentValueError would print a traceback.
+        from beets.dbcore.query import InvalidQueryError
+        with pytest.raises(InvalidQueryError, match=parts[0].split(":")[0]):
+            lyrics.item_query_clause(parts)
+
     def test_missing_only_with_write_keeps_items_owing_a_write(
             self, lib, lyrics, monkeypatch, tmp_path):
         config["lyrics"]["sources"] = ["lrclib"]
@@ -2472,6 +2534,7 @@ def test_the_hook_raises_classified_blocks(lib, lyrics):
 # reads as "this song has no lyrics".
 
 GENIUS_SITE: dict[str, tuple[int, str, str]] = {}  # path -> status, type, body
+GENIUS_ASKED: list[str] = []  # every path requested, in order
 
 
 class _GeniusSite(http.server.BaseHTTPRequestHandler):
@@ -2482,6 +2545,7 @@ class _GeniusSite(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
+        GENIUS_ASKED.append(path)
         status, ctype, body = GENIUS_SITE.get(path, (404, "text/html", "nope"))
         data = body.encode()
         self.send_response(status)
@@ -2511,6 +2575,7 @@ def genius_hit(title="title", artist="artist", path="artist-title-lyrics"):
 def serve_genius(page_status=200, page_body=None, hit=None):
     hit = hit or genius_hit()
     GENIUS_SITE.clear()
+    GENIUS_ASKED.clear()
     GENIUS_SITE["/api/search/multi"] = (200, "application/json", json.dumps({
         "meta": {"status": 200},
         "response": {"sections": [
@@ -2542,6 +2607,34 @@ def real_genius(lyrics, site, n_keys=1):
 
 
 class TestRealLyricsgenius:
+    def test_a_rejected_hit_costs_no_lyrics_page(self, lib, lyrics,
+                                                 genius_site):
+        # search_song fetched the page of whatever it picked, and the fork
+        # rejected the pick only then: on the backfill most picks are
+        # rejected, a paced request each (0.3 tracks/s, 2026-11-24).
+        serve_genius(hit=genius_hit(title="another song entirely",
+                                    artist="someone else"))
+        assert real_genius(lyrics, genius_site).fetch("artist", "title") is None
+        assert GENIUS_ASKED == ["/api/search/multi"]
+
+    def test_an_accepted_hit_costs_its_search_and_its_page(
+            self, lib, lyrics, genius_site):
+        serve_genius()
+        found = real_genius(lyrics, genius_site).fetch("artist", "title")
+        assert found.text == "first line\nsecond line"
+        assert GENIUS_ASKED == ["/api/search/multi", "/artist-title-lyrics"]
+
+    def test_the_second_search_runs_only_without_a_song_in_the_first(
+            self, lib, lyrics, genius_site):
+        serve_genius()
+        GENIUS_SITE["/api/search/multi"] = (200, "application/json", json.dumps(
+            {"meta": {"status": 200}, "response": {"sections": [
+                {"type": "song", "hits": []}]}}))
+        found = real_genius(lyrics, genius_site).fetch("artist", "title")
+        assert found.text == "first line\nsecond line"
+        assert GENIUS_ASKED == ["/api/search/multi", "/api/search",
+                                "/artist-title-lyrics"]
+
     def test_lyrics_are_scraped_and_cleaned(self, lib, lyrics, genius_site):
         serve_genius()
         found = real_genius(lyrics, genius_site).fetch("artist", "title")

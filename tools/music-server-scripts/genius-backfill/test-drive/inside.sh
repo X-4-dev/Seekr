@@ -217,8 +217,9 @@ check "preflight refuses without lyricsgenius" grep -q "lyricsgenius is not inst
 stand_in_lyricsgenius lyrics
 host_a start "id:abc" >/tmp/start-bad 2>&1
 check "a query beets refuses starts nothing" test $? -eq 1 -a ! -e "$AWORK/partition"
-check "and says why" grep -q "beets refused the query" /tmp/start-bad
+check "and says why" grep -q "beets cannot parse the query 'id:abc'" /tmp/start-bad
 host_a start "$Q1" > /tmp/start3 2>&1; check "start (preflight passed)" test $? -eq 0
+check "the query check counted the partition" grep -q "query:    $Q1: 9 tracks, 9 without lyrics" /tmp/start3
 check "preflight showed a direct route" grep -q "DIRECT" /tmp/start3
 tail -n 3 "$AWORK/run.log"
 check "the unit ran beet with the overlay" grep -qx -- "$AWORK/overlay.yaml" /tmp/unit-command
@@ -263,6 +264,7 @@ host_a export > /tmp/export; cat /tmp/export
 export_a="$(ls "$AWORK"/export-*.db)"
 check "one export" test -f "$export_a"
 check "the export is one self-contained file" test "$(sql "$export_a" 'PRAGMA journal_mode')" = delete
+check "the export holds only the found tracks" test "$(sql "$export_a" 'SELECT COUNT(*) FROM items')" = 9
 host_b export > /dev/null
 install -o debian -g debian -m 0644 "$export_a" /tmp/carried-a.db
 install -o debian -g debian -m 0644 "$(ls "$BWORK"/export-*.db)" /tmp/carried-b.db
