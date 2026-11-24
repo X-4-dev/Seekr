@@ -191,6 +191,88 @@ Then also give every host the combined skip file (concatenate them): a host
 would otherwise ask again the tracks another host already found nothing for.
 Skip files only hold item ids, so combining them is safe.
 
+## A fleet of run hosts (runbook)
+
+The steps above, in order, for N hosts (10 in the examples) that each passed
+`probe-genius-exit.py` on their own IP, with no proxy.
+
+**Before the snapshot.** The snapshot must come after anything that changes
+which tracks lack lyrics, such as the LRCLIB re-tag
+(`docs/superpowers/handoffs/2026-11-23-lyrics-lrclib-retag-plan.md`, step 10).
+A snapshot taken during the re-tag does not know which tracks it stripped.
+
+**1. Each host (once; can be done before the snapshot).** As in "Running on
+another server", with these values:
+
+    useradd -m -d /srv/lyrics -s /bin/bash lyrics
+    printf 'GB_USER=lyrics\nGB_HOME=/srv/lyrics\n' > /etc/default/genius-backfill
+    sudo -u lyrics mkdir -p /srv/lyrics/beets/plugins /srv/lyrics/beets/genius-backfill \
+        /srv/lyrics/.config/beets /srv/lyrics/scripts
+    sudo -u lyrics python3 -m venv /srv/lyrics/beets/venv
+    sudo -u lyrics /srv/lyrics/beets/venv/bin/pip install <the music server's versions>
+
+Then copy, owned by `lyrics`:
+
+| What | From | To |
+|---|---|---|
+| the lyrics fork | repo `tools/beets-plugs/lyrics.py` | `/srv/lyrics/beets/plugins/lyrics.py` |
+| this directory | repo | `/srv/lyrics/scripts/genius-backfill/` |
+| beets config | the music server's `config.yaml` | `/srv/lyrics/.config/beets/config.yaml` |
+| Genius keys file | the music server | e.g. `/srv/lyrics/.config/beets/genius-keys` |
+
+In the copied config, set `pluginpath: /srv/lyrics/beets/plugins` and add
+`lyrics.genius_api_keys_file`. The server's config names no keys, and the
+preflight refuses to start without them. All hosts can share one keys file.
+
+**2. Music server.** `sudo genius-backfill.sh snapshot`, then
+`sudo genius-backfill.sh partition 10`. Keep the 10 printed queries.
+
+**3. Every host.** Copy `library-snapshot.db` **and** `library-snapshot.db.info`
+to `/srv/lyrics/beets/genius-backfill/`, owned by `lyrics`. The snapshot is as
+large as `library.db` (several GB for ~1.85M items): compress it (`zstd -T0`)
+or copy it to one host and fan it out from there.
+
+**4. Every host.** `sudo genius-backfill.sh start` installs the overlay and
+stops. In `/srv/lyrics/beets/genius-backfill/overlay.yaml` set the direct exit:
+
+    proxy: ''
+    genius_proxy: ''
+    threads: 1
+    genius_min_interval: 1.0
+
+If the probe is not recent, run it again first:
+`/srv/lyrics/beets/venv/bin/python probe-genius-exit.py --count 3`. Whether
+Cloudflare challenges an IP depends on its reputation, which changes.
+
+**5. Host n.** `sudo genius-backfill.sh start <query n>`, exactly as `partition`
+printed it. Give each query to exactly one host.
+
+**6. Watch.** `genius-backfill.sh status` on each host. If most failures name
+Genius, that host's IP is being challenged: `stop` it, then replace the IP or
+re-split ("Changing the split later").
+
+- `start` runs a transient `systemd-run` unit. A crash restarts after 15
+  minutes, but a **reboot** does not: run `start` again and it resumes the
+  saved partition.
+- **lrcmux load.** The fork paces Genius, not lrcmux: one request per track per
+  thread, and a track lrcmux finds skips the Genius wait. N hosts put up to N
+  requests at once on `api.lrcmux.dev`. If it errors, its breaker pauses it
+  for 5 minutes and every host waits (`wait_for_every_source`). Many
+  `A source is cooling down` lines in `run.log` mean lrcmux, not Genius, sets
+  the pace.
+- **How long.** About 40k Genius tracks/day per host (an estimate, not
+  measured), less what lrcmux finds. `status` shows the real rate after 1,000
+  tracks.
+
+**7. Results** (as often as you like): `export` on each host, copy each file to
+`/home/debian/beets/genius-backfill/` on the music server (owned by `debian`),
+then one export at a time `merge --snapshot <file>` and `merge --snapshot <file>
+--apply`. One `write` after the batch. Delete the exports once merged and
+written.
+
+**8. Afterwards.** Run periodic updates on one host (`partition 1 --since
+previous`). Delete the snapshots and exports on the other hosts.
+
 ## Periodic updates
 
 Once the full pass is merged, new imports are covered by short runs over only
