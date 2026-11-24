@@ -333,10 +333,16 @@ def preflight(overlay, library):
     if "lrcmux" in sources:
         lrcmux_route = mask(base_proxy) if base_proxy else "DIRECT"
         print(f"lrcmux:   via {lrcmux_route}")
-    if interval:
+    if interval and proxy:
         print(
             f"pace:     {threads} thread(s) x 1 request / {interval:g}s ="
             f" at most {threads / interval:.2f} requests/s in all"
+        )
+    elif interval:
+        # Direct: the fork paces every client together (one IP).
+        print(
+            f"pace:     1 request / {interval:g}s for this host's IP, shared by"
+            f" {threads} thread(s) = at most {1 / interval:.2f} requests/s"
         )
     if problems:
         raise Refused("; ".join(problems))
@@ -417,7 +423,7 @@ def missing_dependencies(genius=True):
 
 
 FORK_MARKERS = ("def paused_for", "wait_for_every_source", "missing_only",
-                "def item_query_clause")
+                "def item_query_clause", "def _direct_adapter")
 
 
 def fork_problems(pluginpath):
@@ -431,13 +437,15 @@ def fork_problems(pluginpath):
                 text = fh.read()
             # The options this backfill relies on: the pause wait (Genius),
             # waiting for every source (lrcmux + Genius), --missing-only
-            # (partitions), and a partition read as ids in SQL (an older
-            # fork holds the whole partition in memory: 4.2 GB).
+            # (partitions), a partition read as ids in SQL (an older fork
+            # holds the whole partition in memory: 4.2 GB), and one Genius
+            # pace for a direct route (an older one paces each key: N
+            # threads would send N requests/s from one IP).
             if not all(m in text for m in FORK_MARKERS):
                 return [
                     f"{fork} predates this backfill's options (Genius pause"
                     " wait, wait_for_every_source, --missing-only, partition"
-                    " ids read in SQL): deploy"
+                    " ids read in SQL, one direct Genius pace): deploy"
                     " tools/beets-plugs/lyrics.py there"
                 ]
             return []

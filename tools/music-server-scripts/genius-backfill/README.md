@@ -103,7 +103,8 @@ music server. `start`, `stop`, `status` and `export` run on the other host.
 3. On the run host: `sudo genius-backfill.sh start`. It installs the overlay
    pointed at that host's snapshot path, then stops so you can set the exit.
    For a single IP that passes the challenge, used directly: `proxy: ''`,
-   `threads: 1`, `genius_min_interval: 1.0`. Then run `start` again.
+   `threads: 3`, `genius_min_interval: 1.0` (the threads share one Genius
+   pace; see "Pace"). Then run `start` again.
 
 The preflight (`backfill.py preflight`, run by every `start`) refuses to start
 when:
@@ -243,10 +244,11 @@ stops. In `/srv/lyrics/beets/genius-backfill/overlay.yaml` set the direct exit:
 
     proxy: ''
     genius_proxy: ''
-    threads: 1
+    threads: 3
     genius_min_interval: 1.0
 
-If the probe is not recent, run it again first:
+Direct, the 3 threads share one Genius pace (1 request/s for the IP); they
+overlap lrcmux's slow answers ("Pace"). If the probe is not recent, run it again first:
 `/srv/lyrics/beets/venv/bin/python probe-genius-exit.py --count 3`. Whether
 Cloudflare challenges an IP depends on its reputation, which changes.
 
@@ -343,13 +345,20 @@ page) with the same User-Agent. It reports `ok`, `challenge` (useless exit) or
 `banned`. Each check uses a new connection, at least 5 s apart, at most 10 checks.
 It never bursts.
 
-**Pace.** Each thread waits `genius_min_interval` seconds between its own Genius
-requests. So the whole run sends at most `threads / genius_min_interval` Genius
-requests/s. Keep it at about 1 request/s per exit IP that passes:
+**Pace.** Through a proxy, each thread waits `genius_min_interval` seconds
+between its own Genius requests (each thread holds its own exit), so the run
+sends at most `threads / genius_min_interval` Genius requests/s. **Direct**
+(`proxy: ''`), every thread shares one pace, because they all leave from the
+host's one IP: at most `1 / genius_min_interval` requests/s, whatever the
+thread count. Keep it at about 1 request/s per exit IP that passes:
 
 - rotator: `threads: 3`, `genius_min_interval: 1.0` (the shipped values)
 - one dedicated IP: `threads: 1`, `genius_min_interval: 1.0`
 - two dedicated IPs: `threads: 2`, `genius_min_interval: 1.0`
+- direct, the host's own IP: `threads: 3`, `genius_min_interval: 1.0`. The
+  extra threads don't add Genius requests. They ask lrcmux (~1.6 s an
+  answer, measured 2026-11-24) while another thread waits its Genius turn.
+  On one thread the run waited on lrcmux and Genius in turn: 0.3 tracks/s.
 
 **What a track costs.** Every search candidate (the title, then variants
 without a bracketed part, a "feat." or a subtitle, for each artist variant) is

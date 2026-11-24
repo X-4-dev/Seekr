@@ -58,6 +58,8 @@ lyrics:
     # track costs"). lrcmux is not paced: one request per candidate.
     #   rotator (~3 of 13 exits pass the challenge): threads 3, interval 1.0
     #   one dedicated IP: threads 1, interval 1.0; two: threads 2, interval 1.0
-    #   (a host whose own IP passes, proxy '': threads 1, interval 1.0)
+    #   a host whose own IP passes, proxy '': threads 3, interval 1.0. Direct,
+    #   every thread shares ONE pace (one IP): the threads overlap lrcmux's
+    #   ~1.6 s answers, Genius stays at 1 request/s (README "Pace").
     threads: 3
     genius_min_interval: 1.0

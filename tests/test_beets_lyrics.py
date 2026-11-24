@@ -2606,6 +2606,63 @@ def real_genius(lyrics, site, n_keys=1):
     return g
 
 
+class TestDirectGeniusPace:
+    """Direct, every client leaves from one IP: one pace for all of them, so
+    threads overlap lrcmux's ~1.6 s answers instead of multiplying Genius
+    requests (a backfill host ran 0.3 tracks/s on one thread, 2026-11-24)."""
+
+    @staticmethod
+    def adapter(client):
+        return client._session.get_adapter("https://genius.com/")
+
+    def test_direct_clients_share_one_pace(self, lib, lyrics):
+        pytest.importorskip("lyricsgenius")
+        g = make_genius(lyrics, proxied=False)
+        a, b = g._make_client("a" * 64), g._make_client("b" * 64)
+        assert self.adapter(a) is self.adapter(b)
+
+    def test_proxied_clients_keep_one_pace_each(self, lib, lyrics):
+        # One client = one connection = one exit IP behind the proxy.
+        pytest.importorskip("lyricsgenius")
+        g = make_genius(lyrics, proxied=True)
+        a, b = g._make_client("a" * 64), g._make_client("b" * 64)
+        assert self.adapter(a) is not self.adapter(b)
+
+    def test_two_threads_on_two_keys_stay_one_interval_apart(
+            self, lib, lyrics, genius_site, monkeypatch):
+        serve_genius()
+        config["lyrics"]["genius_min_interval"] = 0.3
+        g = real_genius(lyrics, genius_site, n_keys=2)
+        stamps = []
+        lock = threading.Lock()
+        # Below the pace: when each request really leaves.
+        real_send = requests.adapters.HTTPAdapter.send
+
+        def stamped(self, request, *a, **k):
+            with lock:
+                stamps.append(time.monotonic())
+            return real_send(self, request, *a, **k)
+
+        monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", stamped)
+        found = []
+        threads = [
+            threading.Thread(
+                target=lambda: found.append(g.fetch("artist", "title")))
+            for _ in range(2)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len(found) == 2 and all(found)
+        # Both threads' clients were different keys ...
+        assert len({id(c) for c in g._genius_clients}) == 2
+        # ... yet the host's IP saw one request per interval.
+        assert len(stamps) == 4  # two searches, two pages
+        gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+        assert min(gaps) >= 0.28
+
+
 class TestRealLyricsgenius:
     def test_a_rejected_hit_costs_no_lyrics_page(self, lib, lyrics,
                                                  genius_site):

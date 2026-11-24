@@ -1905,6 +1905,14 @@ class Genius(Backend):
         if parts.port:
             netloc = f"{netloc}:{parts.port}"
         return parts._replace(netloc=f"***@{netloc}").geturl()
+    @cached_property
+    def _direct_adapter(self) -> DeadlineAdapter:
+        """The one adapter of every client when Genius is asked directly:
+        one ``genius_min_interval`` pace for this host's IP. A backfill host
+        ran 0.3 tracks/s on one thread (2026-11-24): lrcmux takes ~1.6 s an
+        answer, and Genius sat idle meanwhile."""
+        return DeadlineAdapter(rate_limit=self.min_interval)
+
     def _make_client(self, api_key: str):
         """Create a lyricsgenius client with the given API key."""
         import lyricsgenius
@@ -1925,10 +1933,16 @@ class Genius(Backend):
         if "verbose" in params:
             kwargs["verbose"] = False
         client = lyricsgenius.Genius(api_key, **kwargs)
-        # One client = one connection = one exit IP, so pacing the client
-        # paces that IP; the adapter also ends a request at the track's
-        # deadline. It survives ``_session.close()``.
-        adapter = DeadlineAdapter(rate_limit=self.min_interval)
+        # Proxied, one client = one connection = one exit IP, so pacing the
+        # client paces that IP. Direct, every client leaves from this host's
+        # one IP: they share one adapter, so one pace for the IP whatever
+        # the thread count (threads then overlap the other sources' waits
+        # instead of multiplying Genius requests). The adapter also ends a
+        # request at the track's deadline. It survives ``_session.close()``.
+        adapter = (
+            DeadlineAdapter(rate_limit=self.min_interval)
+            if self.proxy_url else self._direct_adapter
+        )
         client._session.mount("https://", adapter)
         client._session.mount("http://", adapter)
         client._session.hooks["response"].append(

@@ -496,6 +496,16 @@ class TestPreflight:
         assert "http://***@rotator:3128" in out
         assert "3.00 requests/s" in out
 
+    def test_a_direct_route_shows_one_pace_for_the_ip(self, backfill, beetsdir,
+                                                      tmp_path, capsys):
+        # Direct, the fork shares one pace between every thread's client.
+        text = self.GOOD.format(snap=tmp_path / "snap.db") + "    proxy: ''\n"
+        backfill.preflight(self.overlay(tmp_path, text),
+                           str(tmp_path / "library.db"))
+        out = capsys.readouterr().out
+        assert "DIRECT" in out
+        assert "shared by 3 thread(s) = at most 1.00 requests/s" in out
+
     @pytest.mark.parametrize("change, why", [
         (("{snap}", "{prod}"), "production library"),
         (("write: no", "write: yes"), "import.write"),
