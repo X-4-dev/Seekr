@@ -386,7 +386,11 @@ def unique_search_candidates(
 
 #: The order the command asks items in, with or without a query: an album's
 #: tracks together. ``id`` breaks ties, so the order is the same every run.
-ITEM_ORDER = "albumartist, album, disc, track, id"
+#: The unary ``+`` keeps SQLite off the albumartist index: to skip the sort it
+#: walked that index and read every row, even for a query of ids (a write
+#: batch: ~265s and ~4.7 GB of a 6.5 GB library for ~850 items, 2026-11-28).
+#: The order is the same; only the plan changes.
+ITEM_ORDER = "+albumartist, album, disc, track, id"
 
 
 def item_query_clause(parts: Sequence[str]) -> tuple[str, Sequence] | None:

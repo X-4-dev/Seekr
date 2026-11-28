@@ -1066,6 +1066,43 @@ class TestLogFile:
     def test_item_query_clause(self, lib, lyrics, parts, sql):
         assert (lyrics.item_query_clause(parts) is not None) is sql
 
+    def test_an_id_batch_is_looked_up_by_id_not_scanned(self, lib, lyrics):
+        # The Genius backfill's write step: lyrics-gate.py batches of 500
+        # `id:` terms joined by `,`. Production has an index on albumartist
+        # (the first ORDER BY key), and SQLite walked it to skip the sort,
+        # reading every row: ~265s and ~4.7 GB of a 6.5 GB library per
+        # batch of ~850 items (measured 2026-11-28).
+        add_item(lib, title="one")
+        conn = sqlite3.connect(os.fsdecode(lib.path))
+        try:
+            conn.execute(
+                "CREATE INDEX idx_items_albumartist ON items(albumartist)"
+            )
+            # Production's ANALYZE statistics, which the planner costs the
+            # two plans by: a handful of test rows plans differently.
+            conn.execute("ANALYZE")
+            conn.execute("DELETE FROM sqlite_stat1")
+            conn.execute(
+                "INSERT INTO sqlite_stat1 VALUES"
+                " ('items', 'idx_items_albumartist', '1267013 36')"
+            )
+            conn.commit()
+            conn.execute("ANALYZE sqlite_schema")  # reload the statistics
+            parts = []
+            for n in range(500):
+                parts += [","] if parts else []
+                parts.append(f"id:{n * 3}" if n % 2 else
+                             f"id:{n * 3}..{n * 3 + 1}")
+            where, subvals = lyrics.item_query_clause(parts)
+            plan = [row[3] for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT id FROM items"
+                f" WHERE {where} ORDER BY {lyrics.ITEM_ORDER}",
+                subvals,
+            )]
+        finally:
+            conn.close()
+        assert not [p for p in plan if p.startswith("SCAN items")], plan
+
     @pytest.mark.parametrize("parts", [["id:abc"], ["title::["]])
     def test_an_invalid_query_is_beets_invalid_query_error(
             self, lib, lyrics, parts):
