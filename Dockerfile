@@ -42,9 +42,11 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 # Runtime OS deps only — no compilers in the final image. tini gives us
 # clean PID-1 signal handling so SIGTERM/SIGINT propagate correctly; sqlite3
 # is the CLI for ad-hoc DB inspection (`docker exec seekr sqlite3 $SEEKR_DB_PATH`),
-# which the docs and troubleshooting flows rely on.
+# which the docs and troubleshooting flows rely on. libatomic1: Playwright's
+# bundled Node driver links against it and cannot even start without it, so
+# `playwright install --with-deps` below can't install it for itself.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends tini sqlite3 \
+ && apt-get install -y --no-install-recommends tini sqlite3 libatomic1 \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd -g 1000 seekr \
  && useradd -u 1000 -g seekr -M -d /nonexistent -s /usr/sbin/nologin seekr \
