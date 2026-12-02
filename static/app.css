@@ -607,6 +607,7 @@ label {
 
 input[type="password"],
 input[type="text"],
+input[type="email"],
 input[type="search"],
 input[type="number"],
 select {
@@ -2762,6 +2763,125 @@ button.bucket-toggle:hover { color: var(--gold-2); }
    and the Enable toggle stay full-strength so the row is still actionable. */
 tr.is-disabled { opacity: 0.55; }
 tr.is-disabled:hover { opacity: 1; }
+
+/* ---------- Account forms: My account, Users, Artist blocks ---------- */
+
+/* Add-a-row forms (Add a user, Block an artist): the .lastfm-form language —
+   fields side by side on one flex-end row, small uppercase labels, the submit
+   hugging its content at the end. Text fields share the spare width; the role
+   select keeps its natural size. */
+.user-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.9rem;
+  margin-top: 0.7rem;
+}
+.user-add label { flex: 1 1 9rem; min-width: 0; }
+.user-add label.field--fit { flex: 0 0 auto; }
+.user-add input { width: 100%; }
+/* A <select> renders a few px taller than a text input at the same padding,
+   which lifted its label off the row's shared label line. One height for both. */
+.user-add input,
+.user-add select { height: 2.65rem; }
+.user-add button { flex: 0 0 auto; height: 2.65rem; }
+
+/* Shared label caption for the account forms, matching .lastfm-form .field. */
+.user-add label > span,
+.account-form label > span {
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+/* My account: read-only facts as a two-column key/value grid, keys in the
+   table-header mono caps so they read as labels, not as content. */
+.account-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.55rem 1.6rem;
+  align-items: baseline;
+  margin: 0.7rem 0 0;
+}
+.account-facts dt {
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.account-facts dd { margin: 0; color: var(--fg); overflow-wrap: anywhere; }
+.account-facts .muted { color: var(--muted); }
+
+/* My account forms: a readable column rather than card-wide fields, with the
+   submit sized to its label like every other in-page form. */
+.account-form { max-width: 26rem; }
+.account-form button { align-self: flex-start; }
+
+/* One-field forms inside table cells: field and its "set" on one line. */
+.inline-form { display: flex; align-items: center; gap: 0.5rem; margin: 0; }
+
+/* Users table: every editable cell is an .inline-form. Compact controls (the
+   .env-edit size) keep seven columns inside the card, and top alignment keeps
+   the controls on one line when a cell carries a badge or note underneath. */
+.users-table td { vertical-align: top; }
+.users-table th,
+.users-table td { padding-left: 0.55rem; padding-right: 0.55rem; }
+.users-table .inline-form input,
+.users-table .inline-form select {
+  font-size: 0.86rem;
+  height: 2rem;
+  padding: 0 0.5rem;
+}
+.users-table .inline-form input { flex: 1 1 auto; width: 100%; min-width: 5.5rem; }
+.users-table .inline-form button.link { flex: 0 0 auto; font-size: 0.82rem; }
+/* The identity columns hold the long values (an email-shaped username, an
+   address); the password field only ever takes a fresh entry. Steer the spare
+   width to the former. */
+.users-table .col-username { width: 19%; }
+.users-table .col-name { width: 15%; }
+.users-table .col-email { width: 21%; }
+.users-table input[name="password"] { flex: 0 1 7rem; min-width: 5.5rem; }
+.users-table .row-actions button.danger {
+  height: 2rem;
+  padding: 0 0.8rem;
+  font-size: 0.84rem;
+}
+.users-note { margin: 0 0 0.8rem; }
+/* Plain-text cells line their text up with the controls' text. */
+.users-table td.cell-text {
+  padding-top: calc(0.5rem + 0.4rem);
+  font-family: var(--mono);
+  font-size: 0.82rem;
+  white-space: nowrap;
+}
+/* td.actions is display:flex for the album tables; here it must stay a table
+   cell so the row's border and top alignment hold. */
+.users-table td.actions,
+.blocks-table td.actions { display: table-cell; width: 1%; }
+/* Blocked artists: header labels on one line, rows top-aligned so a wrapped
+   note or id doesn't float the short cells to the middle. */
+.blocks-table th { white-space: nowrap; }
+.blocks-table td { vertical-align: top; }
+.blocks-table td.actions { padding-top: 0.25rem; }
+.row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.65rem;
+  min-height: 2rem;
+  white-space: nowrap;
+}
+.cell-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem 0.5rem;
+  margin-top: 0.4rem;
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
 
 @media (max-width: 560px) {
   .env-head { flex-wrap: wrap; gap: 0.2rem 0.6rem; }

@@ -26,19 +26,19 @@
     <h2>Block an artist</h2>
   </header>
   <form method="post" action="/ui/artist-blocks/add" class="user-add">
-    <label>Name
+    <label><span>Name</span>
       {# Neither field is `required`: a block may be by name, by id, or both,
          and the server rejects the case where both are empty. Marking either
          required in HTML would make the id-only block unreachable. #}
       <input type="text" name="name" autocomplete="off" maxlength="200"
              title="Matched after folding — case, accents and punctuation are ignored, so “V.A.” and “VA” are the same block">
     </label>
-    <label>MusicBrainz id
+    <label><span>MusicBrainz id</span>
       <input type="text" name="mb_id" autocomplete="off" maxlength="36"
              placeholder="optional"
              title="Blocks by identity rather than by spelling, so a translated or unusual credit name is still caught">
     </label>
-    <label>Note
+    <label><span>Note</span>
       <input type="text" name="note" autocomplete="off" maxlength="200"
              placeholder="optional — why you blocked it">
     </label>
@@ -57,7 +57,7 @@
     hour.</p>
   {% else %}
   <div class="table-scroll">
-  <table class="albums">
+  <table class="albums blocks-table">
     <thead>
       <tr>
         <th>Name</th>
@@ -85,17 +85,19 @@
           <a href="/ui?q={{ b.name|urlencode }}">{{ b.in_library }} artist{{ '' if b.in_library == 1 else 's' }}</a>
           {%- else %}<span class="muted">—</span>{% endif -%}
         </td>
-        <td class="muted">{{ b.created_at[:10] if b.created_at else '—' }}</td>
+        <td class="date">{{ b.created_at[:10] if b.created_at else '—' }}</td>
         <td class="actions">
           {# data-confirm is the shared #modal dialog in base.html. The costly
              rows get a longer warning because unblocking one re-admits an
              entry measured at 1.2–2.1 hours inside a single import. #}
+          <div class="row-actions">
           <form method="post" action="/ui/artist-blocks/{{ b.id }}/delete"
                 class="inline-form"
                 data-confirm="{% if b.warn_on_delete %}Unblock {{ b.name }}? This is a compilation credit — MusicBrainz holds 289,533 release groups under it, and importing one has been measured holding an entire import for 1.2–2.1 hours.{% else %}Unblock {{ b.name }}? Importers will be free to add it again.{% endif %}">
             <input type="hidden" name="csrf" value="{{ csrf }}">
             <button type="submit" class="link">Unblock</button>
           </form>
+          </div>
         </td>
       </tr>
       {% endfor %}

@@ -5,14 +5,17 @@
 
 {% if saved == "email" %}<p class="notice" role="status">Email saved.</p>{% endif %}
 {% if saved == "password" %}<p class="notice" role="status">Password changed.</p>{% endif %}
-{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+{% if error %}<p class="error-box" role="alert">{{ error }}</p>{% endif %}
 
-<dl class="account-facts">
-  <dt>Username</dt><dd>{{ account.username }}</dd>
-  <dt>Name</dt><dd>{{ account.name }}</dd>
-  <dt>Role</dt><dd>{{ account.role }}</dd>
-  <dt>Email</dt><dd>{{ account.email or "none" }}</dd>
-</dl>
+<section class="env-section">
+  <header class="env-section__head"><h2>Profile</h2></header>
+  <dl class="account-facts">
+    <dt>Username</dt><dd>{{ account.username }}</dd>
+    <dt>Name</dt><dd>{{ account.name }}</dd>
+    <dt>Role</dt><dd>{{ account.role }}</dd>
+    <dt>Email</dt><dd>{% if account.email %}{{ account.email }}{% else %}<span class="muted">none</span>{% endif %}</dd>
+  </dl>
+</section>
 
 {# Plain POST forms, not boosted: a 400/409 re-renders the page and success
    is a redirect, neither of which suits an htmx swap. #}
@@ -23,13 +26,13 @@
   {% else %}
   <p class="lead">Used for account-change notices. Leave blank to remove it.</p>
   {% endif %}
-  <form method="post" action="/ui/account/email" class="stack" hx-boost="false">
+  <form method="post" action="/ui/account/email" class="stack account-form" hx-boost="false">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label>Email
+    <label><span>Email</span>
       <input type="email" name="email" value="{{ account.email or '' }}"
              autocomplete="email" maxlength="254">
     </label>
-    <label>Current password
+    <label><span>Current password</span>
       <input type="password" name="current_password"
              autocomplete="current-password" required>
     </label>
@@ -39,22 +42,22 @@
 
 <section class="env-section">
   <header class="env-section__head"><h2>Password</h2></header>
-  <form method="post" action="/ui/account/password" class="stack" hx-boost="false">
+  <p class="lead">Changing your password signs out your other sessions.</p>
+  <form method="post" action="/ui/account/password" class="stack account-form" hx-boost="false">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label>Current password
+    <label><span>Current password</span>
       <input type="password" name="current_password"
              autocomplete="current-password" required>
     </label>
-    <label>New password
+    <label><span>New password</span>
       <input type="password" name="password" autocomplete="new-password"
              minlength="{{ min_len }}" required>
     </label>
-    <label>Confirm new password
+    <label><span>Confirm new password</span>
       <input type="password" name="confirm" autocomplete="new-password"
              minlength="{{ min_len }}" required>
     </label>
     <button type="submit">Change password</button>
   </form>
-  <p class="lead">Changing your password signs out your other sessions.</p>
 </section>
 {% endblock %}

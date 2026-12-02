@@ -10,7 +10,7 @@
   their tracks and downloads.
 </p>
 
-{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+{% if error %}<p class="error-box" role="alert">{{ error }}</p>{% endif %}
 
 <section class="env-section">
   <header class="env-section__head">
@@ -18,24 +18,24 @@
   </header>
   <form method="post" action="/ui/users/create" class="user-add">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label>Username
+    <label><span>Username</span>
       <input type="text" name="username" autocomplete="off" required
              maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._%+&amp;@\-]{0,63}"
              title="Letters, digits, and any of . _ - % + &amp; @ so an email works (max 64)">
     </label>
-    <label>Name
+    <label><span>Name</span>
       <input type="text" name="name" autocomplete="off" required
              maxlength="64" title="Display name (max 64 characters)">
     </label>
-    <label>Email (optional)
+    <label><span>Email (optional)</span>
       <input type="email" name="email" autocomplete="off" maxlength="254"
              title="Used for password-reset links">
     </label>
-    <label>Password
+    <label><span>Password</span>
       <input type="password" name="password" autocomplete="new-password"
              minlength="8" required>
     </label>
-    <label>Role
+    <label class="field--fit"><span>Role</span>
       <select name="role">
         {% for r in roles %}
         <option value="{{ r }}">{{ r }}</option>
@@ -50,16 +50,18 @@
   <header class="env-section__head">
     <h2>Existing users</h2>
   </header>
+  <p class="env-desc users-note">A password you set for someone else is temporary: they
+    choose their own at next sign-in.</p>
   <div class="table-scroll">
-  <table class="albums">
+  <table class="albums users-table">
     <thead>
       <tr>
-        <th>Username</th>
-        <th>Name</th>
-        <th>Email</th>
+        <th class="col-username">Username</th>
+        <th class="col-name">Name</th>
+        <th class="col-email">Email</th>
         <th>Role</th>
         <th>Created</th>
-        <th>Reset password</th>
+        <th>Password</th>
         <th></th>
       </tr>
     </thead>
@@ -75,8 +77,12 @@
                    title="Letters, digits, and any of . _ - % + &amp; @ so an email works (max 64)">
             <button type="submit" class="link">set</button>
           </form>
-          {% if u.disabled %}<span class="badge" title="This account can't log in.">Disabled</span>{% endif %}
-          {% if u.id == current_user_id %}<span class="muted">(you)</span>{% endif %}
+          {% if u.disabled or u.id == current_user_id %}
+          <div class="cell-meta">
+            {% if u.disabled %}<span class="badge" title="This account can't log in.">Disabled</span>{% endif %}
+            {% if u.id == current_user_id %}<span class="muted">(you)</span>{% endif %}
+          </div>
+          {% endif %}
         </td>
         <td>
           <form method="post" action="/ui/users/{{ u.id }}/name" class="inline-form">
@@ -106,23 +112,28 @@
             <noscript><button type="submit" class="link">set</button></noscript>
           </form>
         </td>
-        <td class="muted">{{ u.created_at[:10] if u.created_at else '—' }}</td>
+        <td class="muted cell-text">{{ u.created_at[:10] if u.created_at else '—' }}</td>
         <td>
           <form method="post" action="/ui/users/{{ u.id }}/password" class="inline-form">
             <input type="hidden" name="csrf" value="{{ csrf }}">
             <input type="password" name="password" placeholder="new password"
+                   aria-label="New password for {{ u.username }}"
                    autocomplete="new-password" minlength="8" required>
             <button type="submit" class="link">set</button>
           </form>
-          {% if u.id != current_user_id %}<small class="muted">They must choose their own password at next sign-in.</small>{% endif %}
-          {% if u.temp_expired %}<span class="badge" title="The temporary password was not used in time and no longer works. Set a new one or let them reset by email.">temporary password expired</span>
-          {% elif u.must_change_password %}<span class="badge" title="Signs in with a temporary password and is asked to pick a new one.">must change password</span>{% endif %}
+          {% if u.temp_expired or u.must_change_password %}
+          <div class="cell-meta">
+            {% if u.temp_expired %}<span class="badge" title="The temporary password was not used in time and no longer works. Set a new one or let them reset by email.">temporary password expired</span>
+            {% elif u.must_change_password %}<span class="badge" title="Signs in with a temporary password and is asked to pick a new one.">must change password</span>{% endif %}
+          </div>
+          {% endif %}
         </td>
         <td class="actions">
           {# data-confirm, resolved by the shared #modal dialog in base.html.
              The old inline handlers needed |tojson to survive a quote in a
              username; an autoescaped attribute read with textContent does
              not. #}
+          <div class="row-actions">
           {% if u.disabled %}
           <form method="post" action="/ui/users/{{ u.id }}/disabled" class="inline-form">
             <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -144,6 +155,7 @@
             <button type="submit" class="danger">Delete</button>
           </form>
           {% endif %}
+          </div>
         </td>
       </tr>
       {% endfor %}
