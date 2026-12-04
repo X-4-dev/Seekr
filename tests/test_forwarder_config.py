@@ -38,10 +38,12 @@ class ConfigTest(unittest.TestCase):
         cfg = Config.from_env({"MBF_PROXY_URL": ""})
         self.assertIsNone(cfg.proxy_url)
 
-    def test_user_agent_has_a_contact(self):
-        # MusicBrainz requires a reachable contact; the default must not be bare.
-        cfg = Config.from_env({})
-        self.assertIn("(", cfg.user_agent)
+    def test_user_agent_contact_comes_only_from_the_environment(self):
+        # MusicBrainz asks for a contact, but nobody's address belongs in the
+        # code: the operator sets one per deployment.
+        self.assertNotIn("@", Config.from_env({}).user_agent)
+        ua = "seekr-mb-forwarder/1.0 ( ops@example.com )"
+        self.assertEqual(Config.from_env({"MBF_USER_AGENT": ua}).user_agent, ua)
 
 
 if __name__ == "__main__":

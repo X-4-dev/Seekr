@@ -10,7 +10,7 @@ import os
 from dataclasses import dataclass
 from typing import Mapping, Optional
 
-DEFAULT_USER_AGENT = "seekr-mb-forwarder/1.0 ( you@example.com )"
+DEFAULT_USER_AGENT = "seekr-mb-forwarder/1.0"
 
 
 def _str(env: Mapping[str, str], key: str, default: str) -> str:

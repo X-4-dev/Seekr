@@ -36,7 +36,7 @@ from collections import Counter
 
 REPO = r"C:\Users\you\PycharmProjects\seekr"
 BEETS = os.path.join(REPO, "beets-diagnostics", "beets.db").replace(os.sep, "/")
-UA = {"User-Agent": "seekr-identity-probe/1.0 ( you@example.com )"}
+UA = {"User-Agent": "seekr-identity-probe/1.0"}
 PAUSE = 0.35
 
 #: The ground-truth sample: owned tracks that already carry an ISRC, on a

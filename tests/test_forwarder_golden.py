@@ -18,7 +18,7 @@ import requests
 
 FORWARDER = os.environ.get("MBF_GOLDEN_URL")
 UPSTREAM = "https://musicbrainz.org"
-UA = {"User-Agent": "seekr-mb-forwarder-test/1.0 ( you@example.com )"}
+UA = {"User-Agent": "seekr-mb-forwarder-test/1.0"}
 
 RELEASE = "76df3287-6cda-33eb-8e9a-044b5e15ffdd"      # Portishead - Dummy
 RELEASE_GROUP = "48140466-cff6-3222-bd55-63c27e43190d"

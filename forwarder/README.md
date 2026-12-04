@@ -65,7 +65,7 @@ Every value is an environment variable with a default; nothing is compiled in.
 | `MBF_CACHE_PATH` | `/data/search_cache.db` | |
 | `MBF_CACHE_TTL_POSITIVE` | `604800` (7 d) | |
 | `MBF_CACHE_TTL_NEGATIVE` | `86400` (24 h) | empty results are retried sooner |
-| `MBF_USER_AGENT` | `seekr-mb-forwarder/1.0 ( … )` | MusicBrainz requires a real contact |
+| `MBF_USER_AGENT` | `seekr-mb-forwarder/1.0` | MusicBrainz asks for a real contact: set it in `forwarder/.env` on the server, never in the repo |
 | `MBF_CONNECT_TIMEOUT` | `2.0` | upstream connect timeout |
 | `MBF_READ_TIMEOUT` | `3.0` | upstream read timeout — the gap *between* bytes, not the whole body. Stalls are random per request, so 3 attempts × 3s beat 5s + a truncated retry |
 | `MBF_REQUEST_TIMEOUT` | `9.0` | whole-request deadline for **searches**: the client gets a **504** by then, whatever is still running |

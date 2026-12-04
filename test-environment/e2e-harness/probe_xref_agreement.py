@@ -45,7 +45,7 @@ from collections import Counter, defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from probe_p06_namesakes import tag_identity, SEEKR  # noqa: E402
 
-UA = "seekr-xref-agreement/1.0 ( you@example.com )"
+UA = "seekr-xref-agreement/1.0"
 CACHE = "mb_urlrels.json"
 DEEZER = re.compile(r"deezer\.com/(?:[a-z]{2}/)?artist/(\d+)", re.I)
 DISCOGS = re.compile(r"discogs\.com/(?:[a-z]{2}/)?artist/(\d+)", re.I)

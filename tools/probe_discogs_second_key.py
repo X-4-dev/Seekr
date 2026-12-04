@@ -66,7 +66,7 @@ from pathlib import Path
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO_ROOT))
 
-UA = {"User-Agent": "seekr-identity-probe/1.0 ( you@example.com )"}
+UA = {"User-Agent": "seekr-identity-probe/1.0"}
 MB_PAUSE = 1.2          # MusicBrainz' 1 req/s floor, per exit IP
 DISCOGS_PAUSE = 1.0
 

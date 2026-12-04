@@ -28,7 +28,7 @@ from sources.listenbrainz import (                      # noqa: E402
     ListenBrainzClient, SITEWIDE_RANGES,
 )
 
-UA = "seekr-identity-probe/1.0 ( you@example.com )"
+UA = "seekr-identity-probe/1.0"
 LIMIT = int(sys.argv[1]) if len(sys.argv) > 1 else 200
 
 c = ListenBrainzClient(UA)

@@ -17,7 +17,7 @@ from collections import Counter
 
 from disamb import connect
 
-UA = "seekr-disambiguation-probe/1.0 ( you@example.com )"
+UA = "seekr-disambiguation-probe/1.0"
 DEEZER = re.compile(r"deezer\.com/(?:[a-z]{2}/)?artist/(\d+)", re.I)
 DISCOGS = re.compile(r"discogs\.com/(?:[a-z]{2}/)?artist/(\d+)", re.I)
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 60

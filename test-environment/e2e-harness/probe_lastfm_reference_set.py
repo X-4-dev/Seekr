@@ -32,7 +32,7 @@ REPO = r"C:\Users\you\PycharmProjects\seekr"
 sys.path.insert(0, REPO)
 from sources.lastfm import LastfmClient                 # noqa: E402
 
-UA = "seekr-identity-probe/1.0 ( you@example.com )"
+UA = "seekr-identity-probe/1.0"
 MB_UA = {"User-Agent": UA}
 LIMIT = int(sys.argv[1]) if len(sys.argv) > 1 else 200
 MB_PAUSE = 2.2

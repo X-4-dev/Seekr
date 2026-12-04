@@ -50,7 +50,9 @@ services:
       # Clients rarely repeat a lookup within the hour (17% hit rate under beets),
       # and the 12 GB box needs the memory for web workers.
       MBF_LOOKUP_CACHE_MB: "16"
-      MBF_USER_AGENT: "seekr-mb-forwarder/1.0 ( you@example.com )"
+      # No contact address in the repo. To send one, set MBF_USER_AGENT in
+      # forwarder/.env on the server (compose reads it from there).
+      MBF_USER_AGENT: "${MBF_USER_AGENT:-seekr-mb-forwarder/1.0}"
 
 networks:
   # Created by /opt/musicbrainz-docker's compose project.

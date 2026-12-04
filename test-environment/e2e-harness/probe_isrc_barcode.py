@@ -26,7 +26,7 @@ import urllib.request
 from collections import Counter
 
 BEETS = "C:/Users/you/PycharmProjects/seekr/beets-diagnostics/beets.db"
-UA = {"User-Agent": "seekr-identity-probe/1.0 ( you@example.com )"}
+UA = {"User-Agent": "seekr-identity-probe/1.0"}
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 12
 PER_ALBUM = 5
 

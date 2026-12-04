@@ -40,7 +40,7 @@ def fold(s):
 
 
 CACHE = "mb_rels.json"
-UA = "seekr-p06-handcheck/1.0 ( you@example.com )"
+UA = "seekr-p06-handcheck/1.0"
 BASE = "https://musicbrainz.org/ws/2/artist/"
 
 try:

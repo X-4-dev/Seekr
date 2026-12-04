@@ -33,7 +33,7 @@ from collections import Counter
 
 REPO = r"C:\Users\you\PycharmProjects\seekr"
 BEETS = os.path.join(REPO, "beets-diagnostics", "beets.db").replace(os.sep, "/")
-UA = {"User-Agent": "seekr-identity-probe/1.0 ( you@example.com )"}
+UA = {"User-Agent": "seekr-identity-probe/1.0"}
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-", re.I)
 N_DZ = int(sys.argv[1]) if len(sys.argv) > 1 else 100
 N_MB = int(sys.argv[2]) if len(sys.argv) > 2 else 40

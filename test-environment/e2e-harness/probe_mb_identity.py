@@ -21,7 +21,7 @@ from collections import defaultdict
 from disamb import connect, groups
 
 CACHE = "mb_full.json"
-UA = "seekr-disambiguation-probe/1.0 ( you@example.com )"
+UA = "seekr-disambiguation-probe/1.0"
 BASE = "https://musicbrainz.org/ws/2/artist/"
 
 try:

@@ -28,7 +28,7 @@ from collections import Counter
 REPO = r"C:\Users\you\PycharmProjects\seekr"
 PROBE = os.path.join(REPO, "data", "spotify_probe.json")
 BEETS = os.path.join(REPO, "beets-diagnostics", "beets.db").replace(os.sep, "/")
-UA = {"User-Agent": "seekr-identity-probe/1.0 ( you@example.com )"}
+UA = {"User-Agent": "seekr-identity-probe/1.0"}
 MB_PAUSE = 2.2
 
 data = json.load(open(PROBE, encoding="utf-8"))

@@ -59,7 +59,7 @@ from sources.discogs import DiscogsClient                 # noqa: E402
 from sources.musicbrainz import MusicBrainzClient         # noqa: E402
 
 BEETS = os.path.join(REPO, "beets-diagnostics", "beets.db").replace(os.sep, "/")
-UA = "seekr-identity-probe/1.0 ( you@example.com )"
+UA = "seekr-identity-probe/1.0"
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 30
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-", re.I)
 
