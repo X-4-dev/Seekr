@@ -1,7 +1,7 @@
 # Counts, per day, the albums that shipped in more than one batch.
 #
 # This is the discriminator for H1 in
-# docs/superpowers/handoffs/2026-08-27-soularr-duplicate-album-path-handoff.md: if the
+# the design notes: if the
 # rate is ~0 before 011e1a7 (2026-08-23, which dropped the quiet period) and non-zero
 # after, the pipeline is collecting albums beets has not finished writing. Compare the
 # two halves of the retained window -- LogRetentionDays prunes the "before" half a day at

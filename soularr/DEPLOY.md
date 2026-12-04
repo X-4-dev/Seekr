@@ -545,5 +545,3 @@ static: the runtime rule cannot see that failure at all.
 - `tools/pn-pipeline/README.md` — **Gathering from several download stacks**: how PN
   derives its sources, drains a departed one, and behaves when Seekr is unreachable.
 - `tools/pn-pipeline/DEPLOY.md` — standing the PN box itself up.
-- `docs/superpowers/specs/2026-09-02-fleet-stack-self-registration-design.md` — the
-  design, and §14 for the amendments that supersede §§3–11 above it.

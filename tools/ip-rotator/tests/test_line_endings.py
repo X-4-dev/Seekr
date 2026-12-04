@@ -13,7 +13,7 @@ trailing CR, and the whole file dies on the first line:
     Unable to parse config file. Not starting.
 
 which restart-loops the lane with exit code 70. Measured both ways against
-`registry.example/proxy-vpn:latest`: identical content parses clean with LF.
+`proxy-vpn:latest`: identical content parses clean with LF.
 
 HAProxy 2.8 and the YAML files tolerate CRLF today, but they are covered here
 too -- they are mounted into the same Linux containers by the same copy, and

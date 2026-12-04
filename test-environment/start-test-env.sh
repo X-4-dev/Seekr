@@ -65,7 +65,7 @@ random_hex() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-"$1
 # --- 1. images ---------------------------------------------------------------
 step "Checking images"
 SLSKD_IMAGE=${SLSKD_IMAGE:-$(sed -n 's/^SLSKD_IMAGE=//p' .env | tail -1)}
-SLSKD_IMAGE=${SLSKD_IMAGE:-registry.example/slskd:perf3}
+SLSKD_IMAGE=${SLSKD_IMAGE:-slskd/slskd:latest}
 if [[ "$SLSKD_IMAGE" == */* ]]; then
   docker pull -q "$SLSKD_IMAGE" >/dev/null || echo "    WARNING: could not pull $SLSKD_IMAGE; using the local copy if there is one"
 fi

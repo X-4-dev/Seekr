@@ -241,8 +241,7 @@ def _album_bytes_landed(album_id, album_entry):
     missing at import" when the file was not there yet, "Completeness check
     failed" when it was there but partial -- each of which handed the album back
     to the wanted list while the now-complete bytes stayed in the download folder,
-    waiting for the re-search to collide with them. See
-    docs/handoff-2026-09-19-soularr-double-downloads.md §7.
+    waiting for the re-search to collide with them.
 
     Waiting is strictly better than that: the poll loop simply re-checks the album
     next cycle, with no sleeping and no change to the import path.

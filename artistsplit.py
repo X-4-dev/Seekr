@@ -11,7 +11,7 @@ anywhere in Seekr. Until B5 of the provenance work, every sync compared the
 per-source release lists it had just fetched and recorded a finding when two of
 them shared no title. That was a heuristic comparing one Seekr row's sources to
 each other to decide identity, which §0.5 rule 6 of
-`docs/superpowers/specs/2026-08-02-collection-provenance-design.md` forbids; it
+the design notes forbids; it
 flagged 1,246 of 18,235 artists over its lifetime and not one was ever
 adjudicated. What survives is the half that carries out a decision an operator
 has already made from evidence.

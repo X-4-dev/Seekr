@@ -2,11 +2,7 @@
 Overflow offload: while the disk-headroom pause is set, move just enough of
 processed_dir to an SFTP storage box that PN gathers from at a lower priority.
 
-Spec: docs/superpowers/specs/2026-09-26-soularr-overflow-offload-design.md,
-amended by docs/superpowers/specs/2026-09-27-overflow-box-quota-probe-design.md
-(capacity is the box's quota; a probe gates the first pass).
-Plan deviations (phases instead of album comparison) are recorded in
-docs/superpowers/plans/2026-09-26-soularr-overflow-offload.md.
+Capacity is the box's quota; a probe gates the first pass.
 
 THE CLAIM IS A RENAME, exactly as PN's is: a unit is renamed into
 processed_dir/.pn-offload/<id>/ before anything is copied, so PN and this module

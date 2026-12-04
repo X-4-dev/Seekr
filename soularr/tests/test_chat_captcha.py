@@ -1,11 +1,8 @@
 """
 Chat captcha auto-responder.
 
-The corpus in tests/fixtures/chat_captcha_corpus.json is REAL traffic:
-16 challenge prompts the operator received, and 8 messages captured from a live
-slskd 0.25.1.0 on 2026-08-26 (none of which are captchas). Peer usernames are
-pseudonymised; only the message text is evidence. Do not "clean up" these
-strings - their exact punctuation is the thing under test.
+The corpus in tests/fixtures/chat_captcha_corpus.json holds invented messages
+modelled on real ones. Keep their exact punctuation: it is the thing under test.
 """
 import json
 import os

@@ -1,159 +1,76 @@
-    # CI: run the three test suites (pytest) on every push + PR -- Seekr's
-    # (tests/), Soularr's (soularr/tests/) and the ip-rotator manager's
-    # (tools/ip-rotator/tests/). Each has its own requirements, so each is
-    # its own job.
-    #
-    # Path layout (.github/workflows/) is recognised by both GitHub Actions
-    # and Gitea/Forgejo Actions, so this file works on either host without
-    # modification.
-    #
-    # Python is pinned to 3.14 to match the runtime image (Dockerfile uses
-    # python:3.14-slim). requirements-dev.txt carries the runner and the
-    # test-only dependencies on top of requirements.txt.
-    #
-    # The job id stays `unittest` although the runner is pytest: a required
-    # status check on the host may name it.
-    name: tests
-    
-    on:
-      push:
-        branches: [main]
-      pull_request:
-        branches: [main]
-    
-    concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}
-      cancel-in-progress: true
-    
-    # Stopgap: the runner can't verify the Gitea instance's mkcert-signed
-    # TLS cert (the mkcert root CA isn't mounted into the job container).
-    # Skip git's cert verification so the rest of the pipeline can be
-    # exercised. This is acceptable for a single-tenant homelab where the
-    # remote URL is fixed in the workflow and a MITM scenario is unrealistic
-    # — drop it as soon as the runner image trusts the mkcert root properly.
-    env:
-      GIT_SSL_NO_VERIFY: "true"
-    
-    jobs:
-      unittest:
-        runs-on: ubuntu-latest
-        timeout-minutes: 5
-        steps:
-          - uses: actions/checkout@v4
-    
-          - name: Set up Python
-            uses: actions/setup-python@v5
-            with:
-              python-version: "3.14"
-              # pip cache deliberately omitted — Gitea Actions on this
-              # instance doesn't have a cache server reachable from job
-              # containers, so the post-step cache-save hangs the run.
-              # Re-enable (cache: pip) once Gitea's ACTIONS_CACHE_URL is
-              # configured and reachable. Install is ~10s without cache.
-    
-          - name: Install dependencies
-            # requirements-dev.txt pulls in requirements.txt plus httpx2
-            # (backs starlette's TestClient for the route tests) and
-            # coverage. The route tests skip gracefully if httpx2 is absent,
-            # so the suite still passes against a runtime-only install.
-            run: |
-              python -m pip install --upgrade pip
-              pip install -r requirements-dev.txt
+name: tests
 
-          - name: Run tests
-            # pytest, not `unittest discover`: tests/conftest.py (PBKDF2 work
-            # factor, migrated-DB template, network guard) only runs under
-            # pytest. The beets tests skip themselves here -- CI does not
-            # install beets.
-            run: python -m pytest -q
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 
-      # Soularr ships its own image and has its own suite: its own
-      # requirements (beets, flask, slskd-api -- nothing Seekr installs) and
-      # its own pytest.ini, so it runs from soularr/ in a separate
-      # interpreter. The root pytest.ini keeps a bare `pytest` out of it.
-      soularr:
-        runs-on: ubuntu-latest
-        timeout-minutes: 10
-        defaults:
-          run:
-            working-directory: soularr
-        steps:
-          - uses: actions/checkout@v4
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
-          - name: Set up Python
-            uses: actions/setup-python@v5
-            with:
-              python-version: "3.14"
-              # No pip cache -- see the unittest job.
+permissions:
+  contents: read
 
-          - name: Install audio decoders
-            # tests/test_audio_check.py's real-binary classes skip without
-            # these, and this box is the only place they run outside the image.
-            run: sudo apt-get update && sudo apt-get install -y flac mp3val
+jobs:
+  seekr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
 
-          - name: Install dependencies
-            # requirements-dev.txt pulls in requirements.txt (so the real,
-            # pinned beets: the beets_subprocess tests drive `beet import`)
-            # plus pytest, pytest-cov and pytest-mock.
-            run: |
-              python -m pip install --upgrade pip
-              pip install -r requirements-dev.txt
+  # Soularr ships its own image, so it has its own requirements and test suite.
+  soularr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: soularr
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      # Audio decoders for tests that run the real binaries.
+      - run: sudo apt-get update && sudo apt-get install -y flac mp3val
+      # Some tests write to the container's default paths.
+      - run: sudo install -d -o "$USER" /data /cfg /custom /downloads
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
 
-          - name: Run tests
-            run: python -m pytest
+  ip-rotator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r tools/ip-rotator/manager/requirements.txt pytest
+      - run: python -m pytest -q tools/ip-rotator/tests
 
-      # The ip-rotator manager also ships its own image. Its suite is
-      # offline by design (tools/ip-rotator/conftest.py refuses DNS) and
-      # needs only the manager's runtime requirements plus pytest.
-      ip-rotator:
-        runs-on: ubuntu-latest
-        timeout-minutes: 5
-        steps:
-          - uses: actions/checkout@v4
-
-          - name: Set up Python
-            uses: actions/setup-python@v5
-            with:
-              python-version: "3.14"
-              # No pip cache -- see the unittest job.
-
-          - name: Install dependencies
-            run: |
-              python -m pip install --upgrade pip
-              pip install -r tools/ip-rotator/manager/requirements.txt pytest
-
-          - name: Run tests
-            run: python -m pytest -q tools/ip-rotator/tests
-
-      # Gated on the Seekr suite only: this job builds and pushes the Seekr
-      # image, which neither the Soularr nor the ip-rotator code is part of.
-      build:
-        runs-on: ubuntu-latest
-        needs: unittest
-        # Only push images for merges to main. PRs run the unittest job for
-        # feedback but don't have access to REGISTRY_PASSWORD anyway.
-        if: github.event_name == 'push'
-        env:
-          # Hard-coded image ref. github.repository would resolve to
-          # 'admin/Seekr' on this instance — registries reject uppercase
-          # repository names, so a dynamic name would need an extra
-          # lowercasing step. Single-project repo; just inline it.
-          IMAGE: registry.example/seekr
-        steps:
-          - uses: actions/checkout@v4
-    
-          - name: Log in to registry
-            # REGISTRY_USERNAME / REGISTRY_PASSWORD live in Gitea repo
-            # secrets (Settings → Actions → Secrets). Without them the push
-            # step would fail with 'unauthorized: authentication required'.
-            run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login registry.example -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
-    
-          - name: Build image
-            # --pull keeps the python:3.14-slim base in sync with upstream
-            # security updates, matching the behaviour of build_seekr.sh.
-            run: docker build --pull -t $IMAGE:${{ github.sha }} -t $IMAGE:latest .
-    
-          - name: Push image
-            run: |
-              docker push $IMAGE:${{ github.sha }}
-              docker push $IMAGE:latest
+  # Follows the README's quick start.
+  quick-start:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start Seekr
+        run: |
+          cp env.example .env
+          sed -i 's/^SEEKR_API_KEY=.*/SEEKR_API_KEY=ci-only-0123456789abcdef/' .env
+          mkdir -p data && sudo chown 1000:1000 data
+          docker compose up -d --build
+      - name: Wait until it is healthy
+        run: |
+          for i in $(seq 30); do curl -fs http://localhost:8000/health && exit 0; sleep 2; done
+          docker compose logs; exit 1

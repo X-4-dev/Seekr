@@ -77,6 +77,10 @@ UI_PINNED = {
         "releases, which is a niche mode the form does not offer; the UI "
         "exposes the `future` checkbox on top of it instead."
     ),
+    ("collection-scan", "artist_dirs"): (
+        "For post-import scans, where the caller knows which folders it wrote. "
+        "The UI always scans the whole collection."
+    ),
 }
 
 

@@ -277,7 +277,7 @@ class UsernameValidationTest(unittest.TestCase):
                 self.assertTrue(valid_username(name))
 
     def test_accepts_email_addresses(self):
-        for name in ("john@example.com", "john+tag@example.com",
+        for name in ("alex@example.com", "alex+tag@example.com",
                      "j&j@example.com", "100%@example.com"):
             with self.subTest(name=name):
                 self.assertTrue(valid_username(name))

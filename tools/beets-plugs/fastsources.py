@@ -2,7 +2,7 @@
 
 None of this changes which candidates a source returns or how they are scored,
 except the MBID guard, which only removes nonsense (see 4). Measured on the music
-server's imports (docs/handoff-2026-10-05-beets-performance-deep-dive.md), lookups
+server's imports, lookups
 used under 10% of what MusicBrainz and Deezer allow, because beets sends one
 request at a time.
 

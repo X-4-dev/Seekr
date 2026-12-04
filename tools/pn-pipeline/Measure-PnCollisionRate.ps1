@@ -3,7 +3,7 @@
     Counts, per day, the albums that shipped in more than one batch.
 
 .DESCRIPTION
-    P0 from docs/superpowers/handoffs/2026-08-27-soularr-duplicate-album-path-handoff.md.
+    P0 from the design notes.
 
     H1 says the pipeline collects albums beets has not finished writing, because
     011e1a7 (2026-08-23) dropped the quiet period on a false premise. The test is the

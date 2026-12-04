@@ -1643,7 +1643,7 @@ class GeniusBlocked(Exception):
     and that decides the response (see :meth:`Genius.fetch`).
 
     Three limits exist, and they need opposite handling (measured
-    2026-09-19, docs/handoff-2026-09-16-genius-cloudflare-challenge.md §5):
+    2026-09-19, the design notes §5):
 
     ``challenge``  403 with ``cf-mitigated: challenge``, on genius.com (its
                    search and lyrics pages). Cloudflare is judging this exit

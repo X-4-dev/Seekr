@@ -33,15 +33,9 @@ Design and implementation notes — **both are historical**, superseded as a
 statement of current behaviour by this README and the hand-offs; read them for
 the reasoning, not the shape of the code:
 
-- `docs/superpowers/specs/2026-08-29-ip-rotator-endpoint-manager-design.md`
-- `docs/superpowers/plans/2026-08-29-ip-rotator-endpoint-manager.md` — **done,
-  do not implement it**
 
 Current state and how to review a run:
 
-- `docs/superpowers/handoffs/2026-08-29-ip-rotator-census-handoff.md` (§0.1 the
-  census result)
-- `docs/superpowers/handoffs/2026-08-30-ip-rotator-logging-review-handoff.md`
 
 ## Secrets
 
@@ -69,7 +63,7 @@ the source it says that too. The first production run is still a first run.
 | A kernel that can bring up WireGuard | each lane runs `wg-quick` *inside* its container with `NET_ADMIN` + `SYS_MODULE`; there is no userspace fallback | `sudo modprobe wireguard && echo ok` |
 | Outbound UDP 51820 to `*.vpn-provider.example` | tunnel transport for all 15 connections | a lane that never handshakes looks exactly like a dead endpoint |
 | The bind address present on an interface | `haproxy` binds `:3128` and the manager `:9101` to `${ROTATOR_BIND_IP:-100.64.10.14}` — the production tailnet address, **not** `0.0.0.0` | `ip -4 addr show \| grep 100.64.10.14`; if it is absent both containers fail to start |
-| Registry access to `registry.example` | **nothing is built on the deployment host** — both images are pulled | `docker pull registry.example/ip-rotator-manager:latest` |
+| The `ip-rotator-manager` image | compose does not build it | `docker image inspect ip-rotator-manager:latest` |
 | ~150 MB of disk for telemetry | 100 MB of pinned manager log + ~3 MB of snapshots at 30 days | see the retention table under *Reviewing a production run* |
 
 Two things worth being explicit about before this goes on a production box:
@@ -90,8 +84,8 @@ dev box uses `ROTATOR_BIND_IP=127.0.0.1`.
 
 | Image | Where it comes from |
 | --- | --- |
-| `registry.example/ip-rotator-manager:latest` | built and pushed by `./build_manager.sh` from `./manager`. `rotator-init` runs the **same** image with `--bootstrap`, so the two can never drift. |
-| `registry.example/proxy-vpn:latest` | WireGuard + tinyproxy; used by all 12 lanes, the static lanes `la1`/`la2`, `host-exit` and `vpn-probe`. **It is not built from this repo.** It predates this work and changing it is an explicit non-goal of the design. |
+| `ip-rotator-manager:latest` | built and pushed by `./build_manager.sh` from `./manager`. `rotator-init` runs the **same** image with `--bootstrap`, so the two can never drift. |
+| `proxy-vpn:latest` | WireGuard + tinyproxy; used by all 12 lanes, the static lanes `la1`/`la2`, `host-exit` and `vpn-probe`. **It is not built from this repo.** It predates this work and changing it is an explicit non-goal of the design. |
 
 The `proxy-vpn` note is a real gap, not an omission from this guide: the header
 comment in `docker-compose.yaml` still says the image is built "from the
@@ -105,8 +99,8 @@ not hypothetical: on 2026-08-30 the published image was at `b3adf33` and missing
 `68e3b05`, the guard that stops a logging failure aborting a swap.
 
 ```bash
-docker pull registry.example/ip-rotator-manager:latest
-docker run --rm --entrypoint sh registry.example/ip-rotator-manager:latest -c \
+docker pull ip-rotator-manager:latest
+docker run --rm --entrypoint sh ip-rotator-manager:latest -c \
   'cd /app/manager && for f in *.py config.yaml; do
      printf "%s %s\n" "$(tr -d "\r" < $f | md5sum | cut -d" " -f1)" "$f"; done | sort -k2'
 (cd manager && for f in *.py config.yaml; do
@@ -252,8 +246,8 @@ cd "$ROTATOR"
 ls vpn-confs/wg0.conf vpn-confs/endpoints.txt state/rotator-state.json
 
 # 2. Both images pullable, manager verified against the tree (above)
-docker pull registry.example/ip-rotator-manager:latest
-docker pull registry.example/proxy-vpn:latest
+docker pull ip-rotator-manager:latest
+docker pull proxy-vpn:latest
 
 # 3. Compose parses on this host
 docker compose config >/dev/null
@@ -1052,8 +1046,7 @@ disconnect.** 14 lanes plus the probe held 15 tunnels throughout,
 endpoint failures. That is evidence the budget and the cool-off are *not*
 being violated at this cadence — it is **not** a measurement of where the
 limits actually are, so the caution above stands for any change that raises
-concurrency or shortens the cool-off. The census findings are in
-`docs/superpowers/handoffs/2026-08-29-ip-rotator-census-handoff.md` §0.1.
+concurrency or shortens the cool-off.
 
 ## Reviewing a production run
 
@@ -1149,7 +1142,7 @@ have to be read against.
 
 Both changes need the stack restarted to take effect, and probe logging needs a
 manager image that contains it. **The manager is pulled, not built here** — it
-ships as `registry.example/ip-rotator-manager:latest`, so a code change reaches a
+ships as `ip-rotator-manager:latest`, so a code change reaches a
 running stack only after `./build_manager.sh` has pushed it:
 
 ```bash

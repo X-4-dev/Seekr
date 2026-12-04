@@ -3,7 +3,7 @@
 
     Soularr can file two different releases under one Artist\Album (2026-08-27:
     `Alex M.O.R.P.H_\Phoenix Flying` at 44,447,121 bytes and again at 27,531,807; see
-    docs/superpowers/handoffs/2026-08-27-soularr-duplicate-album-path-handoff.md). The
+    the design notes). The
     upstream cause is being fixed separately. This is the pipeline making the key unique
     at the point it actually matters.
 

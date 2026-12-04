@@ -1,6 +1,6 @@
 <#
     The fixes from the 2026-09-21 review
-    (docs/handoff-2026-09-21-pn-control-and-deploy-doc-size.md).
+   .
 
     Each Describe names the measurement that motivated it, because a test whose reason is
     only in a commit message is one nobody dares delete and nobody can defend.

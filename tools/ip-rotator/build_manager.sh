@@ -7,6 +7,5 @@
 # rotator-init runs the same image with --bootstrap, so both services move
 # together and cannot drift.
 
-docker build  --pull --no-cache -t registry.example/ip-rotator-manager:latest ./manager
+docker build  --pull --no-cache -t ip-rotator-manager:latest ./manager
 
-docker push registry.example/ip-rotator-manager:latest

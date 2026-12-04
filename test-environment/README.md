@@ -59,7 +59,7 @@ stacks, and run `tools\Compact-DockerDisk.ps1` from an elevated PowerShell (`-Dr
 It stops Docker for a minute or more and restarts it.
 
 The download stacks run the **perf slskd fork** (`C:\Users\Administrator\Projects\slskd`,
-`registry.example/slskd:perf3`), as production does: about a third of stock slskd's CPU.
+`slskd/slskd:latest`), as production does: about a third of stock slskd's CPU.
 `SLSKD_IMAGE` in `.env` overrides the image. Downloads and incomplete files live in each
 stack's one media mount (`media/`, `media2/`), as on production.
 
@@ -107,7 +107,7 @@ If you've never seen this pipeline, here is the whole thing in one picture:
 |---------|-----------|--------------------|
 | **Seekr** | This repo. A self-hosted music-library manager with a Lidarr-compatible API. Holds a catalogue of ~1.27M albums, each flagged `owned` / `monitored` / `wanted`. | The **source of truth for what to download**. Serves the "wanted but missing" album list to Soularr, and reads Soularr's live stats back into its downloader panel. |
 | **Soularr** | A bridge daemon (built from `../soularr`). | The **orchestrator**. Pulls the wanted list from Seekr, turns each album into Soulseek searches, picks the best peer/file matches, drives the downloads through slskd, then tags/imports finished albums. |
-| **slskd** | The [Soulseek daemon](https://github.com/slskd/slskd), as the perf fork (`registry.example/slskd:perf3`, see [§0](#0-start-here)). | The **transport**. Logs into the Soulseek P2P network with a disposable test account and does the actual searching and file transfers. |
+| **slskd** | The [Soulseek daemon](https://github.com/slskd/slskd), as the perf fork (`slskd/slskd:latest`, see [§0](#0-start-here)). | The **transport**. Logs into the Soulseek P2P network with a disposable test account and does the actual searching and file transfers. |
 
 **The integration contract** (all pre-wired in the config here):
 
@@ -127,7 +127,7 @@ load you profile.** Changing the load = changing which rows are flagged (see
 ### 1.1 The fleet: more than one download stack
 
 This stack runs **two** download stacks against one Seekr, because that is what the
-[multi-stack fleet design](../docs/superpowers/specs/2026-08-31-multi-stack-download-fleet-design.md)
+multi-stack fleet design
 delivers: Soulseek accounts and IPs are the scarce resource, so those are multiplied and
 nothing else is.
 
@@ -252,7 +252,7 @@ Everything runs on this Windows dev box; the notes below reflect that.
 
 You do **not** need a separate Seekr/Soularr image from any registry: this stack **builds
 both from your local source** (`Dockerfile` at the repo root for Seekr, `../soularr/Dockerfile`
-for Soularr) and pulls only the slskd image (`SLSKD_IMAGE`, default `registry.example/slskd:perf3`). "Latest Seekr/Soularr" therefore means
+for Soularr) and pulls only the slskd image (`SLSKD_IMAGE`, default `slskd/slskd:latest`). "Latest Seekr/Soularr" therefore means
 *your current working tree*, which is exactly what makes this usable for build-testing.
 
 ---
@@ -701,13 +701,12 @@ ls pyspy-dumps/                         # gitignored; delete when done
 
 The heartbeat is published by the driver's 5 s poll, so a stale one means the driver thread
 is stuck, and the `monitor_downloads_windowed` thread in the dump names the call it is stuck
-in. This is how F-16 of `docs/superpowers/reports/2026-09-28-test-env-config-drive.md` was
+in. This is how F-16 of the design notes was
 chased. The host's `.venv` also has `py-spy` (for a hung local pytest run: `.venv/Scripts/py-spy
 dump --pid <pid>`); it cannot attach to processes inside the Docker VM.
 
 This is the clean stack to reproduce transfer-path CPU work such as the bulk-transfer
-polling and folder-cache issues documented in the project memories
-(`soularr-bulk-transfer-polling`, `soularr-idle-cpu-folder-cache`).
+polling and folder-cache issues.
 
 **To dial load up/down for a profiling run:** grow/shrink the wanted set (§6), and/or tune
 Soularr's window in `soularr/config.ini` (`[Download Settings] max_admitted_albums` /
@@ -923,7 +922,7 @@ frozen at 2 while the audio ran 2.13 → 5.66.
 
 These are **measurement instruments for the collection-provenance work**, not tests —
 they answer a question and print a number, and the numbers they produced are quoted in
-[the provenance spec](../docs/superpowers/specs/2026-08-02-collection-provenance-design.md).
+the provenance design notes.
 They are kept so those figures stay reproducible. Most are read-only; several are
 two-phase, building evidence on the **host** from the snapshots and then running the
 real source clients **in the container** so the proxy rotator and rate-limit profile are
@@ -1022,8 +1021,7 @@ and profile the `collection-agent` container: the image that lets a remote Seekr
 music collection over a Tailscale tailnet without holding the files itself. One container
 does two jobs against the same read-only `/music` mount — a byte-serving agent (`/read`
 with HTTP Range, port `8266`) and the bundled `seekr` CLI you scan the collection with.
-Background: the `remote-collection-mode` memory, `collection-agent/README.md`, and the
-Phase-5 profiling hand-off `docs/remote-collection-phase5-profiling.md`.
+Background: `collection-agent/README.md`.
 
 **How it changes the stack:** the overlay adds a `collection-agent` service and flips the
 **seekr** service into `SEEKR_COLLECTION_MODE=remote` (`SEEKR_COLLECTION_URL=http://collection-agent:8266`).
@@ -1107,7 +1105,7 @@ docker compose $CF exec collection-agent seekr scan
 docker compose $CF exec collection-agent seekr scan --incremental
 ```
 
-> Per the `scan-incremental-flag` memory, `--incremental` won't repair DB-side ownership
+> `--incremental` won't repair DB-side ownership
 > drift — run a full `seekr scan` once after any DB reseed (`./seed-db.sh`).
 
 Verify the manifest landed (these rows are what remote mode serves):
@@ -1160,7 +1158,7 @@ listings come from the DB). This is also the fastest way to build-test an agent 
 
 ### 12.5 Profile
 
-The Phase-5 hand-off `docs/remote-collection-phase5-profiling.md` is the full playbook
+The Phase-5 design notes are the full playbook
 (what's already optimized, the candidates C1–C4, and the go/no-go bars). This overlay **is**
 its "Option B" environment — production-shaped DB state plus the agent. Key points when
 profiling here:
@@ -1369,7 +1367,7 @@ these manually. Items 1–3 are forced by this Windows test box.
 2. **slskd not host-published** — WinNAT reserved port ranges + an existing slskd on this host
    make host binds fail. Prod publishes slskd's ports normally.
 3. **Images built from local source** for seekr/soularr vs prod's pre-built
-   `registry.example/seekr:latest` / `registry.example/soularr:latest`. Same source; verify the tag and
+   `seekr:latest` / `soularr:latest`. Same source; verify the tag and
    any prod build args.
 4. **Proxy pool size — no longer a delta.** This env routes Seekr's outbound source traffic
    through a **13-IP** tailnet proxy rotator (`PROXY_URL=http://100.64.10.14:3128`,
@@ -1450,7 +1448,3 @@ these manually. Items 1–3 are forced by this Windows test box.
 
 ## Related
 
-- Design spec: `docs/superpowers/specs/2026-07-10-profiling-test-environment-design.md`
-- Project memories: `profiling-test-environment`, `container-cpu-attribution`,
-  `soularr-bulk-transfer-polling`, `soularr-idle-cpu-folder-cache`,
-  `dockerfile-explicit-copy-list`, `local-dev-environment`.

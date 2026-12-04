@@ -59,7 +59,7 @@ services:
   # http://slskd:5030 over profile-net; inspect via `docker exec slskd ...`.
   # --------------------------------------------------------------------------
   slskd:
-    image: ${SLSKD_IMAGE:-registry.example/slskd:perf3}
+    image: ${SLSKD_IMAGE:-slskd/slskd:latest}
     container_name: slskd
     hostname: slskd
     depends_on:
@@ -180,7 +180,7 @@ services:
   # simply returns nothing, which reads as "the fleet found no matches".
   # --------------------------------------------------------------------------
   slskd2:
-    image: ${SLSKD_IMAGE:-registry.example/slskd:perf3}
+    image: ${SLSKD_IMAGE:-slskd/slskd:latest}
     container_name: slskd2
     hostname: slskd2
     depends_on:

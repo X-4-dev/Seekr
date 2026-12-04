@@ -1,7 +1,7 @@
 <#
     What Assemble and Pull do with claims. The mechanism is in Claims.ps1 and the two seam
     files; this is the policy -- when to reconcile, reap, claim, refill, commit, cede, fail.
-    Design: docs/superpowers/specs/2026-09-13-pn-parallel-pipeline-claims-design.md
+
 #>
 
 function Test-PnTransferClaims {

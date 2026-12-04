@@ -1,6 +1,6 @@
 #!/bin/bash
-# Lyrics re-tag 2026-11-23, step 8: the forced LRCLIB pass over the whole library
-# (docs/superpowers/handoffs/2026-11-23-lyrics-lrclib-retag-plan.md). Run as root,
+# Lyrics re-tag 2026-11-23, step 8: the forced LRCLIB pass over the whole library.
+# Run as root,
 # via start-full.sh (a transient systemd unit). Holds the autotag lock for the
 # whole run, so no import overlaps it. Stop with `systemctl kill -s INT lyrics-retag`:
 # beet commits its open batch and finishes the tag writes in flight.

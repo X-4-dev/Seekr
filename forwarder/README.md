@@ -1,17 +1,13 @@
 # MusicBrainz routing forwarder
 
 > Part of the private MusicBrainz server. For the system as a whole — the mirror, client
-> configuration, capacity and troubleshooting — see
-> [`docs/musicbrainz/README.md`](../docs/musicbrainz/README.md). This file covers the
+> configuration, capacity and troubleshooting are not covered here. This file covers the
 > forwarder itself.
 
 A small HTTP service that fronts the private MusicBrainz mirror. Clients — beets
 installs and Seekr's own sync — point their MusicBrainz client here instead of at
 `musicbrainz.org`. Per request it decides whether the local database can answer, and for
 the ones it cannot, spends a shared rate-limited proxy budget on everyone's behalf.
-
-Design: `../docs/musicbrainz/forwarder-design.md`.
-Deployment context: `../docs/musicbrainz/deployment-plan.md`.
 
 ## The three request shapes
 

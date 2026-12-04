@@ -4456,7 +4456,7 @@ class Database:
         one key therefore deletes albums from the queue, quietly, while every
         other mechanic looks healthy. It happened once already, to
         ``claim_wanted_albums``; see
-        ``docs/superpowers/handoffs/2026-08-31-claim-payload-contract-handoff.md``.
+        the design notes.
 
         Any new downloader-facing route returns
         :meth:`_hydrate_albums_with_tracks`, and pins itself against

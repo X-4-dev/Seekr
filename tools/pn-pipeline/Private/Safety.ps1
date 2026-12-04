@@ -1,5 +1,5 @@
 <#
-    THE SAFETY GATE (2.53.0, docs/superpowers/specs/2026-10-14-pn-safety-gate-design.md).
+    THE SAFETY GATE (2.53.0, the design notes).
 
     ONE KIND OF STOP. A rule that finds the staging trees, the disk or a delete in a state it
     cannot vouch for holds the batch exactly where it is -- nothing moved, copied, charged or

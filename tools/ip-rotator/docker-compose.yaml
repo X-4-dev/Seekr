@@ -1,8 +1,8 @@
 # The vpn* and host-exit services all run the same combined image, built from
 # the Dockerfile in this directory (tinyproxy + wireguard):
 #
-#   docker build -t registry.example/proxy-vpn:latest .
-#   docker push registry.example/proxy-vpn:latest
+#   docker build -t proxy-vpn:latest .
+#   docker push proxy-vpn:latest
 #
 # A vpn lane mounts a WireGuard config the manager generates and tunnels its
 # egress; la1/la2 mount an operator-owned config the manager never rewrites;
@@ -39,7 +39,7 @@ services:
       la2: { condition: service_started }
 
   vpn1:
-    image: registry.example/proxy-vpn:latest
+    image: proxy-vpn:latest
     container_name: ip_rotator-vpn1
     restart: unless-stopped
     cap_add: [NET_ADMIN, SYS_MODULE]
@@ -71,7 +71,7 @@ services:
         condition: service_completed_successfully
 
   vpn2:
-    image: registry.example/proxy-vpn:latest
+    image: proxy-vpn:latest
     container_name: ip_rotator-vpn2
     restart: unless-stopped
     cap_add: [NET_ADMIN, SYS_MODULE]
@@ -103,7 +103,7 @@ services:
         condition: service_completed_successfully
 
   vpn3:
-    image: registry.example/proxy-vpn:latest
+    image: proxy-vpn:latest
     container_name: ip_rotator-vpn3
     restart: unless-stopped
     cap_add: [NET_ADMIN, SYS_MODULE]
@@ -135,7 +135,7 @@ services:
         condition: service_completed_successfully
 
   vpn4:
-    image: registry.example/proxy-vpn:latest
+    image: proxy-vpn:latest
     container_name: ip_rotator-vpn4
     restart: unless-stopped
     cap_add: [NET_ADMIN, SYS_MODULE]
@@ -167,7 +167,7 @@ services:
         condition: service_completed_successfully
 
   vpn5:
-    image: registry.example/proxy-vpn:latest
+    image: proxy-vpn:latest
     container_name: ip_rotator-vpn5
     restart: unless-stopped
     cap_add: [NET_ADMIN, SYS_MODULE]
@@ -199,7 +199,7 @@ services:
         condition: service_completed_successfully
 
   vpn6:
-    image: registry.example/proxy-vpn:latest
+    image: proxy-vpn:latest
     container_name: ip_rotator-vpn6
     restart: unless-stopped
     cap_add: [NET_ADMIN, SYS_MODULE]
@@ -231,7 +231,7 @@ services:
         condition: service_completed_successfully
 
   vpn7:
-    image: registry.example/proxy-vpn:latest
+    image: proxy-vpn:latest
     container_name: ip_rotator-vpn7
     restart: unless-stopped
     cap_add: [NET_ADMIN, SYS_MODULE]
@@ -263,7 +263,7 @@ services:
         condition: service_completed_successfully
 
   vpn8:
-    image: registry.example/proxy-vpn:latest
+    image: proxy-vpn:latest
     container_name: ip_rotator-vpn8
     restart: unless-stopped
     cap_add: [NET_ADMIN, SYS_MODULE]
@@ -295,7 +295,7 @@ services:
         condition: service_completed_successfully
 
   vpn9:
-    image: registry.example/proxy-vpn:latest
+    image: proxy-vpn:latest
     container_name: ip_rotator-vpn9
     restart: unless-stopped
     cap_add: [NET_ADMIN, SYS_MODULE]
@@ -327,7 +327,7 @@ services:
         condition: service_completed_successfully
 
   vpn10:
-    image: registry.example/proxy-vpn:latest
+    image: proxy-vpn:latest
     container_name: ip_rotator-vpn10
     restart: unless-stopped
     cap_add: [NET_ADMIN, SYS_MODULE]
@@ -359,7 +359,7 @@ services:
         condition: service_completed_successfully
 
   vpn11:
-    image: registry.example/proxy-vpn:latest
+    image: proxy-vpn:latest
     container_name: ip_rotator-vpn11
     restart: unless-stopped
     cap_add: [NET_ADMIN, SYS_MODULE]
@@ -391,7 +391,7 @@ services:
         condition: service_completed_successfully
 
   vpn12:
-    image: registry.example/proxy-vpn:latest
+    image: proxy-vpn:latest
     container_name: ip_rotator-vpn12
     restart: unless-stopped
     cap_add: [NET_ADMIN, SYS_MODULE]
@@ -423,7 +423,7 @@ services:
         condition: service_completed_successfully
 
   host-exit:
-    image: registry.example/proxy-vpn:latest
+    image: proxy-vpn:latest
     container_name: ip_rotator-host-exit
     restart: unless-stopped
     volumes:
@@ -436,7 +436,7 @@ services:
   # verify cadence and drains them through the admin socket when they fail, but
   # never swaps or restarts them.
   la1:
-    image: registry.example/proxy-vpn:latest
+    image: proxy-vpn:latest
     container_name: ip_rotator-la1
     restart: unless-stopped
     cap_add: [NET_ADMIN, SYS_MODULE]
@@ -465,7 +465,7 @@ services:
       start_period: 40s
 
   la2:
-    image: registry.example/proxy-vpn:latest
+    image: proxy-vpn:latest
     container_name: ip_rotator-la2
     restart: unless-stopped
     cap_add: [NET_ADMIN, SYS_MODULE]
@@ -494,8 +494,7 @@ services:
       start_period: 40s
 
   # ---------------------------------------------------------------------------
-  # Endpoint manager. See docs/superpowers/specs/2026-08-29-ip-rotator-endpoint-
-  # manager-design.md. Built from ./manager.
+  # Endpoint manager. See README.md. Built from ./manager.
   # ---------------------------------------------------------------------------
 
   # One-shot. Compose binds ./wireguard/wgN.conf as a FILE: if it is missing,
@@ -503,13 +502,13 @@ services:
   # guarantees 14 lane confs plus wg-probe.conf exist before any lane starts.
   rotator-init:
     # Pulled, not built. The deployment host does not build images -- the
-    # manager comes from the registry.example build server, the same way seekr and
-    # soularr do. Rebuild and push with ./build_manager.sh after changing
+    # manager image is built beforehand, the same way the seekr and
+    # soularr images are. Rebuild it with ./build_manager.sh after changing
     # anything under manager/; `docker compose build` no longer does it.
     #
     # Deliberately the SAME image as rotator-manager: this is the same code
     # run with --bootstrap, so the two can never drift apart.
-    image: registry.example/ip-rotator-manager:latest
+    image: ip-rotator-manager:latest
     container_name: ip_rotator-init
     command: ["--bootstrap"]
     restart: "no"
@@ -521,7 +520,7 @@ services:
   # The 15th VPN connection, reserved for probing. Deliberately absent from
   # haproxy.cfg's backend: it must never serve production traffic.
   vpn-probe:
-    image: registry.example/proxy-vpn:latest
+    image: proxy-vpn:latest
     container_name: ip_rotator-vpn-probe
     restart: unless-stopped
     cap_add: [NET_ADMIN, SYS_MODULE]
@@ -545,7 +544,7 @@ services:
 
   rotator-manager:
     # Pulled from the build server -- see the note on rotator-init.
-    image: registry.example/ip-rotator-manager:latest
+    image: ip-rotator-manager:latest
     container_name: ip_rotator-manager
     restart: unless-stopped
     # The manager handles SIGTERM and finishes its current phase before exiting.

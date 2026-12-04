@@ -12,7 +12,7 @@ function Invoke-PnCommand {
         # time with "Cannot overwrite variable Host because it is read-only or
         # constant" -- measured 2026-09-04.
         [string]$SshHost,
-        # claims / release-claims (docs/superpowers/specs/2026-09-13-pn-parallel-pipeline-claims-design.md 5.12)
+        # claims / release-claims (the design notes 5.12)
         [string]$Pipeline,
         [string]$Source,
         [switch]$Force,

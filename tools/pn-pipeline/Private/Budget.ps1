@@ -1,5 +1,5 @@
 <#
-    THE BATCH BUDGET: "run N batches, then stop" (hand-off 2026-09-13-pn-batch-budget-handoff.md),
+    THE BATCH BUDGET: "run N batches, then stop",
     and THE TRACK BUDGET: "process about N tracks, then stop, however many batches that takes"
     (2026-09-26: shared servers under fair-use policies may only burst for so long a day).
 

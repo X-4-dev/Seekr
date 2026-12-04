@@ -153,8 +153,7 @@ class TestDurationGate:
 
     def test_a_payload_without_the_key_is_not_penalised(self, s):
         # The claim-payload contract: a key the matcher reads must never be
-        # indexed unconditionally (docs/superpowers/handoffs/
-        # 2026-08-31-claim-payload-contract-handoff.md).
+        # indexed unconditionally (by design).
         assert s.album_match([{"title": "Song"}], [{"filename": "03 - Song.flac", "length": 5}],
                              "user", "flac", "Album") is True
 

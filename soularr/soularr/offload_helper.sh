@@ -4,8 +4,6 @@
 # so NOTHING is installed on the storage box. Every reply ends with a sentinel
 # line -- OFFLOAD_OK, or OFFLOAD_ERR <reason> -- and a reply without one is a
 # failure, never an empty answer (PN's claim replies follow the same rule).
-# Spec: docs/superpowers/specs/2026-09-26-soularr-overflow-offload-design.md,
-# amended by docs/superpowers/specs/2026-09-27-overflow-box-quota-probe-design.md
 set -u
 MAX_SUFFIX=20
 

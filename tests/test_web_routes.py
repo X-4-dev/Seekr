@@ -8561,6 +8561,7 @@ class SessionRevalidationTest(_RouteFixture):
         from itsdangerous import TimestampSigner
         payload = b64encode(json.dumps({"authed": True, "csrf": "x"}).encode())
         cookie = TimestampSigner(str(main._SESSION_SECRET)).sign(payload).decode()
+        self.client.cookies.clear()  # only the legacy cookie may be sent
         self.client.cookies.set("session", cookie)
         r = self.client.get("/ui", follow_redirects=False)
         self.assertEqual(r.status_code, 303)

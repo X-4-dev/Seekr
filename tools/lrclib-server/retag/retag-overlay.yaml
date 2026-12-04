@@ -1,4 +1,4 @@
-# Lyrics re-tag 2026-11-23 (docs/superpowers/handoffs/2026-11-23-lyrics-lrclib-retag-plan.md).
+# Lyrics re-tag 2026-11-23.
 # Layered over the production config with `beet -c`; states the pass's settings
 # explicitly even where production already has them.
 lyrics:

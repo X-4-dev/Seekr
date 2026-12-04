@@ -4,10 +4,7 @@ A real `beet import` of a 50-album corpus, run on the dev box with the music
 server's config (`../music-server-beets-config.yml`, local paths) against the
 real sources: the MusicBrainz forwarder, Deezer, Discogs (directly and through the
 rotator), and fetchart's sources. Used on 2026-10-09 to check `fastsources`,
-`discogsfallback` and the Discogs lanes before deploying them; results are in
-`docs/handoff-2026-10-05-beets-performance-deep-dive.md` §8. Used on 2026-10-10
-for `fastart`; results in
-`docs/superpowers/handoffs/2026-10-10-fetchart-concurrency-itunes-lanes-scoping.md`.
+`discogsfallback` and the Discogs lanes before deploying them. Also used for `fastart`.
 
 Run everything with the repo `.venv` and `PYTHONUTF8=1`. `<drive>` is any empty
 directory outside the repo (the scratchpad); everything it writes lives under

@@ -20,7 +20,7 @@
 # The 2026-08-29 census is DONE and its verdict was `comfortable` (42 usable
 # endpoints, 40 distinct exit IPs, 26 spare above lane_count). You only need
 # this overlay again if the endpoint list changes materially. Findings:
-# docs/superpowers/handoffs/2026-08-29-ip-rotator-census-handoff.md §0.1
+# the design notes §0.1
 #
 # Everything else is unchanged: the sweep is still incremental and still honours
 # both provider invariants, so this does NOT exceed 15 concurrent tunnels.

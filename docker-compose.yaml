@@ -1,6 +1,7 @@
 services:
   seekr:
-    image: registry.example/seekr:latest
+    build: .
+    image: seekr:latest
     container_name: seekr
     restart: unless-stopped
 

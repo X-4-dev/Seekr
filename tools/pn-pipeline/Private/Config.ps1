@@ -145,7 +145,7 @@ function Get-PnConfig {
         SeekrUrl             = ''
         SeekrApiKey          = ''
         SeekrTimeoutSeconds  = 10
-        # Parallel pipelines (docs/superpowers/specs/2026-09-13-pn-parallel-pipeline-claims-design.md).
+        # Parallel pipelines.
         # PipelineName names this box's claim directory on every stack; empty means the
         # computer name, resolved below. ClaimReleaseMinutes is how long another pipeline's
         # claims may sit untouched before any pipeline returns them -- a waste/space trade,
@@ -156,7 +156,7 @@ function Get-PnConfig {
         ClaimReleaseMinutes      = 30
         PullChunkGB              = 10
         StackFailedRetentionDays = 7
-        # QUARANTINE THROUGHPUT (2.51.0, spec docs/superpowers/specs/2026-09-30-pn-quarantine-throughput-design.md).
+        # QUARANTINE THROUGHPUT (2.51.0, spec the design notes).
         # A source that has not answered for this many minutes is ceded out of the batch
         # in flight, uncounted, so it cannot hold the batch; 0 turns ceding off.
         SourceDownCedeMinutes    = 30

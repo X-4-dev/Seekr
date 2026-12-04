@@ -8,7 +8,7 @@ to stage the album in that same instant, so `shutil.move` saw either no file at
 all (FileNotFoundError -> "Source file missing at import") or a partial one (the
 completeness check then failed) -- 114 rollbacks in the test environment, every
 one of which put a complete copy back in the download folder for the re-search to
-collide with. See docs/handoff-2026-09-19-soularr-double-downloads.md §7.
+collide with.
 
 The fix: an album is only done when every tracked file is on disk AT ITS FULL
 SIZE, bounded by files_settle_grace so a file slskd never delivers still fails

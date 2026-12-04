@@ -132,7 +132,7 @@ class ChooseByCatalogueSizeTest(unittest.TestCase):
     overlap with yet) but whether each same-named entity is an artist at all.
 
     Every number here is from the 111 real ambiguous names measured on
-    2026-08-01 — see docs/superpowers/reports/.
+    2026-08-01.
     """
 
     def test_a_giant_beats_a_fragment(self):

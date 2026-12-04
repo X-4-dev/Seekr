@@ -3,7 +3,7 @@
 #
 #   PUBLIC   seekr.example.com          -> 127.0.0.1:8080 (SEEKR_PUBLIC_PORT)
 #            The internet. seekr admits ONLY downloader sessions there: no
-#            admin/user sign-in, no API key (README "Public listener").
+#            admin/user sign-in, no API key (docs/manual.md, "Public listener").
 #   PRIVATE  seekr.private.example.net  -> 127.0.0.1:8000
 #            The tailnet. Every role and the API key. Reached through private
 #            DNS on the tailnet (a split-horizon override of a name whose

@@ -1,6 +1,6 @@
 # Soularr
 
-Soularr downloads music automatically: it reads the wanted-album list from [Seekr](https://github.com/mrusse/seekr), searches [Soulseek](https://www.slskd.net) for each album via SLSKD, enqueues the best match, monitors the download, and removes completed albums from Seekr's wanted list. It runs either as a one-shot process on a schedule or as a long-lived daemon.
+Soularr downloads music automatically: it reads the wanted-album list from [Seekr](../README.md), searches [Soulseek](https://www.slskd.net) for each album via SLSKD, enqueues the best match, monitors the download, and removes completed albums from Seekr's wanted list. It runs either as a one-shot process on a schedule or as a long-lived daemon.
 
 This is a fork of [mrusse/soularr](https://github.com/mrusse/soularr) with substantial bug fixes and new features. See [Changelog.md](Changelog.md) for the full history.
 
@@ -87,7 +87,7 @@ services:
       # Optional: where the pre-import staging guard moves surplus audio it
       # removes from a staged album (moved, never deleted)
       # - /path/to/dupes:/data/dupes
-    image: registry.example/soularr:latest
+    image: soularr:latest
 ```
 
 **3. Start:**

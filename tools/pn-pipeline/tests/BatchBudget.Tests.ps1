@@ -1,5 +1,5 @@
 <#
-    The batch budget: "run N batches, then stop" (hand-off 2026-09-13-pn-batch-budget-handoff.md).
+    The batch budget: "run N batches, then stop".
 
     Two files, one writer each, so a top-up can never race the watcher's count:
       StateDir\batch-budget        the operator's  { Granted, SpentAtSet, SetUtc }; absent = unlimited

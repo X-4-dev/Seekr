@@ -469,8 +469,7 @@ the server.
 **It is diagnostics, plus exactly one behaviour change.** Every `requests` call
 made with no timeout — or a `None` part, which is what python3-discogs-client
 passes — gets `http_timeout`, default `(10, 30)` seconds. Without it a stalled TLS
-handshake blocks the metadata lookup and therefore the whole import, forever
-(`docs/handoff-beets-hang.md`). A timed-out source just returns no candidates for
+handshake blocks the metadata lookup and therefore the whole import, forever. A timed-out source just returns no candidates for
 that album and the import goes on. Nothing else about matching, tagging or file
 handling changes, and a typo in `http_timeout` falls back to `[10, 30]` with a
 warning rather than switching the protection off.
@@ -565,7 +564,7 @@ Two traps worth knowing before you draw a conclusion:
 Each record carries `self_ms` (its own time minus its children's on the same
 thread) and `parent`, so nested spans are never double-counted; the full record
 schema, the known gaps in coverage, and the throughput questions this was built to
-answer are in `docs/handoff-2026-09-18-beets-side-throughput.md`.
+answer are in the design notes.
 
 ## Deploying `indexedpaths`
 

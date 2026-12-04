@@ -140,7 +140,7 @@ lyrics:
     # 2026-11-23: synced lyrics where LRCLIB has them, plain where not. With
     # replace_synced, LRCLIB's plain text also replaces synced lyrics already
     # stored: autotag.sh runs `beet lyrics -f`, and lyrics that came in the
-    # files are not trusted (docs/superpowers/handoffs/2026-11-23-lyrics-lrclib-retag-plan.md).
+    # files are not trusted.
     synced: yes
     replace_synced: yes
     keep_synced: no
@@ -189,7 +189,7 @@ embedart:
 discard_weak:
     enabled: yes
     sources: [/mnt/data/uploaded_music]
-    # 2026-10-09 user decision: discards are DELETED (dest empty), not moved.
+    # 2026-10-09 decision: discards are DELETED (dest empty), not moved.
     # No-candidate albums and duplicates stay in the inbox.
     dest: ''
     log: /home/debian/beets/discarded.log

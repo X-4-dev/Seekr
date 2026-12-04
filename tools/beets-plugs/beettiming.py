@@ -3,7 +3,7 @@
 Diagnostics, plus one guard: every `requests` call that has no timeout (or a None
 part, as python3-discogs-client's `(None, None)`) gets `http_timeout`, default
 (10, 30) seconds. Without that, a TLS handshake that stalls blocks the metadata
-lookup and so the whole import, forever (docs/handoff-beets-hang.md). A timed-out
+lookup and so the whole import, forever. A timed-out
 source returns no candidates for that album; the import goes on. Otherwise it
 changes no matching, tagging or file behaviour. It writes one
 JSON line per timed span to `beettiming.path` (default
@@ -635,8 +635,8 @@ def _with_default_timeout(timeout, default):
 
     A None part means "block forever": python3-discogs-client sends
     `(None, None)` unless told otherwise, and one TLS handshake to
-    api.discogs.com that never finished hung a whole import for hours
-    (docs/handoff-beets-hang.md). `(None, None)` is truthy, so each part is
+    api.discogs.com that never finished hung a whole import for hours.
+    `(None, None)` is truthy, so each part is
     checked. The connect part is the one that bounds the handshake: urllib3
     sets it on the socket before wrapping it in TLS. Explicit values are kept,
     and so is anything that isn't None or a 2-tuple (a urllib3 Timeout, say).

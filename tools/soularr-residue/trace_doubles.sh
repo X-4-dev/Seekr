@@ -1,5 +1,4 @@
 #!/bin/sh
-# Kept in the repo by docs/handoff-2026-09-19-soularr-double-downloads.md.
 # Read-only. Run on a downloader host BEFORE rebuilding Soularr -- the new reaper
 # salvages (and so removes) the very folders this looks at.
 #   sudo sh trace_doubles.sh > doubles.txt 2>&1

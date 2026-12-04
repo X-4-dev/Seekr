@@ -199,7 +199,7 @@ if ($Drive) {
 Permission once is not permission always -- ask again next session.
 Everything else here is safe unasked: -Setup, -Report, -TearDown, diagnose-clicks.ps1.
 
-Read docs/handoff-2026-09-22-pn-live-drive.md, then:
+Read the design notes, then:
   .\drive-pn-live.ps1 -Drive -OperatorApproved
 '@
     }
@@ -601,4 +601,4 @@ Write-Host "  3. read $($paths.Root)\logs\*.log and $($paths.Root)\batches\*\man
 Write-Host "  4. .\drive-pn-live.ps1 -TearDown"
 Write-Host ""
 Write-Host "  Full instructions, what to look for, and how to fix what it finds:" -ForegroundColor Cyan
-Write-Host "  docs/handoff-2026-09-22-pn-live-drive.md" -ForegroundColor Cyan
+Write-Host "  the design notes" -ForegroundColor Cyan

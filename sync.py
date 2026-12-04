@@ -55,13 +55,6 @@ from sources.spotify_scrape import SpotifyScrapeClient
 
 log = logging.getLogger(__name__)
 
-# Bundled Last.fm API key used when LASTFM_API_KEY is unset, so the tag importer
-# works out of the box. This is the same public key Lidarr ships; override it
-# with your own (free at https://www.last.fm/api/account/create) if you'd rather
-# not share a key's rate budget.
-DEFAULT_LASTFM_API_KEY = "YOUR_LASTFM_API_KEY"
-
-
 def _clamp_workers(n: int) -> int:
     return max(1, min(n, MAX_PARALLEL_ARTISTS))
 
@@ -7308,17 +7301,15 @@ def build_sources_from_env(
         # browses from local Postgres. Aim it at the forwarder, never the mirror
         # directly: Seekr issues real `?query=` artist searches that a db-only
         # mirror cannot answer, and only the forwarder routes those upstream.
-        # Empty = musicbrainz.org, unchanged. See docs/musicbrainz/README.md.
+        # Empty = musicbrainz.org, unchanged. See forwarder/README.md.
         mb_api_base=_cfg("MUSICBRAINZ_API_BASE", "").strip(),
         priority_str=_cfg(
             "SOURCE_PRIORITY",
             "discogs,musicbrainz,deezer",
         ),
-        # Last.fm tag importer. Falls back to a bundled public key so the
-        # importer works without configuration; set LASTFM_API_KEY to use
-        # your own key's rate budget.
-        lastfm_api_key=os.environ.get("LASTFM_API_KEY", "").strip()
-        or DEFAULT_LASTFM_API_KEY,
+        # Last.fm tag importer. Needs your own key (free at
+        # https://www.last.fm/api/account/create); Last.fm refuses calls without one.
+        lastfm_api_key=os.environ.get("LASTFM_API_KEY", "").strip(),
         # ListenBrainz user token. Optional: without it the popularity hop of
         # the popular-wanted scope gets 401 and falls through to Deezer; the
         # charts, similar-artists and genre endpoints work keyless.

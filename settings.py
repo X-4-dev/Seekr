@@ -105,9 +105,9 @@ SECTIONS = (
                 sensitive=True,
             ),
             Setting(
-                "LASTFM_API_KEY", KIND_SECRET, "bundled public key",
-                "Last.fm API key for the tag importer. Set your own to use a "
-                "private key's rate budget instead of sharing the bundled one.",
+                "LASTFM_API_KEY", KIND_SECRET, "Last.fm features unavailable",
+                "Last.fm API key for the tag importer (free: "
+                "last.fm/api/account/create).",
                 sensitive=True,
             ),
             Setting(

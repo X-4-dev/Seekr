@@ -2146,7 +2146,7 @@ def test_proxy_credentials_are_redacted(lib, lyrics):
 # ---------------------------------------------------------------------------
 #
 # Measured against genius.com and the rotator on 2026-09-19 (see
-# docs/handoff-2026-09-16-genius-cloudflare-challenge.md §5): a Cloudflare
+# the design notes §5): a Cloudflare
 # challenge per exit IP, a Cloudflare 1015 per-IP ban, and a per-KEY daily
 # quota. The responses below reproduce the headers and bodies seen there.
 

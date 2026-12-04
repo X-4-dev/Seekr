@@ -1,6 +1,4 @@
 #!/bin/sh
-# Kept in the repo by docs/handoff-2026-09-19-soularr-double-downloads.md.
-#
 # Capture every perishable piece of evidence on a downloader stack BEFORE
 # rebuilding soularr or restarting slskd. Read-only: deletes nothing, writes
 # only into its own output directory.

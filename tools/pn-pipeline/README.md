@@ -4,7 +4,7 @@ Pulls finished albums from the Download Server's `/completed`, masters them thro
 Platinum Notes 10 in batches of roughly 500 tracks, and ships them back to the same
 server's `/music_download`, where beets imports them separately.
 
-See `docs/superpowers/specs/2026-07-27-platinum-notes-pipeline-design.md` for the design,
+See the design notes for the design,
 and `DEPLOY.md` for the step-by-step first deployment onto a new machine.
 
 ## Requirements
@@ -703,7 +703,7 @@ on the stacks.
 
 `.\pn-pipeline.ps1 claims` shows every box's claims and `.pn-failed` entries;
 `.\pn-pipeline.ps1 release-claims -Pipeline <name> [-Force]` releases sooner than the
-automatic path. Design: `docs/superpowers/specs/2026-09-13-pn-parallel-pipeline-claims-design.md`.
+automatic path.
 Before trusting a new stack with claims, run `verify-claims.ps1` against a scratch root on it.
 
 The exclusion rests on POSIX `rename(2)` on the stacks. A Windows directory rename is NOT

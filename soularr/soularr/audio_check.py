@@ -15,7 +15,7 @@ Pure checking. It knows nothing about grab entries, peers or rollback; the calle
   warning  -- a check ran and said something we do not treat as damage
   unknown  -- a check could not run. NEVER a finding about the music: a missing
               binary, a timeout or an unreadable file must not become "corrupt"
-              (docs/superpowers/specs/2026-09-26-soularr-audio-validation-design.md
+              (the design notes
               D5).
 
 Measured basis and traps: the spec, section 2.

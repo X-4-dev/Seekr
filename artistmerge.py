@@ -18,7 +18,7 @@ instead.
 Which rows are the same artist is NOT decided here, and no longer decided
 anywhere in Seekr. The heuristic that bucketed same-named groups by their
 catalogues was retired by B5 of the provenance work: §0.5 rule 6 of
-`docs/superpowers/specs/2026-08-02-collection-provenance-design.md` forbids
+the design notes forbids
 comparing two Seekr rows to each other to decide identity, which is the
 question that had already failed four times. What survives is the half that
 executes a decision an operator has already made from evidence.

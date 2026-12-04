@@ -167,7 +167,7 @@ function Write-PnLog {
     Write-Verbose $line
 }
 
-# SPEC H (docs/superpowers/specs/2026-09-30-pn-quarantine-throughput-design.md): one Event
+# SPEC H: one Event
 # name per mechanism, so filtering the log by event shows everything that mechanism did.
 # NOT housekeep, ship or quarantine: Send-PnDailySummaryIfDue counts those (Notify.ps1).
 $script:PnDecisionEvents = @('attempt', 'not-charged', 'outage', 'cede', 'giveup', 'pn-failed', 'release', 'cooloff', 'operator')

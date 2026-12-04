@@ -2,8 +2,7 @@
 
 The forced LRCLIB pass over the whole music-server library: synced lyrics where
 LRCLIB has them, plain where not, lyrics stripped where it has nothing (the
-genius-backfill fills those later). Plan, decisions and results:
-`docs/superpowers/handoffs/2026-11-23-lyrics-lrclib-retag-plan.md`.
+genius-backfill fills those later).
 
 On the server these live in `/home/debian/beets/retag/` (run and status scripts
 root-owned, 0755).

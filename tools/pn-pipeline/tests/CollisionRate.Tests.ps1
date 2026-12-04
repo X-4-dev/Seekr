@@ -1,5 +1,5 @@
 <#
-    P0 from docs/superpowers/handoffs/2026-08-27-soularr-duplicate-album-path-handoff.md.
+    P0 from the design notes.
 
     The decisive test for H1 (mid-write collect) is whether the same album shipped in more
     than one batch, counted PER DAY, before and after 011e1a7 (2026-08-23) dropped the

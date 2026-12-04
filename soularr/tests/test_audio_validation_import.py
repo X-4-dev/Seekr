@@ -1,6 +1,5 @@
 """Audio validation wired into staging (importer._validation_ok). The checker
-itself is patched: these tests are about what a verdict does to an album.
-Spec: docs/superpowers/specs/2026-09-26-soularr-audio-validation-design.md 4.3."""
+itself is patched: these tests are about what a verdict does to an album."""
 import json
 import os
 

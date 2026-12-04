@@ -256,7 +256,7 @@ def test_manager_pins_its_log_retention(services):
         f"both max-size and max-file are needed to bound retention: {options}"
 
 
-MANAGER_IMAGE = "registry.example/ip-rotator-manager:latest"
+MANAGER_IMAGE = "ip-rotator-manager:latest"
 
 
 @pytest.mark.parametrize("name", ["rotator-manager", "rotator-init"])

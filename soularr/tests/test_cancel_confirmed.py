@@ -9,7 +9,7 @@ That held only when the cancel SUCCEEDED. `_cancel_one` caught every exception,
 logged a warning and returned, and the delete loop then removed the local file
 regardless. With slskd still transferring, it re-creates the just-deleted file
 under its CLEAN name with nothing tracking it -- copy A of the double-download
-shape in docs/handoff-2026-09-19-soularr-double-downloads.md §9, whose re-search
+shape in the design notes §9, whose re-search
 copy B then collides with it and is the one left `_<ticks>`-suffixed.
 
 OBSERVED LIVE 2026-09-20 in test-environment/, the first time anywhere -- it was

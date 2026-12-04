@@ -72,7 +72,7 @@ $script:PnWalkListed = 0
 $script:PnRetired      = @{}
 $script:PnListFailures = @{}
 
-# Claims (docs/superpowers/specs/2026-09-13-pn-parallel-pipeline-claims-design.md).
+# Claims.
 #   PnClaimUnsafe       source -> $true once a claim came back COPIED: claiming stops there
 #                       until the watcher restarts, because mv was not atomic.
 #   PnReapAlerted       '<pipeline>|<batch>' -> $true, so a dead box alerts once, not per tick.

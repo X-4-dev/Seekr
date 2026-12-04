@@ -1,6 +1,6 @@
 """MUSICBRAINZ_API_BASE: point Seekr's own MusicBrainz client at the forwarder.
 
-Seekr issues three request shapes (docs/musicbrainz/README.md §5). Two of them
+Seekr issues three request shapes (forwarder/README.md §5). Two of them
 -- lookup and browse -- are served by the local mirror's Postgres, and browse is
 the bulk of discography sync. The third, `?query=` artist resolution, needs Solr
 and must still reach musicbrainz.org.

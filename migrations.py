@@ -1284,7 +1284,7 @@ def _m030_drop_artist_split_findings(conn: sqlite3.Connection) -> None:
     That detection compared the per-source release lists sync had just fetched
     and recorded a finding when two of them shared no title — one Seekr row's
     sources ranked against each other to decide identity, which §0.5 rule 6 of
-    `docs/superpowers/specs/2026-08-02-collection-provenance-design.md`
+    the design notes
     forbids. The remedy it fed (db.split_artist) is untouched and still
     reachable; only the automatic accusation is gone.
 
@@ -2053,8 +2053,7 @@ def _m046_worker_overflow(conn: sqlite3.Connection) -> None:
 
     Written by the STACK at check-in, exactly like host_key (m039), and read by
     PN, which derives one gather source per DISTINCT storage box from these
-    columns. '' / 0 means the stack declares no overflow. See
-    docs/superpowers/specs/2026-09-26-soularr-overflow-offload-design.md §4.
+    columns. '' / 0 means the stack declares no overflow.
     """
     conn.executescript(
         """

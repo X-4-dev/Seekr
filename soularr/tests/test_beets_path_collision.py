@@ -3,7 +3,7 @@
 These pin BEETS' behaviour, not Soularr's, and they pass today by design. They
 exist because three confident, plausible, WRONG premises about beets shaped the
 first version of
-docs/superpowers/handoffs/2026-08-27-soularr-duplicate-album-path-handoff.md, and
+the design notes, and
 were only demolished by executing beets instead of reasoning about it. The
 executable version is the part worth keeping; a conclusion in a markdown file
 rots, and the next reader re-derives the same three false premises.

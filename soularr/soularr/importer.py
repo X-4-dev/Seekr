@@ -141,8 +141,7 @@ def _block_rollback_peers(album_data):
     the re-search was free to pick the same peer and download the whole album a second
     time into a folder that still held the first copy. slskd never overwrites, so
     every file of the second copy landed as "<stem>_<ticks><ext>" -- the all-suffixed
-    folders the nl3 residue survey found. See
-    docs/handoff-2026-09-19-soularr-double-downloads.md §2 and §7.1 B.
+    folders the nl3 residue survey found.
 
     ONE failure each, not the threshold. Unlike a coverage failure -- a deterministic
     fact about a specific folder, which _coverage_ok charges in full -- a rollback is

@@ -204,8 +204,7 @@ The steps above, in order, for N hosts (10 in the examples) that each passed
 `probe-genius-exit.py` on their own IP, with no proxy.
 
 **Before the snapshot.** The snapshot must come after anything that changes
-which tracks lack lyrics, such as the LRCLIB re-tag
-(`docs/superpowers/handoffs/2026-11-23-lyrics-lrclib-retag-plan.md`, step 10).
+which tracks lack lyrics, such as the LRCLIB re-tag.
 A snapshot taken during the re-tag does not know which tracks it stripped.
 
 **1. Each host (once; can be done before the snapshot).** As in "Running on
@@ -315,8 +314,7 @@ partition, because the snapshot is new. Export, merge and write as usual.
 Set `lyrics.proxy` in the installed `overlay.yaml`. It is the exit for **both**
 sources. Leave the overlay's `genius_proxy: ''`: the fork asks Genius through
 `genius_proxy` first, so one in the server's config would override the overlay
-(the preflight refuses that). Genius has three limits (measured 2026-09-19,
-`docs/handoff-2026-09-16-genius-cloudflare-challenge.md`):
+(the preflight refuses that). Genius has three limits (measured 2026-09-19):
 
 - a Cloudflare **challenge** on IPs it distrusts. The fork cannot pass one.
 - a Cloudflare **1015 ban**: one hour, per IP, at about 20 requests/s.

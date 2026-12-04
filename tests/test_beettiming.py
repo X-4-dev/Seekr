@@ -436,7 +436,7 @@ def test_image_work_is_recorded(imported):
         assert "err" not in image
 
 
-# ------------------------------------------------ http_timeout (docs/handoff-beets-hang.md)
+# ------------------------------------------------ http_timeout
 
 # A TLS server that accepts the TCP connection and then never answers the
 # ClientHello: the state api.discogs.com left a production import in for 2h13m.

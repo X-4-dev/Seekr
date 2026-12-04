@@ -49,7 +49,7 @@ container's `/data` volume.
 ## 2. Measurement probes (read-only)
 
 All of these are **read-only** and most need no network. They belong to the
-[collection-provenance design](../docs/superpowers/specs/2026-08-02-collection-provenance-design.md);
+collection-provenance design notes;
 §14 of that spec is the index of what each figure means and where it is quoted.
 They are listed here so nobody has to guess what a file is before opening it.
 

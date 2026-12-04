@@ -7,7 +7,7 @@ places:
   * `sources/discogs.py:70` and `README.md:213` -- "60 req/min PER SOURCE IP
     ... verified empirically by the rate-limit probe". No such probe is in the
     tree, so the claim is unfalsifiable as written.
-  * `docs/superpowers/handoffs/2026-08-07-...-handoff.md:529` -- "Discogs'
+  * the design notes:529` -- "Discogs'
     rate limit is per TOKEN, not per exit IP -- so the proxy rotator does not
     help it and more workers make it worse."
 

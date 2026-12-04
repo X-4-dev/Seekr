@@ -1,7 +1,7 @@
 # MB forwarder load collection
 
 Two scripts used on 2026-09-18 to measure the forwarder under a heavy beets run.
-See `docs/handoff-2026-09-18-beets-side-throughput.md` for what they found.
+See the design notes for what they found.
 
 ## collect.sh (runs ON the mirror box)
 

@@ -12,7 +12,7 @@ load on the public service.
 | Container | `lrclib`, image `lrclib-rs:4da138e`: upstream `ffdfed4` (main, fetched 2026-11-23) plus `patches/0001` and `0002`, small caches set in `run-container.sh`. Previous: `9891610` (0001 only), `0e99268` (upstream `05ad8590` + 0001, branch `pre-20261123` in `src`) |
 | Runs | **On demand.** Stopped by default; autotag's lyrics step starts and stops it. Start it by hand for a bulk run |
 | Database | dump `lrclib-db-dump-20261119T035719Z` (2026-11-23), 341 GB, max track id 40,288,525, migration 08; index 1.6 GB. Previous dump `20260923T042405Z` (243 GB) |
-| Deployed | 2026-10-06. Background: `docs/handoff-2026-10-01-lrclib-local-mirror.md` |
+| Deployed | 2026-10-06. |
 
 ## Files here
 
@@ -277,8 +277,7 @@ the skip file, and items whose tag write had not finished carry `lyrics_write_fa
 the next run writes their stored lyrics first.
 
 Throughput on 2026-10-06: **~26 tracks/s** (~9 h for 870k items), up from 6.5/s; the tag
-writers are the limit now. Details and profiles:
-`docs/handoff-2026-10-05-beets-performance-deep-dive.md` §5.
+writers are the limit now.
 
 ## Traps
 

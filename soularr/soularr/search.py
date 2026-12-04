@@ -1667,7 +1667,7 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
         # their `media` track listing; _match_album raised KeyError, landed
         # here, and every claimed album was silently un-wanted while the claim
         # machinery looked perfectly healthy. See
-        # docs/superpowers/handoffs/2026-08-31-claim-payload-contract-handoff.md.
+        # the design notes.
         #
         # So: a new outcome that means "this stack is not going to handle the
         # album" needs its OWN branch returning 0 without accounting (as

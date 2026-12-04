@@ -2,7 +2,7 @@
     CLAIM-BY-RENAME: how N Platinum Notes pipelines share the same download stacks
     without two of them pulling, mastering or shipping one album.
 
-    Design: docs/superpowers/specs/2026-09-13-pn-parallel-pipeline-claims-design.md
+
 
     This file holds the PURE parts: the pipeline's identity, the shell commands the WinSCP
     seam runs, and the parsers for their replies. Nothing here opens a session.

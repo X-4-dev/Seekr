@@ -2176,7 +2176,7 @@ function New-PnWinScpTransfer {
         finally { $s.Dispose() }
     }
 
-    # --- claims (docs/superpowers/specs/2026-09-13-pn-parallel-pipeline-claims-design.md) ---
+    # --- claims ---
     # Every method follows the scan-pin idiom: use the pinned session if there is one, else
     # open and dispose its own. The TOUCH uses a session of its own, because it runs from
     # the transfer pool's wait loop while the pool's workers hold theirs and Pull must not
