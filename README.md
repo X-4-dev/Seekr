@@ -37,7 +37,7 @@ Each part is optional. Seekr also works on its own as a collection tracker.
 |---|---|
 | **Seekr** (top level) | Merges discographies from three sources, tells apart artists who share a name, scans your collection, and shows what you own and what's missing. Web interface, JSON API, user accounts, in-browser player |
 | **[Soularr](soularr/README.md)** | Downloads wanted albums from Soulseek through slskd. Picks the best peer, replaces stalled transfers, answers peers' chat captchas and imports with beets. Several instances can share one queue |
-| **[IP rotator](tools/ip-rotator/README.md)** | Spreads requests over up to 15 IP addresses, so a large sync isn't held to one address's rate limit. Monitors WireGuard VPN endpoints, ranks them and swaps out failing ones |
+| **[IP Rotator](https://github.com/X-4-dev/IP-Rotator)** | Spreads requests over up to 15 IP addresses, so a large sync isn't held to one address's rate limit. Monitors WireGuard VPN endpoints, ranks them and swaps out failing ones |
 | **[Platinum Notes pipeline](tools/pn-pipeline/README.md)** | Collects finished albums from the download servers, masters them in batches on Windows and sends them back |
 | **[Autotag](tools/music-server-scripts/autotag/README.md)** | Tags genres, imports into beets, fetches lyrics and tells Seekr what to scan |
 | **[beets plugins](tools/beets-plugs/README.md)** | Faster metadata lookups, safer imports, and lyrics from several sources |
@@ -84,8 +84,8 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-The tests need no network access. `soularr/` and `tools/ip-rotator/` have their own suites, which
-also run on GitHub.
+The tests need no network access. `soularr/` has its own suite, which also
+runs on GitHub.
 
 ## How it was built
 

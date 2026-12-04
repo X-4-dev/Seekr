@@ -25,7 +25,7 @@ the file stays in step with the repo. Nothing is written unless you pass -o or
 EXAMPLE is a path, or one of the preset names below (resolved inside this repo).
 
 Formats: dotenv (.env), INI (Soularr's config.ini), PowerShell data files
-(.psd1) and YAML (beets, rotator). YAML and INI sections are merged per nested
+(.psd1) and YAML (beets). YAML and INI sections are merged per nested
 key; a list or a multi-line value is one setting and is taken whole. Standard
 library only, Python 3.8+, so it runs on any host that has a python3.
 """
@@ -55,7 +55,6 @@ PRESETS: Dict[str, Tuple[str, str]] = {
     "music-server-beets": ("tools/beets-plugs/music-server-beets-config.yml",
                            "music-server beets config.yaml"),
     "pn": ("tools/pn-pipeline/config.example.psd1", "PN pipeline config.psd1"),
-    "rotator": ("tools/ip-rotator/manager/config.yaml", "ip-rotator manager config.yaml"),
 }
 
 FORMATS = ("env", "ini", "psd1", "yaml")

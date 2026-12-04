@@ -46,17 +46,6 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: python -m pytest -q
 
-  ip-rotator:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.14"
-          cache: pip
-      - run: pip install -r tools/ip-rotator/manager/requirements.txt pytest
-      - run: python -m pytest -q tools/ip-rotator/tests
 
   # Follows the README's quick start.
   quick-start:
